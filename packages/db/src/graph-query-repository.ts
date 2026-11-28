@@ -27,6 +27,7 @@ import {
   type BlastRadiusResponse,
   type RepositoryGraphViewResponse,
   type RepositoryHubsResponse,
+  type RiskReportInternalEvidenceBundle,
 } from '@archon/shared';
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import {
@@ -61,6 +62,11 @@ import {
   type NodeMetadataRow,
 } from './graph-query-helpers.js';
 import type { TransactionTimeoutConfig } from './repository.js';
+import {
+  executeRiskReportEvidenceQuery,
+  type GetRiskReportEvidenceInput,
+  type RiskReportEvidenceRepository,
+} from './risk-report-evidence.js';
 import { edges, isEmptyJsTsRepository, nodes } from './schema.js';
 
 export interface GetRepositoryGraphInput {
@@ -225,7 +231,7 @@ const NODE_TYPE_RANK_SQL = sql<number>`CASE ${nodes.nodeType} WHEN 'folder' THEN
 export function createGraphQueryRepository(
   db: ArchonDatabase,
   options: GraphQueryRepositoryOptions = {},
-): GraphQueryRepository {
+): GraphQueryRepository & RiskReportEvidenceRepository {
   const limits = validateGraphQueryLimits(options.limits);
   const blastRadiusLimits = validateBlastRadiusLimits(options.blastRadiusLimits);
   const timeouts = options.timeouts ?? DEFAULT_GRAPH_READ_TX_TIMEOUT_CONFIG;
@@ -1295,11 +1301,18 @@ export function createGraphQueryRepository(
     return executeBlastRadiusQuery(db, input, blastRadiusLimits, timeouts);
   }
 
+  async function getRiskReportEvidence(
+    input: GetRiskReportEvidenceInput,
+  ): Promise<RiskReportInternalEvidenceBundle> {
+    return executeRiskReportEvidenceQuery(db, input, limits, blastRadiusLimits, timeouts);
+  }
+
   return {
     getRepositoryGraph,
     getNodeDetail,
     getNodeEdges,
     getRepositoryHubs,
     getBlastRadius,
+    getRiskReportEvidence,
   };
 }

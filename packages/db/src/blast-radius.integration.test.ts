@@ -16,8 +16,15 @@ import {
 } from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { HARD_MAX_BLAST_RADIUS_LIMITS, validateBlastRadiusLimits } from './blast-radius.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_BLAST_RADIUS_LIMITS,
+  HARD_MAX_BLAST_RADIUS_LIMITS,
+  assertBlastRadiusResponseBudget,
+  executeBlastRadiusInTransaction,
+  prepareBlastRadiusInput,
+  validateBlastRadiusLimits,
+} from './blast-radius.js';
 import {
   buildPoolConfig,
   createDbClient,
@@ -784,6 +791,7 @@ function makeComplexBlastGraph(): AnalysisOutput {
 describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)', () => {
   const testDbName = `archon_br_test_${randomBytes(6).toString('hex')}`;
   let adminPool: Pool | undefined;
+  let isolatedUrl: string | undefined;
   let clientA: DbClient | undefined;
   let clientB: DbClient | undefined;
   let ingestionRepo: IngestionRepository;
@@ -800,7 +808,7 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       throw new Error(`PostgreSQL unreachable at ${adminTarget}: ${detail}`, { cause: err });
     }
     await adminPool.query(`CREATE DATABASE "${testDbName}"`);
-    const isolatedUrl = replaceDatabaseName(env.DATABASE_URL, testDbName);
+    isolatedUrl = replaceDatabaseName(env.DATABASE_URL, testDbName);
     clientA = createDbClient({ databaseUrl: isolatedUrl, max: 6 });
     clientB = createDbClient({ databaseUrl: isolatedUrl, max: 6 });
     await runMigrations(clientA.db);
@@ -1419,6 +1427,22 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       'REPO_EXPIRED',
     );
 
+    // Capture authoritative pre-deletion blast-radius response at fixed t0
+    const preDeletionBlast = await graphRepo.getBlastRadius({
+      repoId: fanPub.repository.id,
+      nodeId: fanTarget.id,
+      maxDepth: 1,
+      hubThreshold: 30,
+      now: t0,
+    });
+    const preparedPreDeletion = prepareBlastRadiusInput({
+      repoId: fanPub.repository.id,
+      nodeId: fanTarget.id,
+      maxDepth: 1,
+      hubThreshold: 30,
+      now: t0,
+    });
+
     // Concurrent expiration under REPEATABLE READ READ ONLY: retain & drain BOTH promises safely
     const repoB = createIngestionRepository(clientB.db);
     let releaseGate!: () => void;
@@ -1444,14 +1468,20 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
         .select({ id: edges.id })
         .from(edges)
         .where(eq(edges.repoId, fanPub.repository.id));
-      return eRows.length;
+      // Execute extracted transaction-scoped traversal after concurrent deletion committed while snapshot remains active
+      const inSnapBlast = await executeBlastRadiusInTransaction(
+        tx,
+        preparedPreDeletion,
+        DEFAULT_BLAST_RADIUS_LIMITS,
+      );
+      return { edgeCount: eRows.length, blastResponse: inSnapBlast.response };
     }).catch((err: unknown) => {
       readErr = err;
       return null;
     });
 
     let deletePromise: Promise<readonly string[] | null> | undefined;
-    let snapEdgeCount: number | null;
+    let snapOutcome: { edgeCount: number; blastResponse: typeof preDeletionBlast } | null;
     let deletedIds: readonly string[] | null;
     try {
       await withTimeout(ready, 5_000, 'blast-radius snapshot ready');
@@ -1463,13 +1493,14 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
     } finally {
       releaseGate();
       await Promise.allSettled([snapPromise, deletePromise]);
-      snapEdgeCount = await snapPromise;
+      snapOutcome = await snapPromise;
     }
 
     expect(readErr).toBeNull();
     expect(deleteErr).toBeNull();
     expect(deletedIds).toContain(fanPub.repository.id);
-    expect(snapEdgeCount).toBe(63);
+    expect(snapOutcome?.edgeCount).toBe(63);
+    expect(snapOutcome?.blastResponse).toEqual(preDeletionBlast);
     await expectGraphError(
       graphRepo.getBlastRadius({
         repoId: fanPub.repository.id,
@@ -1478,6 +1509,330 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
         now: tPurge,
       }),
       'REPO_NOT_FOUND',
+    );
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(tx, preparedPreDeletion, DEFAULT_BLAST_RADIUS_LIMITS),
+      ),
+      'REPO_NOT_FOUND',
+    );
+  });
+
+  it('preserves full public/internal parity, single-connection caller-owned transaction isolation, budgets, and gating on executeBlastRadiusInTransaction', async () => {
+    if (clientA === undefined || isolatedUrl === undefined) {
+      throw new Error('Expected initialized clientA and isolatedUrl');
+    }
+    const t0 = new Date('2026-11-28T05:00:00.000Z');
+
+    // 1. Input preparation preserves UUID normalization, defaults, and invalid-input errors
+    const sampleRepoUpper = randomUUID().toUpperCase();
+    const sampleNodeUpper = randomUUID().toUpperCase();
+    const defaultPrepared = prepareBlastRadiusInput({
+      repoId: sampleRepoUpper,
+      nodeId: sampleNodeUpper,
+      now: t0,
+    });
+    expect(defaultPrepared).toEqual({
+      repoId: sampleRepoUpper.toLowerCase(),
+      nodeId: sampleNodeUpper.toLowerCase(),
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    });
+    expect(() =>
+      prepareBlastRadiusInput({ repoId: 'bad-uuid', nodeId: sampleNodeUpper, now: t0 }),
+    ).toThrow(GraphQueryError);
+    expect(() =>
+      prepareBlastRadiusInput({ repoId: sampleRepoUpper, nodeId: 'bad-uuid', now: t0 }),
+    ).toThrow(GraphQueryError);
+    expect(() =>
+      prepareBlastRadiusInput({
+        repoId: sampleRepoUpper,
+        nodeId: sampleNodeUpper,
+        maxDepth: 0,
+        now: t0,
+      }),
+    ).toThrow(GraphQueryError);
+    expect(() =>
+      prepareBlastRadiusInput({
+        repoId: sampleRepoUpper,
+        nodeId: sampleNodeUpper,
+        hubThreshold: 10_001,
+        now: t0,
+      }),
+    ).toThrow(GraphQueryError);
+
+    // Unprepared raw object rejected at runtime by executeBlastRadiusInTransaction
+    const forgedInput = {
+      repoId: sampleRepoUpper.toLowerCase(),
+      nodeId: sampleNodeUpper.toLowerCase(),
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    };
+    await expect(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(tx, forgedInput, DEFAULT_BLAST_RADIUS_LIMITS),
+      ),
+    ).rejects.toThrow(DbError);
+
+    // 2. Full public/internal parity across callable, private callable, file, and folder targets (depths 1..3)
+    const pubA = await publishFixtureRepo(ingestionRepo, {
+      owner: 'br-tx',
+      name: 'parity-a',
+      commitSha: 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+      output: makeComplexBlastGraph(),
+      now: t0,
+    });
+    const pubB = await publishFixtureRepo(ingestionRepo, {
+      owner: 'br-tx',
+      name: 'parity-b',
+      commitSha: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2',
+      output: makeComplexBlastGraph(),
+      now: t0,
+    });
+
+    const rawNodesA = await clientA.db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.repoId, pubA.repository.id));
+    const rawEdgesA = await clientA.db
+      .select()
+      .from(edges)
+      .where(eq(edges.repoId, pubA.repository.id));
+    const rawNodesB = await clientA.db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.repoId, pubB.repository.id));
+
+    const coreMethod = rawNodesA.find(
+      (n) => n.qualifiedName === 'src/core/sub/base.ts::class:Core::method:run',
+    );
+    const privateFn = rawNodesA.find(
+      (n) => n.qualifiedName === 'src/core/sub/base.ts::fn:privateOnly',
+    );
+    const baseFile = rawNodesA.find((n) => n.qualifiedName === 'file:src/core/sub/base.ts');
+    const coreFolder = rawNodesA.find((n) => n.qualifiedName === 'folder:src/core');
+    if (!coreMethod || !privateFn || !baseFile || !coreFolder) {
+      throw new Error('Expected parity fixture nodes');
+    }
+
+    for (const target of [coreMethod, privateFn, baseFile, coreFolder]) {
+      for (const maxDepth of [1, 2, 3] as const) {
+        const callInput = {
+          repoId: pubA.repository.id.toUpperCase(),
+          nodeId: target.id.toUpperCase(),
+          maxDepth,
+          hubThreshold: 30,
+          now: t0,
+        };
+        const publicRes = await graphRepo.getBlastRadius(callInput);
+        const prepared = prepareBlastRadiusInput(callInput);
+        const internalRes = await runBoundedReadTransaction(clientA.db, (tx) =>
+          executeBlastRadiusInTransaction(tx, prepared, DEFAULT_BLAST_RADIUS_LIMITS),
+        );
+
+        // Full response deep equality (including completeness metrics) + oracle parity + internal snapshot context
+        expect(internalRes.response).toEqual(publicRes);
+        expect(internalRes.repository.id).toBe(pubA.repository.id);
+        expect(internalRes.repository.commitSha).toBe(pubA.repository.commitSha);
+        expect(internalRes.repository.status).toBe('ready');
+        expect(internalRes.repository.graphPersistedAt).not.toBeNull();
+        expect(internalRes.target).toEqual({
+          id: target.id,
+          nodeType: target.nodeType,
+          name: target.name,
+          qualifiedName: target.qualifiedName,
+          filePath: target.filePath,
+          parentNodeId: target.parentNodeId,
+          isExported: target.isExported,
+          startLine: target.startLine,
+          endLine: target.endLine,
+        });
+
+        const oracle = runIndependentBlastRadiusOracle(rawNodesA, rawEdgesA, {
+          targetNodeId: target.id,
+          maxDepth,
+          hubThreshold: 30,
+        });
+        expect(internalRes.response.impactedNodes).toEqual(oracle.impactedNodes);
+        expect(internalRes.response.impactedFiles).toEqual(oracle.impactedFiles);
+        expect(internalRes.response.impactedFolders).toEqual(oracle.impactedFolders);
+      }
+    }
+
+    // 3. Single-connection ownership proof (max: 1, finite timeout) + nested tx.transaction() detection
+    const singleConnClient = createDbClient({
+      databaseUrl: isolatedUrl,
+      max: 1,
+      connectionTimeoutMillis: 1_000,
+    });
+    let acquireCount = 0;
+    const onAcquire = () => {
+      acquireCount += 1;
+    };
+    singleConnClient.pool.on('acquire', onAcquire);
+    try {
+      const prepared = prepareBlastRadiusInput({
+        repoId: pubA.repository.id,
+        nodeId: baseFile.id,
+        maxDepth: 3,
+        hubThreshold: 30,
+        now: t0,
+      });
+      const singleConnRes = await runBoundedReadTransaction(singleConnClient.db, async (tx) => {
+        expect(acquireCount).toBe(1);
+        const nestedTxSpy = vi.spyOn(tx, 'transaction');
+        try {
+          const out = await executeBlastRadiusInTransaction(
+            tx,
+            prepared,
+            DEFAULT_BLAST_RADIUS_LIMITS,
+          );
+          expect(nestedTxSpy).not.toHaveBeenCalled();
+          expect(acquireCount).toBe(1);
+          expect(singleConnClient.pool.totalCount).toBe(1);
+          expect(singleConnClient.pool.waitingCount).toBe(0);
+          return out;
+        } finally {
+          nestedTxSpy.mockRestore();
+        }
+      });
+      expect(acquireCount).toBe(1);
+      expect(singleConnRes.response.target.id).toBe(baseFile.id);
+    } finally {
+      singleConnClient.pool.off('acquire', onAcquire);
+      await singleConnClient.close();
+    }
+
+    // 4. Internal-path gating & repository isolation (missing repo, queued repo, missing target, cross-repo target)
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({ repoId: randomUUID(), nodeId: baseFile.id, now: t0 }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'REPO_NOT_FOUND',
+    );
+    const queuedRepo = await ingestionRepo.createOrGetActive({
+      githubUrl: 'https://github.com/br-tx/queued-internal',
+      owner: 'br-tx',
+      name: 'queued-internal',
+      defaultBranch: 'main',
+      commitSha: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3',
+      sizeKb: 10,
+      now: t0,
+    });
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({
+            repoId: queuedRepo.repository.id,
+            nodeId: baseFile.id,
+            now: t0,
+          }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'GRAPH_NOT_READY',
+    );
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({ repoId: pubA.repository.id, nodeId: randomUUID(), now: t0 }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'NODE_NOT_FOUND',
+    );
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({
+            repoId: pubA.repository.id,
+            nodeId: rawNodesB[0]?.id ?? randomUUID(),
+            now: t0,
+          }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'NODE_NOT_FOUND',
+    );
+
+    // 5. Internal-path traversal budget & exact serialized response-byte-budget boundary
+    const preparedFileD2 = prepareBlastRadiusInput({
+      repoId: pubA.repository.id,
+      nodeId: baseFile.id,
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    });
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          preparedFileD2,
+          validateBlastRadiusLimits({ maxCumulativeRawEdges: 2 }),
+        ),
+      ),
+      'BLAST_RADIUS_BUDGET_EXCEEDED',
+    );
+
+    const baselineRes = await graphRepo.getBlastRadius({
+      repoId: pubA.repository.id,
+      nodeId: baseFile.id,
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    });
+    const exactBytes = Buffer.byteLength(JSON.stringify(baselineRes), 'utf8');
+    expect(exactBytes).toBeGreaterThan(100);
+    expect(exactBytes).toBeLessThan(HARD_MAX_BLAST_RADIUS_LIMITS.maxResponseBytes);
+
+    // Public wrapper: exactBytes passes, exactBytes - 1 rejects with GRAPH_RESPONSE_TOO_LARGE
+    const exactByteRepo = createGraphQueryRepository(clientA.db, {
+      blastRadiusLimits: { maxResponseBytes: exactBytes },
+    });
+    expect(
+      await exactByteRepo.getBlastRadius({
+        repoId: pubA.repository.id,
+        nodeId: baseFile.id,
+        maxDepth: 2,
+        hubThreshold: 30,
+        now: t0,
+      }),
+    ).toEqual(baselineRes);
+
+    const underByteRepo = createGraphQueryRepository(clientA.db, {
+      blastRadiusLimits: { maxResponseBytes: exactBytes - 1 },
+    });
+    await expectGraphError(
+      underByteRepo.getBlastRadius({
+        repoId: pubA.repository.id,
+        nodeId: baseFile.id,
+        maxDepth: 2,
+        hubThreshold: 30,
+        now: t0,
+      }),
+      'GRAPH_RESPONSE_TOO_LARGE',
+    );
+
+    // Explicit helper: exactBytes passes, exactBytes - 1 throws GRAPH_RESPONSE_TOO_LARGE
+    const exactByteLimits = validateBlastRadiusLimits({ maxResponseBytes: exactBytes });
+    const underByteLimits = validateBlastRadiusLimits({ maxResponseBytes: exactBytes - 1 });
+    expect(() => {
+      assertBlastRadiusResponseBudget(baselineRes, exactByteLimits);
+    }).not.toThrow();
+    await expectGraphError(
+      Promise.resolve().then(() => {
+        assertBlastRadiusResponseBudget(baselineRes, underByteLimits);
+      }),
+      'GRAPH_RESPONSE_TOO_LARGE',
     );
   });
 });
