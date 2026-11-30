@@ -73,6 +73,7 @@ export const repositories = pgTable(
     errorCode: text('error_code'),
     errorMessage: text('error_message'),
     graphPersistedAt: timestamp('graph_persisted_at', { withTimezone: true }),
+    graphProvenanceVersion: integer('graph_provenance_version'),
     expiresAt: timestamp('expires_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -89,6 +90,10 @@ export const repositories = pgTable(
     check(
       'repositories_graph_persisted_at_check',
       sql`"graph_persisted_at" IS NULL OR "status" = 'ready'`,
+    ),
+    check(
+      'repositories_graph_provenance_version_check',
+      sql`"graph_provenance_version" IS NULL OR ("status" = 'ready' AND "graph_persisted_at" IS NOT NULL AND "graph_provenance_version" = 1)`,
     ),
     uniqueIndex('idx_repos_active_owner_name_sha')
       .on(table.owner, table.name, table.commitSha)
@@ -141,6 +146,9 @@ export const nodes = pgTable(
     endLine: integer('end_line'),
     contentHash: text('content_hash'),
     snippet: text('snippet'),
+    snippetStartLine: integer('snippet_start_line'),
+    snippetEndLine: integer('snippet_end_line'),
+    snippetTruncated: boolean('snippet_truncated'),
   },
   (table) => [
     unique('nodes_repo_id_id_unique').on(table.repoId, table.id),
@@ -167,6 +175,11 @@ export const nodes = pgTable(
       'nodes_non_folder_metadata_check',
       sql`"node_type" = 'folder' OR ("start_line" IS NOT NULL AND "end_line" IS NOT NULL AND "start_line" >= 1 AND "end_line" >= "start_line" AND "content_hash" IS NOT NULL AND length("content_hash") = 64 AND "content_hash" ~ '^[0-9a-f]{64}$' AND "snippet" IS NOT NULL)`,
     ),
+    // Structural row-level provenance guard only; complete graph-wide provenance consistency is enforced by validateAnalysisGraph().
+    check(
+      'nodes_snippet_provenance_check',
+      sql`("node_type" = 'folder' AND "snippet_start_line" IS NULL AND "snippet_end_line" IS NULL AND "snippet_truncated" IS NULL) OR ("node_type" <> 'folder' AND "snippet_start_line" IS NULL AND "snippet_end_line" IS NULL AND "snippet_truncated" IS NULL) OR ("node_type" <> 'folder' AND "snippet" IS NOT NULL AND "snippet" = '' AND "snippet_start_line" IS NULL AND "snippet_end_line" IS NULL AND "snippet_truncated" IS NOT NULL) OR ("node_type" <> 'folder' AND "snippet" IS NOT NULL AND length("snippet") > 0 AND "start_line" IS NOT NULL AND "end_line" IS NOT NULL AND "snippet_start_line" IS NOT NULL AND "snippet_end_line" IS NOT NULL AND "snippet_truncated" IS NOT NULL AND "snippet_start_line" >= 1 AND "snippet_start_line" = "start_line" AND "snippet_end_line" >= "snippet_start_line" AND "snippet_end_line" <= "end_line")`,
+    ),
     index('idx_nodes_repo_parent').on(table.repoId, table.parentNodeId),
     index('idx_nodes_repo_type').on(table.repoId, table.nodeType),
   ],
@@ -184,6 +197,9 @@ export const edges = pgTable(
     edgeType: text('edge_type').$type<EdgeType>().notNull(),
     callSiteLine: integer('call_site_line'),
     callSiteSnippet: text('call_site_snippet'),
+    callSiteSnippetStartLine: integer('call_site_snippet_start_line'),
+    callSiteSnippetEndLine: integer('call_site_snippet_end_line'),
+    callSiteSnippetTruncated: boolean('call_site_snippet_truncated'),
   },
   (table) => [
     foreignKey({
@@ -204,6 +220,11 @@ export const edges = pgTable(
     check(
       'edges_calls_metadata_check',
       sql`"edge_type" <> 'CALLS' OR ("call_site_line" IS NOT NULL AND "call_site_line" >= 1 AND "call_site_snippet" IS NOT NULL)`,
+    ),
+    // Structural row-level provenance guard only; source-file bounds, line-slot counts, and ±5-line context limits are enforced by validateAnalysisGraph().
+    check(
+      'edges_call_site_provenance_check',
+      sql`("edge_type" = 'IMPORTS' AND "call_site_snippet_start_line" IS NULL AND "call_site_snippet_end_line" IS NULL AND "call_site_snippet_truncated" IS NULL) OR ("edge_type" = 'CALLS' AND "call_site_snippet_start_line" IS NULL AND "call_site_snippet_end_line" IS NULL AND "call_site_snippet_truncated" IS NULL) OR ("edge_type" = 'CALLS' AND "call_site_snippet" IS NOT NULL AND "call_site_snippet" = '' AND "call_site_snippet_start_line" IS NULL AND "call_site_snippet_end_line" IS NULL AND "call_site_snippet_truncated" IS NOT NULL) OR ("edge_type" = 'CALLS' AND "call_site_snippet" IS NOT NULL AND length("call_site_snippet") > 0 AND "call_site_line" IS NOT NULL AND "call_site_snippet_start_line" IS NOT NULL AND "call_site_snippet_end_line" IS NOT NULL AND "call_site_snippet_truncated" IS NOT NULL AND "call_site_snippet_start_line" >= 1 AND "call_site_snippet_end_line" >= "call_site_snippet_start_line" AND "call_site_line" >= "call_site_snippet_start_line" AND "call_site_line" <= "call_site_snippet_end_line")`,
     ),
     uniqueIndex('idx_edges_unique_imports')
       .on(table.repoId, table.sourceNodeId, table.targetNodeId)

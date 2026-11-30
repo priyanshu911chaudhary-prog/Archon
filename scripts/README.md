@@ -697,3 +697,15 @@ The preceding Step 4.2, Step 4.3, and Phase 5.6 sections remain preserved as his
   - Supplemental run: `C:\dev\archon-eval\results\phase-6-5-supplemental-20261128-021247\` (default-budget/tight-budget `422` guards, edge pagination, embedded parser/read overlap).
   - Final recovery run: `C:\dev\archon-eval\results\phase-6-5-final-recovery-20261128-021824\` (normal-budget `429` rate-limit isolation/recovery, active-DB `SIGTERM` drain, historical Redis DB 15 cleanup, final combined audit).
 - See [docs/phase-6-graph-queries.md](../docs/phase-6-graph-queries.md) for measured latencies, `EXPLAIN` findings, memory bounds, SHA-256 provenance, and scope limitations.
+
+## Citation-Grounded AI Risk Report Validation (Phase 7.5)
+
+The historical frozen-file evaluation and Phase 4–6 benchmarks above retain their original source revisions, metrics and digests. Phase 7 modifies snippet provenance, parser contracts and evaluation serialization; do not assume historical graph digests are directly comparable to the new representation. Preserve the frozen manifests and score denominators. The new Phase 7 automated baseline is 469 unit + 79 integration tests (548 total, 66 suites).
+
+The accepted live AI workload used an external PowerShell 5.1 / Docker Desktop Linux harness, a pinned compiled application image, freshly migrated disposable PostgreSQL and Redis, and a directly seeded nine-file synthetic graph. It did not ingest a public repository or execute the parser during inference. The final full run `13372db4cd4e` passed R1–R5, with three local provider reservations, exact cache replay and 85.40 MiB observed cgroup peak under a 512 MiB limit. See [Phase 7 report](../docs/phase-7-ai-risk-reports.md) for details and caveats.
+
+External live harnesses, temporary credentials and raw evidence remain outside Git. A fresh clone alone cannot reproduce the exact historical live workload. Standard automated tests remain runnable, with the risk-report integration suite requiring a separate owned disposable Redis instance (see the Phase 7 report). Do not run that suite against shared or production Redis.
+
+### Deferred Phase 7.9 real-repository validation
+
+After Phase 7 merge, reuse the three pinned snapshots listed above for end-to-end ingestion, deterministic evidence and live Gemini risk reports. Compare graph projections and sampled scores using an explicitly compatible schema/projection; inspect any provenance-related representation changes instead of assuming byte-identical old digests. Select representative direct, transitive and complex targets before generation, review claims against pinned source, measure cold/cache latency and memory, and report quota and cleanup. This follow-up is planned, not a completed benchmark; the previous static/persistence/graph-query results do not establish real-repository AI accuracy.

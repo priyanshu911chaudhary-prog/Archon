@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { loadEnv } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, loadEnv } from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -10,8 +10,13 @@ import {
   type DbClient,
 } from './client.js';
 import { runMigrations } from './migrate.js';
-import { createIngestionRepository, type IngestionRepository } from './repository.js';
-import { ingestionJobs, isEmptyJsTsRepository, repositories } from './schema.js';
+import {
+  createIngestionRepository,
+  isLegacyReadyRepository,
+  isPersistedReadyRepository,
+  type IngestionRepository,
+} from './repository.js';
+import { edges, ingestionJobs, isEmptyJsTsRepository, nodes, repositories } from './schema.js';
 
 function replaceDatabaseName(databaseUrl: string, newDbName: string): string {
   const parsed = new URL(databaseUrl);
@@ -53,7 +58,32 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
     }
     if (adminPool) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -92,6 +122,7 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
       expect(result.repository.owner).toBe('pmndrs');
       expect(result.repository.name).toBe('zustand');
       expect(result.repository.expiresAt).not.toBeNull();
+      expect(result.repository.graphProvenanceVersion).toBeNull();
     }
 
     const dbClient = client;
@@ -109,6 +140,7 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
       .where(eq(ingestionJobs.repoId, first.repository.id));
 
     expect(repoRows).toHaveLength(1);
+    expect(repoRows[0]?.graphProvenanceVersion).toBeNull();
     expect(jobRows).toHaveLength(1);
   });
 
@@ -129,6 +161,7 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
       now: t0,
     });
     expect(firstAttempt.created).toBe(true);
+    expect(firstAttempt.repository.graphProvenanceVersion).toBeNull();
 
     const attached = await repo.attachBullMqJobId(firstAttempt.job.id, firstAttempt.job.id);
     expect(attached.attached).toBe(true);
@@ -190,13 +223,18 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
     });
     expect(retryAttempt.created).toBe(true);
     expect(retryAttempt.repository.id).not.toBe(firstAttempt.repository.id);
+    expect(retryAttempt.repository.graphProvenanceVersion).toBeNull();
   });
 
   it('bumps expires_at on ready user-repo reuse and keeps sample repo expires_at NULL', async () => {
+    const dbClient = client;
+    if (dbClient === undefined) {
+      throw new Error('Expected initialized DB client');
+    }
     const t0 = new Date('2026-11-21T08:00:00.000Z');
     const tLater = new Date('2026-11-23T08:00:00.000Z');
 
-    // User repo (authoritatively verified emptyJsTs = 0 supported files -> persisted ready)
+    // User repo (authoritatively verified emptyJsTs = 0 supported files -> persisted ready with marker 1)
     const userRepo = await repo.createOrGetVerifiedEmpty({
       githubUrl: 'https://github.com/acme/python-only',
       owner: 'acme',
@@ -209,10 +247,19 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
     });
     expect(userRepo.created).toBe(true);
     expect(userRepo.repository.graphPersistedAt?.getTime()).toBe(t0.getTime());
+    expect(userRepo.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    expect(userRepo.job.stage).toBe('ready');
+    expect(userRepo.job.progressPct).toBe(100);
     expect(isEmptyJsTsRepository(userRepo.repository)).toBe(true);
+    expect(
+      await dbClient.db.select().from(nodes).where(eq(nodes.repoId, userRepo.repository.id)),
+    ).toEqual([]);
+    expect(
+      await dbClient.db.select().from(edges).where(eq(edges.repoId, userRepo.repository.id)),
+    ).toEqual([]);
     const initialExpiryMs = userRepo.repository.expiresAt?.getTime() ?? 0;
 
-    // Reusing a persisted-ready user repo bumps expires_at without replacing it
+    // Reusing a versioned persisted-ready user repo bumps expires_at and retains marker 1 & identity
     const reusedUser = await repo.createOrGetActive({
       githubUrl: 'https://github.com/acme/python-only',
       owner: 'acme',
@@ -225,25 +272,25 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
     });
     expect(reusedUser.created).toBe(false);
     expect(reusedUser.repository.id).toBe(userRepo.repository.id);
+    expect(reusedUser.job.id).toBe(userRepo.job.id);
+    expect(reusedUser.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect((reusedUser.repository.expiresAt?.getTime() ?? 0) > initialExpiryMs).toBe(true);
 
-    // Persisted-ready sample repo stays expires_at = NULL even on reuse
+    // Historical persisted-ready sample repo stays expires_at = NULL and graphProvenanceVersion = NULL on reuse
+    const sampleSha = '298a8857c7128a0d121e7f699dfd729f23b3966d';
     const sampleRepo = await repo.createOrGetActive({
       githubUrl: 'https://github.com/shadcn-ui/taxonomy',
       owner: 'shadcn-ui',
       name: 'taxonomy',
       defaultBranch: 'main',
-      commitSha: '298a8857c7128a0d121e7f699dfd729f23b3966d',
+      commitSha: sampleSha,
       sizeKb: 14602,
       fileCount: 129,
       isSample: true,
       initialStatus: 'ready',
       now: t0,
     });
-    const dbClient = client;
-    if (dbClient === undefined) {
-      throw new Error('Expected initialized DB client');
-    }
+    expect(sampleRepo.repository.graphProvenanceVersion).toBeNull();
     await dbClient.db
       .update(repositories)
       .set({ graphPersistedAt: t0 })
@@ -257,14 +304,25 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
       owner: 'shadcn-ui',
       name: 'taxonomy',
       defaultBranch: 'main',
-      commitSha: '298a8857c7128a0d121e7f699dfd729f23b3966d',
+      commitSha: sampleSha,
       sizeKb: 14602,
       isSample: true,
       now: tLater,
     });
     expect(reusedSample.created).toBe(false);
     expect(reusedSample.repository.id).toBe(sampleRepo.repository.id);
+    expect(reusedSample.job.id).toBe(sampleRepo.job.id);
     expect(reusedSample.repository.expiresAt).toBeNull();
+    expect(reusedSample.repository.graphProvenanceVersion).toBeNull();
+    expect(
+      await dbClient.db.select().from(repositories).where(eq(repositories.commitSha, sampleSha)),
+    ).toHaveLength(1);
+    expect(
+      await dbClient.db
+        .select()
+        .from(ingestionJobs)
+        .where(eq(ingestionJobs.repoId, sampleRepo.repository.id)),
+    ).toHaveLength(1);
   });
 
   it('supports heartbeat touch and sweeps only stale non-terminal jobs to failed with JOB_TIMEOUT', async () => {
@@ -338,11 +396,13 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
     const staleLoaded = await repo.findJobWithRepository(staleOne.job.id);
     expect(staleLoaded?.repository.status).toBe('failed');
     expect(staleLoaded?.repository.errorCode).toBe('JOB_TIMEOUT');
+    expect(staleLoaded?.repository.graphProvenanceVersion).toBeNull();
     expect(staleLoaded?.job.stage).toBe('failed');
     expect(staleLoaded?.job.errorDetail).toBe('JOB_TIMEOUT');
 
     const activeLoaded = await repo.findJobWithRepository(activeOne.job.id);
     expect(activeLoaded?.repository.status).toBe('cloning');
+    expect(activeLoaded?.repository.graphProvenanceVersion).toBeNull();
     expect(activeLoaded?.job.stage).toBe('cloning');
     expect(activeLoaded?.repository.updatedAt.getTime()).toBe(tHeartbeat.getTime());
 
@@ -353,5 +413,75 @@ describe('IngestionRepository (PostgreSQL integration)', () => {
     expect(deadBeat.outcome).toBe('terminal');
     const staleAfterDeadBeat = await repo.findJobWithRepository(staleOne.job.id);
     expect(staleAfterDeadBeat?.repository.updatedAt.getTime()).toBe(tSweep.getTime());
+  });
+
+  it('reuses a historical persisted-ready non-sample repository without replacement, preserving NULL provenance and extending TTL', async () => {
+    const dbClient = client;
+    if (dbClient === undefined) {
+      throw new Error('Expected initialized DB client');
+    }
+
+    const shaHist = '5555555555555555555555555555555555555555';
+    const t0 = new Date('2026-11-21T08:00:00.000Z');
+    const tLater = new Date('2026-11-24T08:00:00.000Z');
+
+    // Construct a genuinely historical persisted-ready non-sample repository (graphPersistedAt set, marker NULL)
+    const hist = await repo.createOrGetActive({
+      githubUrl: 'https://github.com/acme/hist-nonsample',
+      owner: 'acme',
+      name: 'hist-nonsample',
+      defaultBranch: 'main',
+      commitSha: shaHist,
+      sizeKb: 80,
+      fileCount: 12,
+      isSample: false,
+      initialStatus: 'ready',
+      ttlDays: 7,
+      now: t0,
+    });
+    expect(hist.repository.graphProvenanceVersion).toBeNull();
+    await dbClient.db
+      .update(repositories)
+      .set({ graphPersistedAt: t0 })
+      .where(eq(repositories.id, hist.repository.id));
+
+    const seeded = await repo.findJobWithRepository(hist.job.id);
+    if (seeded === null) {
+      throw new Error('Expected seeded historical repository');
+    }
+    expect(isLegacyReadyRepository(seeded.repository)).toBe(false);
+    expect(isPersistedReadyRepository(seeded.repository)).toBe(true);
+    expect(seeded.repository.graphProvenanceVersion).toBeNull();
+    const initialExpiryMs = seeded.repository.expiresAt?.getTime() ?? 0;
+
+    // Reuse must NOT supersede or create a replacement repository/job solely because provenance is NULL
+    const reused = await repo.createOrGetActive({
+      githubUrl: 'https://github.com/acme/hist-nonsample',
+      owner: 'acme',
+      name: 'hist-nonsample',
+      defaultBranch: 'main',
+      commitSha: shaHist,
+      sizeKb: 80,
+      fileCount: 12,
+      ttlDays: 7,
+      now: tLater,
+    });
+    expect(reused.created).toBe(false);
+    expect(reused.repository.id).toBe(hist.repository.id);
+    expect(reused.job.id).toBe(hist.job.id);
+    expect(reused.repository.graphProvenanceVersion).toBeNull();
+    expect((reused.repository.expiresAt?.getTime() ?? 0) > initialExpiryMs).toBe(true);
+
+    const persistedRepos = await dbClient.db
+      .select()
+      .from(repositories)
+      .where(eq(repositories.commitSha, shaHist));
+    const persistedJobs = await dbClient.db
+      .select()
+      .from(ingestionJobs)
+      .where(eq(ingestionJobs.repoId, hist.repository.id));
+    expect(persistedRepos).toHaveLength(1);
+    expect(persistedRepos[0]?.graphProvenanceVersion).toBeNull();
+    expect(persistedJobs).toHaveLength(1);
   });
 });

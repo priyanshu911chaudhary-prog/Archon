@@ -12,10 +12,11 @@ This document provides durable engineering context for continuing Archon across 
 
 ### Verified implementation baseline
 
-- Active branch: `feat/phase-6-graph-queries` at code commit `76ab23f327ea1fd9da031fbf04901d8452c36770` (Phase 6.1–6.5 complete; Phase 6.5C documentation and PR preparation on top of `76ab23f`; pending PR merge to `main`).
-- Local regression baseline: **379 passing tests across 49 suites** (334 unit + 45 Docker-backed integration tests).
-- Prior merged milestones: PR #10 (`b2fc5aa`), PR #11 (`785433a`), PR #12 (`4d4d18e`), and PR #13 (`851d00e`, Phase 5 Graph Persistence).
-- Next implementation milestone, pending Phase 6 PR merge: **Phase 7: Citation-Grounded Gemini Risk Reports** (starting with Phase 7.1 architecture review).
+- Accepted implementation snapshot: `feat/phase-7-ai-risk-reports`, based on HEAD `24a5c665149edb5acf22ce7690faa8ebae729399` with 82 modified/untracked source files relative to that HEAD, including the five Phase 7.5C semantic/cache corrections. HEAD alone does not identify the tested source tree. Final Git checkpoint and PR merge are pending at authoring time.
+- Local regression baseline: **548 passing tests across 66 suites** (469 unit / 52 suites + 79 Docker-backed integration / 14 suites, including all 13 risk-report route integration tests).
+- Prior merged milestones: PR #10 (`b2fc5aa`), #11 (`785433a`), #12 (`4d4d18e`), #13 (`851d00e`), and #14 (`16300f2`, Phase 6 Graph Queries).
+- Phase 7 controlled synthetic live acceptance: 5/5 final scenarios, independently reviewed with minor caveats. See [Phase 7 report](./phase-7-ai-risk-reports.md).
+- Next scope: finalize Phase 7 Git/CI/merge, then Phase 7.9 live risk-report validation on the three frozen public repositories before moving to Phase 8 UI.
 
 This document does not replace inspecting actual source code.
 
@@ -27,19 +28,19 @@ Its intended users include onboarding engineers, developers refactoring shared m
 
 Archon separates deterministic structural truth from semantic AI reasoning. Dependency graph extraction must remain independent of any LLM.
 
-| Capability                   | Original requirement                                            | Implementation status                   |
-| ---------------------------- | --------------------------------------------------------------- | --------------------------------------- |
-| Repository ingestion         | Public JS/TS repositories, up to 500 supported files and 50 MiB | Implemented                             |
-| Static dependency extraction | At least 95% sampled static-edge recall target                  | Implemented and evaluated               |
-| Graph persistence            | PostgreSQL nodes and edges with atomic publication and fencing  | Implemented (Phase 5)                   |
-| Graph query APIs             | Persisted graph read endpoints and snippet retrieval            | Implemented (Phase 6, pending PR merge) |
-| Blast radius                 | Direct callers/importers and 2-3 hop transitive impact          | Implemented (Phase 6, pending PR merge) |
-| Hub detection                | Configurable incoming-edge threshold, default 30                | Implemented (Phase 6, pending PR merge) |
-| Semantic zoom                | Folder, file, and callable graph navigation (backend API)       | Implemented (Phase 6 API; UI planned)   |
-| AI risk reports              | Exact file and line citations                                   | Planned                                 |
-| Sample repositories          | Pre-indexed demonstration experience                            | Planned                                 |
-| Semantic search              | Embeddings with keyword fallback                                | Planned                                 |
-| Optional features            | Diff analysis and export                                        | Deferred                                |
+| Capability                   | Original requirement                                            | Implementation status                       |
+| ---------------------------- | --------------------------------------------------------------- | ------------------------------------------- |
+| Repository ingestion         | Public JS/TS repositories, up to 500 supported files and 50 MiB | Implemented                                 |
+| Static dependency extraction | At least 95% sampled static-edge recall target                  | Implemented and evaluated                   |
+| Graph persistence            | PostgreSQL nodes and edges with atomic publication and fencing  | Implemented (Phase 5)                       |
+| Graph query APIs             | Persisted graph read endpoints and snippet retrieval            | Implemented (Phase 6, merged)               |
+| Blast radius                 | Direct callers/importers and 2-3 hop transitive impact          | Implemented (Phase 6, merged)               |
+| Hub detection                | Configurable incoming-edge threshold, default 30                | Implemented (Phase 6, merged)               |
+| Semantic zoom                | Folder, file, and callable graph navigation (backend API)       | Implemented (Phase 6 API; UI planned)       |
+| AI risk reports              | Exact file and line citations                                   | Implemented (Phase 7; synthetic acceptance) |
+| Sample repositories          | Pre-indexed demonstration experience                            | Planned                                     |
+| Semantic search              | Embeddings with keyword fallback                                | Planned                                     |
+| Optional features            | Diff analysis and export                                        | Deferred                                    |
 
 Original performance stretch targets:
 
@@ -72,11 +73,12 @@ MVP non-goals include private repositories, GitHub OAuth, additional programming
 - ts-morph 28.0.0 with bundled TypeScript 6.0.2.
 - Vitest, ESLint, Prettier, Husky, and commitlint.
 - GitHub Actions with required Quality, Dependency Audit, and Secret Scan checks.
+- Gemini HTTPS structured-output risk reports, with server-side citation validation and independent Redis quota/cache/rate-limit controls.
 
 ### Planned stack
 
 - Next.js App Router, React Flow, Tailwind, and TanStack Query.
-- Gemini API for citation-grounded risk reports and embeddings.
+- Gemini embeddings for semantic search (risk-report Gemini integration is implemented).
 - Vercel frontend hosting.
 - Render API and embedded worker hosting.
 - Neon PostgreSQL and Upstash Redis.
@@ -85,43 +87,45 @@ These hosting services are planned, not verified production deployments.
 
 ## 4. Monorepo Organization
 
-| Path              | Responsibility                                                                                    |
-| ----------------- | ------------------------------------------------------------------------------------------------- |
-| `apps/api`        | Fastify API, GitHub prechecks, ingestion service, queue integration, and optional embedded worker |
-| `apps/worker`     | BullMQ processing, tarball extraction, isolated parser execution, and lifecycle supervision       |
-| `apps/web`        | Reserved frontend workspace; application not yet implemented                                      |
-| `packages/core`   | Deterministic static analysis and graph extraction                                                |
-| `packages/db`     | PostgreSQL schema, migrations, graph validation/batching, ownership fencing, and repositories     |
-| `packages/shared` | Environment validation, logging, shared graph contracts, and parser IPC                           |
-| `scripts`         | Evaluation tooling, frozen ground truth, and parser benchmarks                                    |
-| `docs`            | Engineering documentation and validation reports                                                  |
+| Path              | Responsibility                                                                                |
+| ----------------- | --------------------------------------------------------------------------------------------- |
+| `apps/api`        | Fastify API, ingestion, graph queries, risk reports, and optional embedded worker             |
+| `apps/worker`     | BullMQ processing, tarball extraction, isolated parser execution, and lifecycle supervision   |
+| `apps/web`        | Reserved frontend workspace; application not yet implemented                                  |
+| `packages/core`   | Deterministic static analysis and graph extraction                                            |
+| `packages/db`     | PostgreSQL schema, migrations, graph validation/batching, ownership fencing, and repositories |
+| `packages/shared` | Environment validation, logging, graph and risk-report contracts, and parser IPC              |
+| `scripts`         | Evaluation tooling, frozen ground truth, and parser benchmarks                                |
+| `docs`            | Engineering documentation and validation reports                                              |
 
 The static-analysis core remains independent of HTTP, PostgreSQL, Redis, and LLM services.
 
 ## 5. Completed Milestones
 
-| Phase          | Completed scope                                                                                   |
-| -------------- | ------------------------------------------------------------------------------------------------- |
-| Phase 0        | PRD, architecture, initial data-model proposals, and roadmap                                      |
-| Phase 1        | Monorepo, TypeScript tooling, shared infrastructure, and local Docker services                    |
-| Phase 2        | CI, dependency auditing, secret scanning, and branch protection                                   |
-| Phase 3        | Repository ingestion, safe archive extraction, PostgreSQL state management, and BullMQ processing |
-| Phase 4.1-4.2a | Workspace discovery, config loading, deterministic nodes, and IMPORTS extraction                  |
-| Phase 4.2b     | CALLS extraction, JSX support, frozen evaluation, and targeted parser corrections                 |
-| Phase 4.3      | Parser subprocess isolation, production integration, lifecycle supervision, and memory validation |
-| Phase 4.5      | Incremental development workflow and durable project context                                      |
-| Phase 5.1-5.2  | Graph persistence architecture review, `nodes`/`edges` schema, constraints, and migration `0001`  |
-| Phase 5.3      | Delivery-generation fencing, `NOWAIT` heartbeats, enqueue safety, legacy recovery, expiry safety  |
-| Phase 5.4-5.5  | Graph validation/batch planner, atomic publication, COMMIT reconciliation, count invariants       |
-| Phase 5.6-5.7  | Constrained 512 MiB Linux persistence benchmark, evidence audit, documentation, and PR prep       |
-| Phase 6.1-6.2  | Graph query architecture, shared contracts, semantic zoom, hubs, node/edge detail, and cursors    |
-| Phase 6.3-6.4  | Deterministic bounded-frontier BFS blast radius, Fastify routes, admission gate, and rate limits  |
-| Phase 6.5      | Constrained 512 MiB Linux latency/resource validation, EXPLAIN audit, documentation, and PR prep  |
+| Phase          | Completed scope                                                                                                                                      |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Phase 0        | PRD, architecture, initial data-model proposals, and roadmap                                                                                         |
+| Phase 1        | Monorepo, TypeScript tooling, shared infrastructure, and local Docker services                                                                       |
+| Phase 2        | CI, dependency auditing, secret scanning, and branch protection                                                                                      |
+| Phase 3        | Repository ingestion, safe archive extraction, PostgreSQL state management, and BullMQ processing                                                    |
+| Phase 4.1-4.2a | Workspace discovery, config loading, deterministic nodes, and IMPORTS extraction                                                                     |
+| Phase 4.2b     | CALLS extraction, JSX support, frozen evaluation, and targeted parser corrections                                                                    |
+| Phase 4.3      | Parser subprocess isolation, production integration, lifecycle supervision, and memory validation                                                    |
+| Phase 4.5      | Incremental development workflow and durable project context                                                                                         |
+| Phase 5.1-5.2  | Graph persistence architecture review, `nodes`/`edges` schema, constraints, and migration `0001`                                                     |
+| Phase 5.3      | Delivery-generation fencing, `NOWAIT` heartbeats, enqueue safety, legacy recovery, expiry safety                                                     |
+| Phase 5.4-5.5  | Graph validation/batch planner, atomic publication, COMMIT reconciliation, count invariants                                                          |
+| Phase 5.6-5.7  | Constrained 512 MiB Linux persistence benchmark, evidence audit, documentation, and PR prep                                                          |
+| Phase 6.1-6.2  | Graph query architecture, shared contracts, semantic zoom, hubs, node/edge detail, and cursors                                                       |
+| Phase 6.3-6.4  | Deterministic bounded-frontier BFS blast radius, Fastify routes, admission gate, and rate limits                                                     |
+| Phase 6.5      | Constrained 512 MiB Linux latency/resource validation, EXPLAIN audit, documentation, and PR prep                                                     |
+| Phase 7.1–7.4  | Versioned snippet provenance, migration 0002, bounded evidence retrieval, redaction, structured inference, cache/quota/admission and API integration |
+| Phase 7.5      | Controlled synthetic live acceptance, semantic grounding correction, final full run and independent review                                           |
 
 Key implementation checkpoints:
 
 - Merged on `main`: PR #8 (`a2cc2a5`), PR #9 (`ea66fb6`), PR #10 (`b2fc5aa`), PR #11 (`785433a`), PR #12 (`4d4d18e`), PR #13 (`851d00e`).
-- Phase 6 branch (`9ef2962` -> `76ab23f`, pending PR merge): Graph query APIs, semantic zoom, bounded BFS blast radius, hub detection, shared Redis rate limiting, and concurrency admission.
+- Phase 6 branch (`9ef2962` -> `76ab23f`, merged as `16300f2` via PR #14): Graph query APIs, semantic zoom, bounded BFS blast radius, hub detection, shared Redis rate limiting, and concurrency admission.
 
 ## 6. Current Ingestion Architecture
 
@@ -150,9 +154,15 @@ Implemented endpoints:
 - `GET /api/v1/repos/:repoId/nodes/:nodeId/blast-radius`: deterministic 1–3 hop reverse-edge blast radius (zero snippets).
 - `GET /api/v1/repos/:repoId/hubs`: cursor-paginated hub detection (`inDegreeDistinct > threshold` or `file_rollup`).
 
+- `POST /api/v1/repos/:repoId/nodes/:nodeId/risk-report`: strict JSON request, deterministic facts plus generated/insufficient/degraded analysis and server-resolved citations. The provider receives bounded redacted evidence, not the entire repository. HTTP responses use `Cache-Control: no-store`; successful generated reports may be cached internally in Redis.
+
 ### Historical Phase 4 vs. Current Production Behavior
 
-In Phase 4, production workers invoked `noopAnalysisResultHandoff` and executed a separate conditional `ready` transition without persisted graph rows. In Phase 5, every completed ingestion atomically persists `nodes` and `edges` to PostgreSQL before reaching `ready`. In Phase 6 (pending PR merge), all five `GET`/`HEAD` graph query endpoints are exposed over persisted-ready snapshots under `REPEATABLE READ READ ONLY` transactions, shared Redis graph-read rate limiting, and `2`/`3` concurrency admission.
+In Phase 4, production workers invoked `noopAnalysisResultHandoff` and executed a separate conditional `ready` transition without persisted graph rows. In Phase 5, every completed ingestion atomically persists `nodes` and `edges` to PostgreSQL before reaching `ready`. In Phase 6 (merged), all five `GET`/`HEAD` graph query endpoints are exposed over persisted-ready snapshots under `REPEATABLE READ READ ONLY` transactions, shared Redis graph-read rate limiting, and `2`/`3` concurrency admission.
+
+### Phase 7 risk-report pipeline
+
+Read persisted-ready graph and bounded evidence in a consistent database snapshot, prepare provenance-checked and redacted evidence, check sufficient dependent evidence, consult the versioned internal cache, reserve quota before each provider attempt, validate structured output and citations, and return deterministic facts separately from model reasoning. Admission is bounded to one embedded or two standalone requests; the overall service deadline includes subordinate operations. Provider failures remain explicit HTTP errors, not fabricated successful reports. See [Phase 7 architecture and contracts](./phase-7-ai-risk-reports.md).
 
 ## 7. Static-Analysis Architecture
 
@@ -188,7 +198,7 @@ Refer to the actual core implementation for exact behavior and supported syntax.
 
 ## 8. Database Implementation Status
 
-Implemented schema tables in `packages/db/src/schema.ts` (migrations `0000` and `0001`):
+Implemented schema tables in `packages/db/src/schema.ts` (migrations `0000`, `0001`, and `0002`):
 
 - `repositories` (with `graph_persisted_at` CHECK `"graph_persisted_at" IS NULL OR "status" = 'ready'`).
 - `ingestion_jobs` (with `attempt_generation >= 0`).
@@ -196,6 +206,8 @@ Implemented schema tables in `packages/db/src/schema.ts` (migrations `0000` and 
 - `edges` (composite source/target cascade FKs, `IMPORTS`/`CALLS` checks, partial unique edge indexes, forward/reverse traversal indexes).
 
 Implemented repository and persistence guarantees (`packages/db/src/repository.ts`, `graph-persistence.ts`, `errors.ts`): PG 17 bounded transactions, mandatory `IngestionAttemptOwnership` fencing, repository-first locking, `NOWAIT` heartbeats, pre-claim enqueue-failure fencing, atomic legacy-ready recovery with retained sample-identity preservation, explicit `createOrGetVerifiedEmpty`, bounded `SKIP LOCKED` stale-job sweeping and terminal-only expiration deletion, pre-transaction graph validation/batching, single-transaction `publishRepositoryGraph`, locked `reconcilePublishedAttempt`, and authoritative count validation (`resolvePublicationCounts`).
+
+Migration `0002_lyrical_weapon_omega.sql` adds nullable node/call-site snippet line ranges and truncation flags, plus repository `graph_provenance_version` and CHECK constraints. New publication persists provenance atomically; legacy graphs with absent provenance are not retroactively assigned invented citation coordinates. Physical line indexing and provenance validation are part of the Phase 7 parser changes.
 
 ## 9. Parser Isolation and Resource Ownership
 
@@ -232,9 +244,15 @@ V8 old-space is not a complete process-memory limit. Subprocess isolation reduce
 
 Disabling standard library loading preserved the three frozen reference graphs but is not universally equivalent to library-enabled analysis.
 
-## 10. Verified Phase 4, Phase 5 and Phase 6 Results
+## 10. Verified Phase 4–7 Results
 
-### Phase 6 automated verification and Linux Graph API validation (`76ab23f`, pending PR merge)
+### Phase 7 automated verification and controlled live validation (2026-11-30)
+
+- **548 passing tests:** 469 unit + 79 integration (66 suites total), strict formatting/lint/typecheck/build passed. Dedicated Redis ownership verification is required for all 13 risk-report route integration tests.
+- Final full live run `13372db4cd4e`: 5/5 scenarios, three provider reservations, no corrective retries, 2.65–4.03 s cold observations, 55.86 ms exact cache replay, 85.40 MiB cgroup peak (512 MiB ceiling, 865 samples, zero swap/OOM/restarts). Accepted with minor semantic caveats; no real-repository live inference or concurrent parser/inference acceptance claimed.
+- Corrected image manifest and evidence archive identities, semantic limitations, failure history, and reproduction boundaries are recorded in [Phase 7 report](./phase-7-ai-risk-reports.md).
+
+### Phase 6 automated verification and Linux Graph API validation (`76ab23f`, historical pre-merge baseline)
 
 - **Automated baseline:** **334 unit tests across 39 suites** + **45 Docker-backed integration tests across 10 suites** = **379 passing tests across 49 suites**.
 - **Phase 6.5 constrained Linux validation (`archon-phase65-bench:76ab23f-20261128-015659`, 512 MiB, `swap.max = 0`, external PG/Redis; combined across original, supplemental, and final recovery runs):** 700/700 valid primary blast-radius responses (p95 `6.00`–`48.86 ms`, all `< 200 ms`, 7/7 representative node-hop oracle parity), 150/150 valid secondary endpoint responses (p95 `13.41`–`114.28 ms`), verified non-overlapping edge pagination, 5 captured Drizzle `EXPLAIN (ANALYZE, BUFFERS)` plans with 0 shared read blocks, pre-shutdown cgroup peaks of `75.07 MiB` standalone (`+24.84 MiB` idle delta) and `188.46 MiB` embedded (`+10.16 MiB` idle delta), zero recorded OOM events with swap disabled, verified `422`/`429` guards, embedded parser/read overlap, active-DB `SIGTERM` drain (`HTTP 200`, `exit 0`), and verified cleanup. See [docs/phase-6-graph-queries.md](./phase-6-graph-queries.md).
@@ -323,9 +341,9 @@ The live Zustand revision differed from its frozen evaluation revision. Matching
 - The evaluation is not held-out generalization evidence.
 - The integrated service gate is not a p95 latency benchmark.
 - The tested repositories do not prove arbitrary 500-file capacity.
-- Graph persistence was absent from the integrated memory workload.
+- Graph persistence was absent from the historical Phase 4 integrated memory workload.
 - PostgreSQL and Redis clients were already included in the service architecture.
-- Future graph-writing buffers and query workloads require separate validation.
+- Graph-writing buffers and query workloads were separately evaluated in Phases 5 and 6; simultaneous ingestion and AI inference remain unverified.
 - Observed memory margin is not guaranteed future capacity.
 
 Detailed methodology and results are maintained in the existing Phase 4 report and evaluation guide.
@@ -374,10 +392,10 @@ A synthetic test-fixture secret-scan false positive was corrected narrowly befor
 
 ## 12. Known Limitations and Technical Debt
 
-- Interactive frontend (`apps/web`), AI risk reports, vector embeddings, semantic search, and cloud deployment are not yet implemented.
+- Interactive frontend (`apps/web`), vector embeddings, semantic search, and cloud deployment are not yet implemented. AI risk reports are implemented; structural citation validity does not guarantee semantic entailment.
 - Phase 6.5 `EXPLAIN` audit noted `hubs_or_nodes` exported-target selection scanned `480`/`2,400` bitmap index rows to return `15` rows (non-blocking watch item for larger future repos).
 - Pre-shutdown idle memory increases (`+50.75 MiB` in Phase 5.6; `+24.84 MiB` standalone / `+10.16 MiB` embedded in Phase 6.5) do not prove leak-free long-term operation.
-- Hosted cloud p95 latency and AI risk report latency remain unverified (Phase 6.5 `< 200 ms` p95 was measured on local Docker/WSL2 with external PG/Redis).
+- Hosted cloud p95 latency and AI report p95 remain unverified. Phase 6.5 graph-query p95 was measured on local Docker/WSL2; Phase 7 has only three cold observations in the final synthetic run. Public-repository AI quality and combined ingestion/inference memory are deferred.
 - A known moderate dev-dependency audit finding remains in the `drizzle-kit` dependency chain.
 - Conservative static-analysis limitations remain.
 
@@ -385,7 +403,8 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 
 ## 13. Remaining Roadmap
 
-- **Phase 7:** Citation-grounded Gemini risk reports (next milestone, pending Phase 6 PR merge).
+- **Phase 7.6–7.8:** Documentation, final checkpoint, CI and squash merge.
+- **Phase 7.9:** Deferred real-repository live validation of the merged Phase 7 implementation on the three frozen public snapshots (Zustand, Payments, Taxonomy).
 - **Phase 8:** Interactive semantic-zoom architecture map.
 - **Phase 9:** Blast-radius UI and snippet inspection.
 - **Phase 10:** Embeddings and semantic search.
@@ -394,7 +413,7 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 
 ### Immediate next scope
 
-Pending merge of the Phase 6 PR, **Phase 7.1** is a read-only architecture review for Citation-Grounded Gemini Risk Reports covering deterministic blast-radius/snippet context assembly, strict citation grounding to persisted `(filePath, startLine, endLine, callSiteLine)` records, Gemini API client isolation/timeouts/quotas, rate limiting, and fallback/degraded error contracts. No Phase 7 implementation is authorized by this handoff.
+Finalize the accepted Phase 7 implementation through the feature-branch checkpoint and required PR checks. After merge, plan Phase 7.9 against the exact pinned commits above, using isolated resources, bounded provider reservations and independent source/claim review. No new production changes are required merely to begin validation; investigate any actual regression separately. Phase 8 UI follows this deferred validation.
 
 ## 14. Starting a New AI Conversation
 
@@ -428,6 +447,7 @@ The developer retains control over all repository operations.
 
 - [Project README](../README.md)
 - [Contribution and Development Workflow](../CONTRIBUTING.md)
+- [Phase 7 AI Risk Reports and Live Acceptance](./phase-7-ai-risk-reports.md)
 - [Phase 6 Graph Queries and Blast-Radius Report](./phase-6-graph-queries.md)
 - [Phase 5 Graph Persistence Report](./phase-5-graph-persistence.md)
 - [Phase 4 Parser Isolation and Validation Report](./phase-4-parser-isolation.md)
@@ -458,5 +478,7 @@ The following evidence is stored outside Git under `C:\dev\archon-eval\`:
 - `results/phase-6-5-supplemental-20261128-021247/combined-acceptance-audit.json`
 - `results/phase-6-5-final-recovery-20261128-021824/final-combined-acceptance-audit.json`
 - `results/phase-6-5-final-recovery-20261128-021824/final-combined-acceptance-report.md`
+
+Phase 7 evidence was exported to `%TEMP%` as `archon-phase-7-final-evidence-20261130-233929.zip` (SHA-256 `7e2ffc817a83a6c94d99aff4dc6569fdfc6b8b972dffb53267ff394e2bff1dc2`). Preserve a durable external copy; see the Phase 7 report for the complete acceptance scope.
 
 Preserve the original evidence and immutable evaluation manifests. Do not commit raw experiment records or downloaded repository snapshots.

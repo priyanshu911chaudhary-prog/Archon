@@ -6,7 +6,54 @@ import {
   type IngestionQueue,
   type IngestionWorker,
 } from './queue.js';
-import { closeRedisClient, type ClosableRedisClient } from './redis.js';
+import {
+  RedisCloseUnconfirmedError,
+  closeRedisClient,
+  type ClosableRedisClient,
+  type ConfirmedRedisCloseResult,
+} from './redis.js';
+
+export const CONFIRMED_REDIS_CLOSER_LABELS = Object.freeze([
+  'risk_report_rate_limit_redis',
+  'risk_report_ai_redis',
+  'risk_report_quota_redis',
+  'risk_report_cache_redis',
+] as const);
+
+export type ConfirmedRedisCloserLabel = (typeof CONFIRMED_REDIS_CLOSER_LABELS)[number];
+
+/**
+ * Strongly typed confirmed Redis termination callback.
+ * Production Batch 7.4C.3b wrappers MUST bound their execution via `closeRedisClientConfirmed()`
+ * (the lifecycle's `closeTimeoutMs` observation window bounds upstream ownership drain, not
+ * arbitrary downstream callbacks) and supply exact application command inspectors:
+ * - `risk_report_rate_limit_redis`: the single rate-limit outstanding-command inspector.
+ * - `risk_report_ai_redis`: BOTH the quota store and cache store outstanding-command inspectors.
+ * Lifecycle runtime validation independently rejects non-terminal or unverified results.
+ */
+export type ConfirmedRedisCloser = () => Promise<ConfirmedRedisCloseResult>;
+
+const ALLOWED_CONFIRMED_REDIS_CLOSER_LABELS = new Set<string>([
+  'risk_report_rate_limit_redis',
+  'risk_report_ai_redis',
+  'risk_report_quota_redis',
+  'risk_report_cache_redis',
+]);
+
+const VALID_CONFIRMED_CLOSE_METHODS = new Set<string>([
+  'already_closed',
+  'quit',
+  'disconnect_fallback',
+]);
+
+const ALLOWED_REDIS_CLOSE_UNCONFIRMED_REASONS = new Set<string>([
+  'INVALID_CLOSE_CONFIG',
+  'TERMINAL_STATE_UNCONFIRMED',
+  'DISCONNECT_FAILED',
+  'OUTSTANDING_COMMANDS_UNSETTLED',
+  'INVALID_OUTSTANDING_COUNT',
+  'OUTSTANDING_INSPECTOR_FAILED',
+]);
 
 export type WorkerServiceLifecyclePhase =
   | 'initializing'
@@ -34,6 +81,8 @@ export interface UnconfirmedShutdownInfo {
   readonly activeJobPending: boolean;
   readonly fatalLatched: boolean;
   readonly fatalNotification: SafeParserFatalNotification | null;
+  /** Trusted static role labels of confirmed AI Redis closers whose termination remained unconfirmed. */
+  readonly unconfirmedRedisClosers?: readonly ConfirmedRedisCloserLabel[];
 }
 
 export interface ShutdownOutcome {
@@ -52,9 +101,11 @@ export interface SignalTargetLike {
 
 export interface WrapProcessorOptions {
   /**
-   * When true, jobs dispatched by BullMQ after shutdown/fatal is latched (while DB is still open)
-   * are delegated into the processor so step-1 cancellation/fatal guards can perform final-attempt
-   * PostgreSQL failure bookkeeping without running extraction or parsing.
+   * When true, jobs dispatched by BullMQ after shutdown/fatal is latched (while downstream
+   * resources have not started closing) are delegated into the processor so step-1 cancellation
+   * or fatal guards can perform final-attempt PostgreSQL failure bookkeeping without running
+   * extraction or parsing. Once upstream closure seals admission or downstream disposal begins,
+   * all invocations reject immediately.
    */
   readonly delegateStoppedToProcessor?: boolean;
 }
@@ -88,6 +139,15 @@ export interface WorkerServiceLifecycle {
   readonly setWorker: (worker: Pick<IngestionWorker, 'close'>) => void;
   readonly setQueue: (queue: Pick<IngestionQueue, 'close'>) => void;
   readonly addRedisClient: (client: ClosableRedisClient) => void;
+  /**
+   * Registers a dedicated AI Redis closer executed strictly after standard Redis clients and
+   * before PostgreSQL disposal. Rejects invalid, duplicate, or post-downstream-start registrations
+   * and validates the returned `ConfirmedRedisCloseResult` at runtime.
+   */
+  readonly addConfirmedRedisCloser: (
+    label: ConfirmedRedisCloserLabel,
+    close: ConfirmedRedisCloser,
+  ) => void;
   readonly setCloseDb: (closeDb: () => Promise<void>) => void;
   readonly wrapProcessor: <TJob extends IngestionProcessorJob>(
     processor: (job: TJob) => Promise<void>,
@@ -98,6 +158,64 @@ export interface WorkerServiceLifecycle {
   readonly shutdown: (reason: ShutdownTriggerReason) => Promise<ShutdownOutcome>;
   readonly installSignalHandlers: (target?: SignalTargetLike) => void;
   readonly removeSignalHandlers: () => void;
+}
+
+interface ConfirmedRedisCloserEntry {
+  readonly label: ConfirmedRedisCloserLabel;
+  readonly close: ConfirmedRedisCloser;
+  invoked: boolean;
+}
+
+interface DownstreamCloseResult {
+  readonly exitCode: 0 | 1;
+  readonly confirmedRedisAllConfirmed: boolean;
+  readonly unconfirmedRedisClosers: readonly ConfirmedRedisCloserLabel[];
+  readonly dbCloseAttempted: boolean;
+  readonly dbCloseSucceeded: boolean;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateConfirmedRedisCloseResult(raw: unknown): {
+  readonly valid: boolean;
+  readonly reason: string;
+} {
+  if (!isPlainRecord(raw)) {
+    return { valid: false, reason: 'INVALID_RESULT_SHAPE' };
+  }
+  if (raw.confirmed !== true) {
+    return { valid: false, reason: 'RESULT_NOT_CONFIRMED' };
+  }
+  if (raw.status !== 'end') {
+    return { valid: false, reason: 'NON_TERMINAL_STATUS' };
+  }
+  if (typeof raw.method !== 'string' || !VALID_CONFIRMED_CLOSE_METHODS.has(raw.method)) {
+    return { valid: false, reason: 'INVALID_CLOSE_METHOD' };
+  }
+  if (raw.outstandingVerified !== true) {
+    return { valid: false, reason: 'OUTSTANDING_NOT_VERIFIED' };
+  }
+  if (
+    typeof raw.inspectorCount !== 'number' ||
+    !Number.isSafeInteger(raw.inspectorCount) ||
+    raw.inspectorCount < 1
+  ) {
+    return { valid: false, reason: 'INVALID_INSPECTOR_COUNT' };
+  }
+  return { valid: true, reason: 'CONFIRMED' };
+}
+
+function resolveSafeConfirmedRedisErrorReason(err: unknown): string {
+  if (err instanceof RedisCloseUnconfirmedError) {
+    const rawReason: unknown = err.reason;
+    if (typeof rawReason === 'string' && ALLOWED_REDIS_CLOSE_UNCONFIRMED_REASONS.has(rawReason)) {
+      return rawReason;
+    }
+    return 'UNEXPECTED_UNCONFIRMED_REASON';
+  }
+  return 'CLOSER_REJECTED';
 }
 
 function isFailureTriggerReason(reason: ShutdownTriggerReason): boolean {
@@ -117,8 +235,21 @@ function isFailureTriggerReason(reason: ShutdownTriggerReason): boolean {
  *   so synchronous reentrancy always coalesces into one shutdown and one `worker.close()` call.
  * - Startup ownership barrier prevents premature DB/Redis/Queue disposal while async startup
  *   steps are still acquiring resources, without deadlocking when startup releases before awaiting.
- * - Requires confirmed worker closure, active job/heartbeat settlement, AND confirmed HTTP closure
- *   before disposing shared Queue/Redis/PostgreSQL or removing signal listeners.
+ * - Requires confirmed worker closure, confirmed HTTP closure, sealed processor admission, AND
+ *   settled active jobs before disposing shared Queue -> standard Redis -> confirmed AI Redis ->
+ *   PostgreSQL last.
+ * - `closeTimeoutMs` bounds upstream ownership drain, not arbitrary downstream closer callbacks;
+ *   production AI Redis closers must be bounded internally via `closeRedisClientConfirmed()`.
+ * - Legacy downstream close failures (queue, standard Redis, or PostgreSQL errors when upstream
+ *   ownership and any registered confirmed AI Redis closers succeeded) preserve the existing
+ *   `confirmed: true, exitCode: 1` contract while logging `dbCloseAttempted`/`dbCloseSucceeded`
+ *   truthfully (never claiming PostgreSQL closed cleanly when `closeDb()` rejected).
+ * - Confirmed AI Redis closer failure keeps shutdown `confirmed: false`, latches `exitCode = 1`,
+ *   retains OS signal handlers for external supervision, and never triggers `onLateCleanupComplete`.
+ *   Independent PostgreSQL disposal still runs once upstream HTTP/worker/admission ownership is
+ *   confirmed because no remaining AI Redis transport operation depends on PostgreSQL.
+ * - Once upstream closure seals processor admission or downstream disposal starts, `wrapProcessor`
+ *   rejects every invocation immediately.
  * - Failure exit status is strictly monotonic: fatal, infrastructure, startup, run-loop, timeout,
  *   or close rejections latch `exitCode = 1` permanently, even if late cleanup succeeds.
  */
@@ -176,12 +307,16 @@ export function createWorkerServiceLifecycle(
     worker: Pick<IngestionWorker, 'close'> | undefined;
     queue: Pick<IngestionQueue, 'close'> | undefined;
     redisClients: ClosableRedisClient[];
+    confirmedRedisClosers: ConfirmedRedisCloserEntry[];
+    confirmedRedisCloserLabels: Set<ConfirmedRedisCloserLabel>;
     closeDb: (() => Promise<void>) | undefined;
   } = {
     closeHttp: undefined,
     worker: undefined,
     queue: undefined,
     redisClients: [],
+    confirmedRedisClosers: [],
+    confirmedRedisCloserLabels: new Set(),
     closeDb: undefined,
   };
 
@@ -190,6 +325,8 @@ export function createWorkerServiceLifecycle(
     shutdownLatched: boolean;
     fatalLatched: boolean;
     failureLatched: boolean;
+    processorAdmissionSealed: boolean;
+    downstreamCloseStarted: boolean;
     fatalNotification: SafeParserFatalNotification | null;
     shutdownPromise: Promise<ShutdownOutcome> | null;
     activeJobs: Set<Promise<void>>;
@@ -204,6 +341,8 @@ export function createWorkerServiceLifecycle(
     shutdownLatched: false,
     fatalLatched: false,
     failureLatched: false,
+    processorAdmissionSealed: false,
+    downstreamCloseStarted: false,
     fatalNotification: null,
     shutdownPromise: null,
     activeJobs: new Set(),
@@ -261,8 +400,39 @@ export function createWorkerServiceLifecycle(
     }
   };
 
-  const closeDownstreamInOrder = async (): Promise<0 | 1> => {
+  const addConfirmedRedisCloser = (
+    label: ConfirmedRedisCloserLabel,
+    close: ConfirmedRedisCloser,
+  ): void => {
+    const runtimeLabel: unknown = label;
+    if (
+      typeof runtimeLabel !== 'string' ||
+      !ALLOWED_CONFIRMED_REDIS_CLOSER_LABELS.has(runtimeLabel)
+    ) {
+      throw new RangeError('Invalid confirmed Redis closer label.');
+    }
+    const runtimeClose: unknown = close;
+    if (typeof runtimeClose !== 'function') {
+      throw new TypeError('Confirmed Redis closer must be a function.');
+    }
+    if (state.downstreamCloseStarted) {
+      throw new Error(
+        'Cannot register confirmed Redis closer after downstream shutdown has begun.',
+      );
+    }
+    if (resources.confirmedRedisCloserLabels.has(label)) {
+      throw new Error(`Confirmed Redis closer "${label}" is already registered.`);
+    }
+    resources.confirmedRedisCloserLabels.add(label);
+    resources.confirmedRedisClosers.push({ label, close, invoked: false });
+  };
+
+  const closeDownstreamInOrder = async (): Promise<DownstreamCloseResult> => {
+    state.downstreamCloseStarted = true;
     let downstreamExit: 0 | 1 = 0;
+    const unconfirmedRedisClosers: ConfirmedRedisCloserLabel[] = [];
+    let dbCloseAttempted = false;
+    let dbCloseSucceeded = false;
 
     if (resources.queue !== undefined) {
       safeLog('info', { service: options.serviceName }, 'Shutdown: closing BullMQ queue');
@@ -302,10 +472,59 @@ export function createWorkerServiceLifecycle(
       }
     }
 
+    if (resources.confirmedRedisClosers.length > 0) {
+      safeLog(
+        'info',
+        { service: options.serviceName },
+        'Shutdown: closing confirmed AI Redis clients',
+      );
+      const closersSnapshot = [...resources.confirmedRedisClosers];
+      for (const entry of closersSnapshot) {
+        if (entry.invoked) {
+          continue;
+        }
+        entry.invoked = true;
+        try {
+          const rawResult: unknown = await entry.close();
+          const validation = validateConfirmedRedisCloseResult(rawResult);
+          if (!validation.valid) {
+            safeLog(
+              'error',
+              {
+                service: options.serviceName,
+                resourceRole: entry.label,
+                closeReason: validation.reason,
+              },
+              'Confirmed AI Redis closer returned an invalid or unverified close result',
+            );
+            unconfirmedRedisClosers.push(entry.label);
+            latchFailure();
+            downstreamExit = 1;
+          }
+        } catch (err: unknown) {
+          const closeReason = resolveSafeConfirmedRedisErrorReason(err);
+          safeLog(
+            'error',
+            {
+              service: options.serviceName,
+              resourceRole: entry.label,
+              closeReason,
+            },
+            'Confirmed AI Redis termination remained unconfirmed',
+          );
+          unconfirmedRedisClosers.push(entry.label);
+          latchFailure();
+          downstreamExit = 1;
+        }
+      }
+    }
+
     if (resources.closeDb !== undefined) {
+      dbCloseAttempted = true;
       safeLog('info', { service: options.serviceName }, 'Shutdown: closing PostgreSQL pool');
       try {
         await resources.closeDb();
+        dbCloseSucceeded = true;
       } catch (err) {
         safeLog(
           'error',
@@ -320,7 +539,13 @@ export function createWorkerServiceLifecycle(
       }
     }
 
-    return downstreamExit;
+    return {
+      exitCode: downstreamExit,
+      confirmedRedisAllConfirmed: unconfirmedRedisClosers.length === 0,
+      unconfirmedRedisClosers,
+      dbCloseAttempted,
+      dbCloseSucceeded,
+    };
   };
 
   const awaitActiveJobsSnapshot = async (): Promise<void> => {
@@ -399,7 +624,7 @@ export function createWorkerServiceLifecycle(
           workerClosePromise = Promise.resolve({ closed: true });
         }
 
-        // Initiate HTTP shutdown concurrently with worker close and active job drain
+        // Initiate HTTP shutdown concurrently with worker close
         let httpClosePromise: Promise<{ readonly closed: boolean; readonly error?: unknown }>;
         if (resources.closeHttp !== undefined) {
           safeLog(
@@ -419,11 +644,17 @@ export function createWorkerServiceLifecycle(
           httpClosePromise = Promise.resolve({ closed: true });
         }
 
-        const [workerResult, , httpResult] = await Promise.all([
+        const [workerResult, httpResult] = await Promise.all([
           workerClosePromise,
-          awaitActiveJobsSnapshot(),
           httpClosePromise,
         ]);
+
+        if (workerResult.closed && httpResult.closed) {
+          // Seal processor admission before awaiting active jobs so no late delegated job
+          // can slip past the final active-job drain into downstream resource disposal.
+          state.processorAdmissionSealed = true;
+          await awaitActiveJobsSnapshot();
+        }
 
         return { workerResult, httpResult };
       };
@@ -468,6 +699,50 @@ export function createWorkerServiceLifecycle(
           timedOut: info.timedOut,
           fatal: state.fatalLatched,
           exitCode: 1,
+          phase: state.phase,
+        };
+      };
+
+      const finalizeUnconfirmedRedisDownstream = (
+        timedOut: boolean,
+        downstream: DownstreamCloseResult,
+      ): ShutdownOutcome => {
+        latchFailure();
+        state.phase = state.fatalLatched ? 'quarantined_fatal' : 'unconfirmed_shutdown';
+        const info: UnconfirmedShutdownInfo = {
+          reason,
+          timedOut,
+          startupPending: false,
+          workerCloseRejected: false,
+          httpCloseRejected: false,
+          activeJobPending: false,
+          fatalLatched: state.fatalLatched,
+          fatalNotification: state.fatalNotification,
+          unconfirmedRedisClosers: downstream.unconfirmedRedisClosers,
+        };
+        safeLog(
+          'error',
+          {
+            service: options.serviceName,
+            reason,
+            timedOut,
+            phase: state.phase,
+            unconfirmedRedisClosers: downstream.unconfirmedRedisClosers,
+            dbCloseAttempted: downstream.dbCloseAttempted,
+            dbCloseSucceeded: downstream.dbCloseSucceeded,
+          },
+          timedOut
+            ? 'Deferred AI Redis termination remained unconfirmed after late upstream confirmation; retaining signal handlers for external supervision'
+            : 'AI Redis termination remained unconfirmed after upstream shutdown; retaining signal handlers for external supervision',
+        );
+        safeNotifyUnconfirmed(info);
+        const finalExit = computeFinalExitCode(1);
+        safeSetExitCode(finalExit);
+        return {
+          confirmed: false,
+          timedOut,
+          fatal: state.fatalLatched,
+          exitCode: finalExit,
           phase: state.phase,
         };
       };
@@ -526,7 +801,11 @@ export function createWorkerServiceLifecycle(
             );
           }
 
-          await closeDownstreamInOrder();
+          const downstream = await closeDownstreamInOrder();
+          if (!downstream.confirmedRedisAllConfirmed) {
+            return finalizeUnconfirmedRedisDownstream(true, downstream);
+          }
+
           removeSignalHandlers();
           if (!state.fatalLatched) {
             state.phase = 'closed';
@@ -542,13 +821,17 @@ export function createWorkerServiceLifecycle(
             phase: state.phase,
           };
           safeLog(
-            'info',
+            downstream.exitCode === 1 ? 'warn' : 'info',
             {
               service: options.serviceName,
               fatal: state.fatalLatched,
               exitCode: finalExit,
+              dbCloseAttempted: downstream.dbCloseAttempted,
+              dbCloseSucceeded: downstream.dbCloseSucceeded,
             },
-            'Deferred shutdown cleanup completed after late ownership confirmation',
+            downstream.exitCode === 1
+              ? 'Deferred shutdown cleanup finished with downstream close errors after late ownership confirmation'
+              : 'Deferred shutdown cleanup completed after late ownership confirmation',
           );
           safeNotifyLateCleanup(lateOutcome);
           return lateOutcome;
@@ -586,19 +869,31 @@ export function createWorkerServiceLifecycle(
         return failClosedUnconfirmed(rejectInfo, detail);
       }
 
-      // Confirmed worker + active jobs + HTTP closure -> dispose Queue -> Redis -> PostgreSQL last
-      const downstreamExit = await closeDownstreamInOrder();
-      removeSignalHandlers();
+      // Confirmed worker + active jobs + HTTP closure -> dispose Queue -> Redis -> AI Redis -> PostgreSQL last
+      const downstream = await closeDownstreamInOrder();
+      if (!downstream.confirmedRedisAllConfirmed) {
+        return finalizeUnconfirmedRedisDownstream(false, downstream);
+      }
 
-      const exitCode = computeFinalExitCode(downstreamExit);
+      removeSignalHandlers();
+      const exitCode = computeFinalExitCode(downstream.exitCode);
       if (!state.fatalLatched) {
         state.phase = 'closed';
       }
       safeSetExitCode(exitCode);
       safeLog(
-        'info',
-        { service: options.serviceName, reason, exitCode, phase: state.phase },
-        'Service shutdown complete',
+        downstream.exitCode === 1 ? 'warn' : 'info',
+        {
+          service: options.serviceName,
+          reason,
+          exitCode,
+          phase: state.phase,
+          dbCloseAttempted: downstream.dbCloseAttempted,
+          dbCloseSucceeded: downstream.dbCloseSucceeded,
+        },
+        downstream.exitCode === 1
+          ? 'Service shutdown finished with downstream close errors'
+          : 'Service shutdown complete',
       );
 
       return {
@@ -684,7 +979,11 @@ export function createWorkerServiceLifecycle(
     const delegateStopped = wrapOptions.delegateStoppedToProcessor === true;
 
     return (job: TJob): Promise<void> => {
-      if (state.phase === 'closed') {
+      if (
+        state.phase === 'closed' ||
+        state.processorAdmissionSealed ||
+        state.downstreamCloseStarted
+      ) {
         return Promise.reject(new IngestionCancelledError());
       }
       if ((state.fatalLatched || state.shutdownLatched) && !delegateStopped) {
@@ -750,6 +1049,7 @@ export function createWorkerServiceLifecycle(
     addRedisClient: (client) => {
       resources.redisClients.push(client);
     },
+    addConfirmedRedisCloser,
     setCloseDb: (closeDb) => {
       resources.closeDb = closeDb;
     },

@@ -41,7 +41,7 @@ import {
   type TransitionJobStageResult,
   type VerifiedAttemptOwnershipResult,
 } from '@archon/db';
-import { createLogger, parseEnv, type AppEnv } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, createLogger, parseEnv, type AppEnv } from '@archon/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -108,6 +108,20 @@ const errorEnvelopeSchema = z.object({
 function parseJsonBody<T>(rawBody: string, schema: z.ZodType<T>): T {
   const parsed: unknown = JSON.parse(rawBody);
   return schema.parse(parsed);
+}
+
+function expectNoPublicProvenanceField(rawBody: string): void {
+  const parsed: unknown = JSON.parse(rawBody);
+  const visit = (value: unknown): void => {
+    if (typeof value !== 'object' || value === null) {
+      return;
+    }
+    expect('graphProvenanceVersion' in value).toBe(false);
+    for (const child of Object.values(value)) {
+      visit(child);
+    }
+  };
+  visit(parsed);
 }
 
 function makeTestEnv(overrides: Record<string, string | undefined> = {}): AppEnv {
@@ -231,6 +245,7 @@ class InMemoryIngestionRepository implements IngestionRepository {
 
     const repository: RepositoryRecord = {
       graphPersistedAt: params.verifiedEmptyGraph ? params.now : null,
+      graphProvenanceVersion: params.verifiedEmptyGraph ? SNIPPET_PROVENANCE_VERSION : null,
       id: repoId,
       githubUrl: params.githubUrl,
       owner: params.owner.toLowerCase(),
@@ -468,6 +483,7 @@ class InMemoryIngestionRepository implements IngestionRepository {
       ...verified.repository,
       status: 'ready',
       graphPersistedAt: now,
+      graphProvenanceVersion: plan.graphProvenanceVersion,
       fileCount: counts.fileCount,
       skippedFilesCount: counts.skippedFilesCount,
       updatedAt: now,
@@ -521,6 +537,7 @@ class InMemoryIngestionRepository implements IngestionRepository {
     }
     if (
       isPersistedReadyRepository(repository) &&
+      repository.graphProvenanceVersion === SNIPPET_PROVENANCE_VERSION &&
       job.stage === 'ready' &&
       job.progressPct === 100 &&
       job.attemptGeneration === ownership.attemptGeneration
@@ -959,18 +976,22 @@ describe('Archon Fastify API (app.inject route tests)', () => {
     expect(created.reused).toBe(false);
     expect(loggerWarnings).toHaveLength(1);
 
-    // Verify DB row genuinely remained in `queued` with bullmqJobId = null
+    expectNoPublicProvenanceField(res.body);
+
+    // Verify DB row genuinely remained in `queued` with bullmqJobId = null and NULL provenance
     const stored = await repository.findJobWithRepository(created.jobId);
     expect(stored?.repository.status).toBe('queued');
+    expect(stored?.repository.graphProvenanceVersion).toBeNull();
     expect(stored?.job.stage).toBe('queued');
     expect(stored?.job.bullmqJobId).toBeNull();
 
-    // GET /api/v1/jobs/:jobId reflects the same queued state
+    // GET /api/v1/jobs/:jobId reflects the same queued state without exposing provenance
     const pollRes = await app.inject({
       method: 'GET',
       url: `/api/v1/jobs/${created.jobId}`,
     });
     expect(pollRes.statusCode).toBe(200);
+    expectNoPublicProvenanceField(pollRes.body);
     const pollBody = parseJsonBody(pollRes.body, jobStatusBodySchema);
     expect(pollBody.status).toBe('queued');
     expect(pollBody.progressPct).toBe(0);
@@ -1031,18 +1052,23 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       payload: { githubUrl: 'https://github.com/acme/python-repo' },
     });
     expect(first.statusCode).toBe(202);
+    expectNoPublicProvenanceField(first.body);
     const firstBody = parseJsonBody(first.body, repoCreateBodySchema);
     expect(firstBody.status).toBe('ready');
     expect(firstBody.reused).toBe(false);
     expect(enqueuedPayloads).toHaveLength(0);
+    expect(repository.repos.get(firstBody.repoId)?.graphProvenanceVersion).toBe(
+      SNIPPET_PROVENANCE_VERSION,
+    );
 
     const pollEmpty = await app.inject({
       method: 'GET',
       url: `/api/v1/jobs/${firstBody.jobId}`,
     });
+    expectNoPublicProvenanceField(pollEmpty.body);
     expect(parseJsonBody(pollEmpty.body, jobStatusBodySchema).stats.emptyJsTs).toBe(true);
 
-    // 2. Re-submitting same ready repo -> 200 reused: true + bumps expires_at
+    // 2. Re-submitting same ready repo -> 200 reused: true + bumps expires_at while retaining marker 1 & identity
     clock = new Date('2026-11-22T10:00:00.000Z');
     const second = await app.inject({
       method: 'POST',
@@ -1050,10 +1076,17 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       payload: { githubUrl: 'https://github.com/acme/python-repo' },
     });
     expect(second.statusCode).toBe(200);
+    expectNoPublicProvenanceField(second.body);
     const secondBody = parseJsonBody(second.body, repoCreateBodySchema);
     expect(secondBody.repoId).toBe(firstBody.repoId);
+    expect(secondBody.jobId).toBe(firstBody.jobId);
     expect(secondBody.reused).toBe(true);
     expect(repository.expiryBumpCount).toBe(1);
+    expect(repository.repos.get(secondBody.repoId)?.graphProvenanceVersion).toBe(
+      SNIPPET_PROVENANCE_VERSION,
+    );
+    expect(repository.repos.size).toBe(1);
+    expect(repository.jobs.size).toBe(1);
   });
 
   it('reuses an in-flight queued job (202 reused: true) and sweeps stale jobs to JOB_TIMEOUT on GET /jobs/:jobId', async () => {
@@ -1590,6 +1623,7 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       now: t0,
     });
     expect(isLegacyReadyRepository(legacy.repository)).toBe(true);
+    expect(legacy.repository.graphProvenanceVersion).toBeNull();
 
     let precheckTreeChecks = 0;
     const basePrecheck = makeFakePrecheck({ supportedFileCount: 49 });
@@ -1636,7 +1670,12 @@ describe('Archon Fastify API (app.inject route tests)', () => {
     expect(histBody.status).toBe('superseded');
     expect(histBody.stats.emptyJsTs).toBe(false);
 
-    // 3. Mark replacement as persisted-ready -> subsequent POST reuses early without tree check or enqueue
+    expectNoPublicProvenanceField(res.body);
+    expectNoPublicProvenanceField(histPoll.body);
+    expect(repository.repos.get(legacy.repository.id)?.graphProvenanceVersion).toBeNull();
+    expect(repository.repos.get(body.repoId)?.graphProvenanceVersion).toBeNull();
+
+    // 3. Mark replacement as historical persisted-ready (graphProvenanceVersion: null) -> subsequent POST reuses early without new job
     const replacement = repository.repos.get(body.repoId);
     if (replacement === undefined) {
       throw new Error('Expected replacement repository');
@@ -1645,6 +1684,7 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       ...replacement,
       status: 'ready',
       graphPersistedAt: t1,
+      graphProvenanceVersion: null,
     });
 
     const reuseRes = await app.inject({
@@ -1653,12 +1693,17 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
     });
     expect(reuseRes.statusCode).toBe(200);
+    expectNoPublicProvenanceField(reuseRes.body);
     const reuseBody = parseJsonBody(reuseRes.body, repoCreateBodySchema);
     expect(reuseBody.reused).toBe(true);
     expect(reuseBody.repoId).toBe(body.repoId);
+    expect(reuseBody.jobId).toBe(body.jobId);
     expect(precheckTreeChecks).toBe(1);
     expect(enqueuedPayloads).toHaveLength(1);
     expect(repository.expiryBumpCount).toBe(1);
+    expect(repository.repos.get(body.repoId)?.graphProvenanceVersion).toBeNull();
+    expect(repository.repos.size).toBe(2);
+    expect(repository.jobs.size).toBe(2);
   });
 
   it('falls back cleanly when a matched ready repo expires before bumpRepositoryExpiry and supports replacement enqueue failure retry', async () => {
@@ -1816,5 +1861,148 @@ describe('Archon Fastify API (app.inject route tests)', () => {
     const retriedRecord = repository.repos.get(retryBody.repoId);
     expect(retriedRecord?.isSample).toBe(true);
     expect(retriedRecord?.expiresAt).toBeNull();
+  });
+
+  it('aligns InMemoryIngestionRepository provenance v1 semantics across verified-empty legacy recovery, publication, and reconciliation', async () => {
+    const t0 = new Date('2026-11-28T10:00:00.000Z');
+    const t1 = new Date('2026-11-28T10:05:00.000Z');
+
+    // 1. Legacy-ready replaced by verified-empty via POST /api/v1/repos receives marker 1 while superseded legacy stays NULL
+    const repository = new InMemoryIngestionRepository();
+    const legacy = await repository.createOrGetActive({
+      githubUrl: 'https://github.com/acme/empty-after-legacy',
+      owner: 'acme',
+      name: 'empty-after-legacy',
+      defaultBranch: 'main',
+      commitSha: ZUSTAND_SHA,
+      sizeKb: 10,
+      fileCount: 0,
+      initialStatus: 'ready',
+      now: t0,
+    });
+    expect(legacy.repository.graphProvenanceVersion).toBeNull();
+
+    const { app, enqueuedPayloads } = await createTestApp({
+      repository,
+      githubPrecheck: makeFakePrecheck({ supportedFileCount: 0 }),
+      now: () => t1,
+    });
+    const replacedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      payload: { githubUrl: 'https://github.com/acme/empty-after-legacy' },
+    });
+    expect(replacedRes.statusCode).toBe(202);
+    expectNoPublicProvenanceField(replacedRes.body);
+    const replacedBody = parseJsonBody(replacedRes.body, repoCreateBodySchema);
+    expect(replacedBody.status).toBe('ready');
+    expect(replacedBody.reused).toBe(false);
+    expect(replacedBody.repoId).not.toBe(legacy.repository.id);
+    expect(enqueuedPayloads).toHaveLength(0);
+    expect(repository.repos.get(legacy.repository.id)?.status).toBe('superseded');
+    expect(repository.repos.get(legacy.repository.id)?.graphProvenanceVersion).toBeNull();
+    expect(repository.repos.get(replacedBody.repoId)?.graphProvenanceVersion).toBe(
+      SNIPPET_PROVENANCE_VERSION,
+    );
+
+    // 2. publishRepositoryGraph sets marker 1 and reconciles as published_by_owner
+    const v1Created = await repository.createOrGetActive({
+      githubUrl: 'https://github.com/acme/pub-v1',
+      owner: 'acme',
+      name: 'pub-v1',
+      defaultBranch: 'main',
+      commitSha: '1'.repeat(40),
+      sizeKb: 10,
+      now: t0,
+    });
+    const v1Claim = await repository.claimIngestionAttempt({
+      repoId: v1Created.repository.id,
+      jobId: v1Created.job.id,
+      bullmqJobId: v1Created.job.id,
+      commitSha: '1'.repeat(40),
+      attemptGeneration: 1,
+      now: t0,
+    });
+    if (v1Claim.outcome !== 'claimed') {
+      throw new Error('Expected v1 claim');
+    }
+    await repository.transitionJobStage(v1Claim.ownership, {
+      toStatus: 'building_graph',
+      progressPct: 85,
+      now: t0,
+    });
+    const pub = await repository.publishRepositoryGraph(v1Claim.ownership, {
+      output: {
+        snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+        nodes: [],
+        edges: [],
+        warnings: [],
+        stats: {
+          discoveredFilesCount: 0,
+          parsedFilesCount: 0,
+          skippedSyntaxErrorFilesCount: 0,
+          skippedOversizedFilesCount: 0,
+          configFilesCount: 0,
+          folderNodeCount: 0,
+          fileNodeCount: 0,
+          functionNodeCount: 0,
+          classNodeCount: 0,
+          symbolNodeCount: 0,
+          importsEdgeCount: 0,
+          callsEdgeCount: 0,
+          totalBytesRead: 0,
+          truncatedWarningsCount: 0,
+        },
+      },
+      extractionStats: {
+        supportedFilesCount: 0,
+        skippedFilesCount: 0,
+        oversizedSupportedFilesCount: 0,
+      },
+      now: t1,
+    });
+    expect(pub.outcome).toBe('published');
+    if (pub.outcome === 'published') {
+      expect(pub.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    }
+    const v1Reconciled = await repository.reconcilePublishedAttempt(v1Claim.ownership);
+    expect(v1Reconciled.outcome).toBe('published_by_owner');
+
+    // 3. Historical marker-NULL persisted-ready repository reconciles as terminal (never published_by_owner)
+    const histCreated = await repository.createOrGetActive({
+      githubUrl: 'https://github.com/acme/hist-reconcile',
+      owner: 'acme',
+      name: 'hist-reconcile',
+      defaultBranch: 'main',
+      commitSha: '2'.repeat(40),
+      sizeKb: 10,
+      now: t0,
+    });
+    const histClaim = await repository.claimIngestionAttempt({
+      repoId: histCreated.repository.id,
+      jobId: histCreated.job.id,
+      bullmqJobId: histCreated.job.id,
+      commitSha: '2'.repeat(40),
+      attemptGeneration: 1,
+      now: t0,
+    });
+    if (histClaim.outcome !== 'claimed') {
+      throw new Error('Expected hist claim');
+    }
+    repository.repos.set(histCreated.repository.id, {
+      ...histClaim.repository,
+      status: 'ready',
+      graphPersistedAt: t1,
+      graphProvenanceVersion: null,
+    });
+    repository.jobs.set(histCreated.job.id, {
+      ...histClaim.job,
+      stage: 'ready',
+      progressPct: 100,
+    });
+    expect(await repository.reconcilePublishedAttempt(histClaim.ownership)).toEqual({
+      outcome: 'terminal',
+      status: 'ready',
+    });
   });
 });

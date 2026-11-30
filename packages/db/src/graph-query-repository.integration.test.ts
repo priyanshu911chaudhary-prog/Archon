@@ -1,8 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
+  SNIPPET_PROVENANCE_VERSION,
   compareGraphAggregatedEdges,
   compareGraphNodeSummaries,
   loadEnv,
+  nodeDetailResponseSchema,
+  nodeEdgesResponseSchema,
+  repositoryGraphViewResponseSchema,
+  repositoryHubsResponseSchema,
   sortEdgeTypesCanonical,
   type AnalysisOutput,
   type EdgeType,
@@ -69,6 +74,7 @@ function makeOutput(
   const counts = { folder: 0, file: 0, function: 0, class: 0, symbol: 0 };
   for (const n of outNodes) counts[n.nodeType] += 1;
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: outNodes,
     edges: outEdges,
     warnings: [],
@@ -138,6 +144,7 @@ async function publishFixtureRepo(
     now: params.now,
   });
   if (pub.outcome !== 'published') throw new Error('Expected published');
+  expect(pub.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
   return pub;
 }
 
@@ -362,11 +369,61 @@ function runIndependentProjectionOracle(
   return { nodes: outNodes, edges: outEdges };
 }
 
+function sliceCallSiteWindow(
+  sourceLines: readonly string[],
+  callSiteLine: number,
+): {
+  readonly callSiteSnippet: string;
+  readonly callSiteSnippetStartLine: number;
+  readonly callSiteSnippetEndLine: number;
+  readonly callSiteSnippetTruncated: false;
+} {
+  const startLine = Math.max(1, callSiteLine - 5);
+  const endLine = Math.min(sourceLines.length, callSiteLine + 5);
+  return {
+    callSiteSnippet: sourceLines.slice(startLine - 1, endLine).join('\n'),
+    callSiteSnippetStartLine: startLine,
+    callSiteSnippetEndLine: endLine,
+    callSiteSnippetTruncated: false,
+  };
+}
+
 /**
  * Rich fixture with root file, nested folders, and nested class -> method -> inner symbol
  * cross-file CALLS (proving containment expansion traverses beyond folders/files).
  */
 function makeNestedClassGraph(): AnalysisOutput {
+  const rootLines = [
+    "import { App } from './src/app/main.js';",
+    'export function entry() {',
+    '  new App().start();',
+    '}',
+  ];
+  const mainLines = [
+    "import { Engine } from '../lib/engine.js';",
+    'export class App {',
+    '  start() {',
+    '    new Engine().compute(1);',
+    '    new Engine().compute(2);',
+    '    return true;',
+    '    // end start body',
+    '  }',
+    '}',
+    '// end main.ts',
+  ];
+  const engineLines = [
+    'export class Engine {',
+    '  compute(n: number): number {',
+    '    if (n <= 0) {',
+    '      return 0;',
+    '    }',
+    '    return this.compute(n - 1);',
+    '    // recursive step',
+    '  }',
+    '}',
+    '// end engine.ts',
+  ];
+
   const gNodes: ExtractedNode[] = [
     {
       nodeType: 'folder',
@@ -379,6 +436,9 @@ function makeNestedClassGraph(): AnalysisOutput {
       endLine: null,
       contentHash: null,
       snippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
     },
     {
       nodeType: 'folder',
@@ -391,6 +451,9 @@ function makeNestedClassGraph(): AnalysisOutput {
       endLine: null,
       contentHash: null,
       snippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
     },
     {
       nodeType: 'folder',
@@ -403,6 +466,9 @@ function makeNestedClassGraph(): AnalysisOutput {
       endLine: null,
       contentHash: null,
       snippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
     },
     {
       nodeType: 'file',
@@ -414,7 +480,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 1,
       endLine: 4,
       contentHash: H1,
-      snippet: "import { App } from './src/app/main.js';\nnew App().start();",
+      snippet: rootLines.join('\n'),
+      snippetStartLine: 1,
+      snippetEndLine: 4,
+      snippetTruncated: false,
     },
     {
       nodeType: 'file',
@@ -426,8 +495,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 1,
       endLine: 10,
       contentHash: H2,
-      snippet:
-        "import { Engine } from '../lib/engine.js';\nexport class App { start() { new Engine().compute(1); new Engine().compute(2); } }",
+      snippet: mainLines.join('\n'),
+      snippetStartLine: 1,
+      snippetEndLine: 10,
+      snippetTruncated: false,
     },
     {
       nodeType: 'file',
@@ -439,8 +510,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 1,
       endLine: 10,
       contentHash: H3,
-      snippet:
-        'export class Engine { compute(n: number): number { return n > 0 ? this.compute(n - 1) : 0; } }',
+      snippet: engineLines.join('\n'),
+      snippetStartLine: 1,
+      snippetEndLine: 10,
+      snippetTruncated: false,
     },
     {
       nodeType: 'function',
@@ -452,7 +525,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 2,
       endLine: 4,
       contentHash: H1,
-      snippet: 'export function entry() { new App().start(); }',
+      snippet: rootLines.slice(1, 4).join('\n'),
+      snippetStartLine: 2,
+      snippetEndLine: 4,
+      snippetTruncated: false,
     },
     {
       nodeType: 'class',
@@ -464,7 +540,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 2,
       endLine: 9,
       contentHash: H2,
-      snippet: 'export class App { start() {} }',
+      snippet: mainLines.slice(1, 9).join('\n'),
+      snippetStartLine: 2,
+      snippetEndLine: 9,
+      snippetTruncated: false,
     },
     {
       nodeType: 'function',
@@ -476,7 +555,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 3,
       endLine: 8,
       contentHash: H2,
-      snippet: 'start() { new Engine().compute(1); new Engine().compute(2); }',
+      snippet: mainLines.slice(2, 8).join('\n'),
+      snippetStartLine: 3,
+      snippetEndLine: 8,
+      snippetTruncated: false,
     },
     {
       nodeType: 'class',
@@ -488,7 +570,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 1,
       endLine: 9,
       contentHash: H3,
-      snippet: 'export class Engine { compute(n: number) {} }',
+      snippet: engineLines.slice(0, 9).join('\n'),
+      snippetStartLine: 1,
+      snippetEndLine: 9,
+      snippetTruncated: false,
     },
     {
       nodeType: 'function',
@@ -500,7 +585,10 @@ function makeNestedClassGraph(): AnalysisOutput {
       startLine: 2,
       endLine: 8,
       contentHash: H3,
-      snippet: 'compute(n: number): number { return n > 0 ? this.compute(n - 1) : 0; }',
+      snippet: engineLines.slice(1, 8).join('\n'),
+      snippetStartLine: 2,
+      snippetEndLine: 8,
+      snippetTruncated: false,
     },
   ];
   const gEdges: ExtractedEdge[] = [
@@ -510,6 +598,9 @@ function makeNestedClassGraph(): AnalysisOutput {
       edgeType: 'IMPORTS',
       callSiteLine: null,
       callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
     },
     {
       sourceQualifiedName: 'file:src/app/main.ts',
@@ -517,6 +608,9 @@ function makeNestedClassGraph(): AnalysisOutput {
       edgeType: 'IMPORTS',
       callSiteLine: null,
       callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
     },
     // Cross-file calls targeting nested class methods!
     {
@@ -524,28 +618,31 @@ function makeNestedClassGraph(): AnalysisOutput {
       targetQualifiedName: 'src/app/main.ts::class:App::method:start',
       edgeType: 'CALLS',
       callSiteLine: 3,
-      callSiteSnippet: 'new App().start()',
+      ...sliceCallSiteWindow(rootLines, 3),
     },
     {
       sourceQualifiedName: 'src/app/main.ts::class:App::method:start',
       targetQualifiedName: 'src/lib/engine.ts::class:Engine::method:compute',
       edgeType: 'CALLS',
       callSiteLine: 4,
-      callSiteSnippet: 'new Engine().compute(1)',
+      ...sliceCallSiteWindow(mainLines, 4),
     },
     {
       sourceQualifiedName: 'src/app/main.ts::class:App::method:start',
       targetQualifiedName: 'src/lib/engine.ts::class:Engine::method:compute',
       edgeType: 'CALLS',
       callSiteLine: 5,
-      callSiteSnippet: 'new Engine().compute(2)',
+      callSiteSnippet: mainLines.slice(2, 7).join('\n'),
+      callSiteSnippetStartLine: 3,
+      callSiteSnippetEndLine: 7,
+      callSiteSnippetTruncated: true,
     },
     {
       sourceQualifiedName: 'src/lib/engine.ts::class:Engine::method:compute',
       targetQualifiedName: 'src/lib/engine.ts::class:Engine::method:compute',
       edgeType: 'CALLS',
       callSiteLine: 6,
-      callSiteSnippet: 'this.compute(n - 1)',
+      ...sliceCallSiteWindow(engineLines, 6),
     },
   ];
   return makeOutput(gNodes, gEdges);
@@ -583,7 +680,32 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
     await clientB?.close();
     if (adminPool !== undefined) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -644,6 +766,7 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
       initialStatus: 'ready',
       now: t0,
     });
+    expect(legacy.repository.graphProvenanceVersion).toBeNull();
     await expectGraphError(
       graphRepo.getRepositoryGraph({ repoId: legacy.repository.id, now: t0 }),
       'LEGACY_GRAPH_UNAVAILABLE',
@@ -667,10 +790,13 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
       ttlDays: 7,
       now: t0,
     });
+    expect(empty.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     const emptyGraph = await graphRepo.getRepositoryGraph({
       repoId: empty.repository.id,
       now: new Date('2026-11-29T00:00:00.000Z'),
     });
+    expect(repositoryGraphViewResponseSchema.safeParse(emptyGraph).success).toBe(true);
+    expect('graphProvenanceVersion' in emptyGraph.repository).toBe(false);
     expect(emptyGraph.repository.emptyJsTs).toBe(true);
     expect(emptyGraph.nodes).toEqual([]);
     expect(emptyGraph.edges).toEqual([]);
@@ -691,6 +817,7 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
       isSample: true,
       now: t0,
     });
+    expect(sampleEmpty.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect(
       (await graphRepo.getRepositoryGraph({ repoId: sampleEmpty.repository.id, now: tExpired }))
         .nodes,
@@ -763,9 +890,19 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         ...sc,
         hubThreshold: 30,
       });
+      expect(repositoryGraphViewResponseSchema.safeParse(actual).success).toBe(true);
+      expect('graphProvenanceVersion' in actual.repository).toBe(false);
       expect(actual.nodes).toEqual(expected.nodes);
       expect(actual.edges).toEqual(expected.edges);
-      expect(actual.nodes.every((n) => !('snippet' in n))).toBe(true);
+      expect(
+        actual.nodes.every(
+          (n) =>
+            !('snippet' in n) &&
+            !('snippetStartLine' in n) &&
+            !('snippetEndLine' in n) &&
+            !('snippetTruncated' in n),
+        ),
+      ).toBe(true);
       const visIds = new Set(actual.nodes.map((n) => n.id));
       expect(
         actual.edges.every((e) => visIds.has(e.sourceNodeId) && visIds.has(e.targetNodeId)),
@@ -806,6 +943,11 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
       nodeId: computeMethod.id,
       now: t0,
     });
+    expect(nodeDetailResponseSchema.safeParse(computeDetail).success).toBe(true);
+    expect(computeDetail.node.snippet).toContain('return this.compute(n - 1);');
+    expect('snippetStartLine' in computeDetail.node).toBe(false);
+    expect('snippetEndLine' in computeDetail.node).toBe(false);
+    expect('snippetTruncated' in computeDetail.node).toBe(false);
     expect(computeDetail.ancestors.map((a) => a.qualifiedName)).toEqual([
       'folder:src',
       'folder:src/lib',
@@ -900,6 +1042,40 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
     );
     expect(Buffer.byteLength(longFn31Qn, 'utf8')).toBeGreaterThan(2000);
 
+    const targetsLines: string[] = [
+      'export function fn29() {}',
+      'export function fn30() {}',
+      'export function fn31() {}',
+      'export function fnMultiLine() {}',
+      'export function fnSelf() {',
+      '  // line 6',
+      '  // line 7',
+      '  // line 8',
+      '  // line 9',
+      ...Array.from({ length: 35 }, (_, idx) => `  fnSelf(); // L${String(idx + 10)}`),
+      '}',
+    ];
+    const c01Lines: string[] = [
+      'export function call01() { fn29();',
+      '  fn30();',
+      '  fn31();',
+      '  // L4',
+      '  // L5',
+      '  // L6',
+      '  // L7',
+      '  // L8',
+      '  // L9',
+      ...Array.from({ length: 35 }, (_, idx) => `  fnMultiLine(); // L${String(idx + 10)}`),
+      '}',
+    ];
+    const caller5Lines: readonly string[] = [
+      'export function c() { fn29();',
+      '  fn30();',
+      '  fn31();',
+      '  return true;',
+      '}',
+    ];
+
     const hubNodes: ExtractedNode[] = [
       {
         nodeType: 'folder',
@@ -912,6 +1088,9 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         endLine: null,
         contentHash: null,
         snippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
       },
       {
         nodeType: 'file',
@@ -921,9 +1100,12 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         parentQualifiedName: 'folder:src',
         isExported: false,
         startLine: 1,
-        endLine: 20,
+        endLine: targetsLines.length,
         contentHash: H1,
-        snippet: 'export function fn31(){}',
+        snippet: targetsLines.join('\n'),
+        snippetStartLine: 1,
+        snippetEndLine: targetsLines.length,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -935,7 +1117,10 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         startLine: 1,
         endLine: 1,
         contentHash: H1,
-        snippet: 'export function fn29(){}',
+        snippet: targetsLines[0] ?? '',
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -947,7 +1132,10 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         startLine: 2,
         endLine: 2,
         contentHash: H1,
-        snippet: 'export function fn30(){}',
+        snippet: targetsLines[1] ?? '',
+        snippetStartLine: 2,
+        snippetEndLine: 2,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -959,7 +1147,10 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         startLine: 3,
         endLine: 3,
         contentHash: H1,
-        snippet: 'export function fn31(){}',
+        snippet: targetsLines[2] ?? '',
+        snippetStartLine: 3,
+        snippetEndLine: 3,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -971,7 +1162,10 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         startLine: 4,
         endLine: 4,
         contentHash: H1,
-        snippet: 'export function fnMultiLine(){}',
+        snippet: targetsLines[3] ?? '',
+        snippetStartLine: 4,
+        snippetEndLine: 4,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -981,9 +1175,12 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         parentQualifiedName: 'file:src/targets.ts',
         isExported: true,
         startLine: 5,
-        endLine: 5,
+        endLine: targetsLines.length,
         contentHash: H1,
-        snippet: 'export function fnSelf(){}',
+        snippet: targetsLines.slice(4).join('\n'),
+        snippetStartLine: 5,
+        snippetEndLine: targetsLines.length,
+        snippetTruncated: false,
       },
     ];
     const hubEdges: ExtractedEdge[] = [];
@@ -991,6 +1188,8 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
     for (let i = 1; i <= 31; i += 1) {
       const fp = `src/c${String(i).padStart(2, '0')}.ts`;
       const fnQn = `${fp}::fn:call${String(i).padStart(2, '0')}`;
+      const srcLines = i === 1 ? c01Lines : caller5Lines;
+      const srcText = srcLines.join('\n');
       hubNodes.push(
         {
           nodeType: 'file',
@@ -1000,9 +1199,12 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
           parentQualifiedName: 'folder:src',
           isExported: false,
           startLine: 1,
-          endLine: 5,
+          endLine: srcLines.length,
           contentHash: H2,
-          snippet: 'export function c(){}',
+          snippet: srcText,
+          snippetStartLine: 1,
+          snippetEndLine: srcLines.length,
+          snippetTruncated: false,
         },
         {
           nodeType: 'function',
@@ -1012,33 +1214,38 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
           parentQualifiedName: `file:${fp}`,
           isExported: true,
           startLine: 1,
-          endLine: 5,
+          endLine: srcLines.length,
           contentHash: H2,
-          snippet: 'export function c(){}',
+          snippet: srcText,
+          snippetStartLine: 1,
+          snippetEndLine: srcLines.length,
+          snippetTruncated: false,
         },
       );
-      if (i <= 29)
+      if (i <= 29) {
         hubEdges.push({
           sourceQualifiedName: fnQn,
           targetQualifiedName: 'src/targets.ts::fn:fn29',
           edgeType: 'CALLS',
           callSiteLine: 1,
-          callSiteSnippet: 'fn29()',
+          ...sliceCallSiteWindow(srcLines, 1),
         });
-      if (i <= 30)
+      }
+      if (i <= 30) {
         hubEdges.push({
           sourceQualifiedName: fnQn,
           targetQualifiedName: longFn30Qn,
           edgeType: 'CALLS',
           callSiteLine: 2,
-          callSiteSnippet: 'fn30()',
+          ...sliceCallSiteWindow(srcLines, 2),
         });
+      }
       hubEdges.push({
         sourceQualifiedName: fnQn,
         targetQualifiedName: longFn31Qn,
         edgeType: 'CALLS',
         callSiteLine: 3,
-        callSiteSnippet: 'fn31()',
+        ...sliceCallSiteWindow(srcLines, 3),
       });
     }
     for (let line = 10; line < 45; line += 1) {
@@ -1047,14 +1254,14 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
         targetQualifiedName: 'src/targets.ts::fn:fnMultiLine',
         edgeType: 'CALLS',
         callSiteLine: line,
-        callSiteSnippet: 'fnMultiLine()',
+        ...sliceCallSiteWindow(c01Lines, line),
       });
       hubEdges.push({
         sourceQualifiedName: 'src/targets.ts::fn:fnSelf',
         targetQualifiedName: 'src/targets.ts::fn:fnSelf',
         edgeType: 'CALLS',
         callSiteLine: line,
-        callSiteSnippet: 'fnSelf()',
+        ...sliceCallSiteWindow(targetsLines, line),
       });
     }
 
@@ -1074,6 +1281,8 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
       scope: 'all',
       now: t0,
     });
+    expect(repositoryHubsResponseSchema.safeParse(hubs30).success).toBe(true);
+    expect(hubs30.items[0] !== undefined && !('snippetStartLine' in hubs30.items[0])).toBe(true);
     expect(hubs30.totalHubs).toBe(1);
     expect(hubs30.items[0]).toMatchObject({
       qualifiedName: longFn31Qn,
@@ -1176,7 +1385,17 @@ describe('GraphQueryRepository (PostgreSQL 17 integration)', () => {
       limit: 20,
       now: t0,
     });
+    expect(nodeEdgesResponseSchema.safeParse(e1).success).toBe(true);
     expect(e1.items).toHaveLength(20);
+    expect(e1.items[0]?.callSiteSnippet).toContain('fn31()');
+    expect(
+      e1.items.every(
+        (item) =>
+          !('callSiteSnippetStartLine' in item) &&
+          !('callSiteSnippetEndLine' in item) &&
+          !('callSiteSnippetTruncated' in item),
+      ),
+    ).toBe(true);
     expect(e1.page.hasMore).toBe(true);
     const e2 = await graphRepo.getNodeEdges({
       repoId: upperRepoId,

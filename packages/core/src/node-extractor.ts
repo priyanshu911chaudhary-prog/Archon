@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { posix as posixPath } from 'node:path';
+import { countNodeSnippetRepresentedLines } from '@archon/shared';
 import { type SourceFile, ts } from 'ts-morph';
+import { PhysicalLineIndex, slicePrefixSurrogateSafe } from './physical-line-index.js';
 import { compareCodePoint } from './discovery.js';
 import type { AnalysisSourceFileEntry } from './project.js';
 import {
@@ -329,50 +331,6 @@ function registerOverloadGroupDeclarations<
   }
 }
 
-class LineIndex {
-  private readonly lineStarts: readonly number[];
-
-  constructor(private readonly text: string) {
-    const starts = [0];
-    for (let i = 0; i < text.length; i += 1) {
-      if (text.charCodeAt(i) === 10) {
-        starts.push(i + 1);
-      }
-    }
-    this.lineStarts = starts;
-  }
-
-  getLocationAtOffset(offset: number): SourceLocation {
-    const clamped = Math.max(0, Math.min(offset, this.text.length));
-    let low = 0;
-    let high = this.lineStarts.length - 1;
-
-    while (low <= high) {
-      const mid = (low + high) >>> 1;
-      const lineStart = this.lineStarts[mid] ?? 0;
-      if (lineStart <= clamped) {
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-
-    const lineIdx = Math.max(0, high);
-    const lineStart = this.lineStarts[lineIdx] ?? 0;
-    return {
-      line: lineIdx + 1,
-      column: clamped - lineStart + 1,
-    };
-  }
-
-  getTotalLines(): number {
-    if (this.text.length === 0) {
-      return 1;
-    }
-    return this.lineStarts.length;
-  }
-}
-
 function normalizeLf(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
@@ -381,12 +339,35 @@ function sha256Lf(text: string): string {
   return createHash('sha256').update(normalizeLf(text), 'utf8').digest('hex');
 }
 
-function boundSnippet(text: string, maxChars: number): string {
+interface BoundedNodeSnippet {
+  readonly snippet: string;
+  readonly snippetStartLine: number | null;
+  readonly snippetEndLine: number | null;
+  readonly snippetTruncated: boolean;
+}
+
+function boundSnippetWithProvenance(
+  text: string,
+  startLine: number,
+  maxChars: number,
+): BoundedNodeSnippet {
   const normalized = normalizeLf(text);
-  if (normalized.length <= maxChars) {
-    return normalized;
+  const sliced = slicePrefixSurrogateSafe(normalized, maxChars);
+  if (sliced.text.length === 0) {
+    return {
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: sliced.truncated,
+    };
   }
-  return normalized.slice(0, maxChars);
+  const representedLines = countNodeSnippetRepresentedLines(sliced.text);
+  return {
+    snippet: sliced.text,
+    snippetStartLine: startLine,
+    snippetEndLine: startLine + representedLines - 1,
+    snippetTruncated: sliced.truncated,
+  };
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
@@ -560,7 +541,7 @@ function collectFileExportMetadata(sf: ts.SourceFile): ExportMetadata {
 function getNodeRange(
   node: ts.Node,
   sf: ts.SourceFile,
-  lineIndex: LineIndex,
+  lineIndex: PhysicalLineIndex,
 ): { readonly startLoc: SourceLocation; readonly endLine: number; readonly rawText: string } {
   const startOffset = node.getStart(sf, false);
   const endOffset = Math.max(startOffset, node.getEnd() - 1);
@@ -579,7 +560,7 @@ function extractClassMembers(
   parentClassQualifiedName: string,
   filePath: string,
   sf: ts.SourceFile,
-  lineIndex: LineIndex,
+  lineIndex: PhysicalLineIndex,
   registry: QualifiedNameRegistry,
   maxSymbolSnippetChars: number,
   outNodes: ExtractedNode[],
@@ -617,7 +598,7 @@ function extractClassMembers(
         startLine: range.startLoc.line,
         endLine: range.endLine,
         contentHash: sha256Lf(range.rawText),
-        snippet: boundSnippet(range.rawText, maxSymbolSnippetChars),
+        ...boundSnippetWithProvenance(range.rawText, range.startLoc.line, maxSymbolSnippetChars),
       });
       index.nodeTypeByQualifiedName.set(qn, 'function');
       if (signatureOnly) {
@@ -686,7 +667,7 @@ function extractClassMembers(
         startLine: range.startLoc.line,
         endLine: range.endLine,
         contentHash: sha256Lf(range.rawText),
-        snippet: boundSnippet(range.rawText, maxSymbolSnippetChars),
+        ...boundSnippetWithProvenance(range.rawText, range.startLoc.line, maxSymbolSnippetChars),
       });
       index.nodeTypeByQualifiedName.set(qn, 'function');
       if (signatureOnly) {
@@ -725,7 +706,7 @@ function extractClassMembers(
         startLine: range.startLoc.line,
         endLine: range.endLine,
         contentHash: sha256Lf(range.rawText),
-        snippet: boundSnippet(range.rawText, maxSymbolSnippetChars),
+        ...boundSnippetWithProvenance(range.rawText, range.startLoc.line, maxSymbolSnippetChars),
       });
       index.nodeTypeByQualifiedName.set(qn, 'function');
       index.declarationToQualifiedName.set(member, qn);
@@ -762,7 +743,7 @@ function extractClassMembers(
         startLine: range.startLoc.line,
         endLine: range.endLine,
         contentHash: sha256Lf(range.rawText),
-        snippet: boundSnippet(range.rawText, maxSymbolSnippetChars),
+        ...boundSnippetWithProvenance(range.rawText, range.startLoc.line, maxSymbolSnippetChars),
       });
       index.nodeTypeByQualifiedName.set(qn, 'function');
       index.declarationToQualifiedName.set(member, qn);
@@ -822,6 +803,9 @@ export function extractNodesWithIndex(options: ExtractNodesOptions): ExtractNode
         endLine: null,
         contentHash: null,
         snippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
       };
       folderNodes.set(currentDir, folderNode);
       index.nodeTypeByQualifiedName.set(folderQn, 'folder');
@@ -834,7 +818,7 @@ export function extractNodesWithIndex(options: ExtractNodesOptions): ExtractNode
   for (const entry of options.parsedFiles) {
     const filePath = entry.relativePath;
     const sf = entry.sourceFile.compilerNode;
-    const lineIndex = new LineIndex(entry.sourceText);
+    const lineIndex = new PhysicalLineIndex(entry.sourceText);
     const parentFolderQn = ensureFolderChain(filePath);
 
     const fileQn = registry.allocate(buildFileQualifiedName(filePath));
@@ -848,7 +832,7 @@ export function extractNodesWithIndex(options: ExtractNodesOptions): ExtractNode
       startLine: 1,
       endLine: lineIndex.getTotalLines(),
       contentHash: sha256Lf(entry.sourceText),
-      snippet: boundSnippet(entry.sourceText, maxFileSnippetChars),
+      ...boundSnippetWithProvenance(entry.sourceText, 1, maxFileSnippetChars),
     });
     index.nodeTypeByQualifiedName.set(fileQn, 'file');
     index.enclosingScopeToQualifiedName.set(sf, fileQn);
@@ -889,7 +873,7 @@ export function extractNodesWithIndex(options: ExtractNodesOptions): ExtractNode
         startLine: range.startLoc.line,
         endLine: range.endLine,
         contentHash: sha256Lf(range.rawText),
-        snippet: boundSnippet(range.rawText, maxSymbolSnippetChars),
+        ...boundSnippetWithProvenance(range.rawText, range.startLoc.line, maxSymbolSnippetChars),
       });
       index.nodeTypeByQualifiedName.set(qn, nodeType);
       return qn;

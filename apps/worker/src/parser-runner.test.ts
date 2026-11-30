@@ -10,10 +10,11 @@ import {
   MIN_IPC_RESPONSE_BYTES,
   PARSER_IPC_PROTOCOL_VERSION,
   SAFE_IPC_ERROR_MESSAGES,
+  SNIPPET_PROVENANCE_VERSION,
   type AnalysisOutput,
-  type ParserIpcRequestV1,
-  type ParserIpcResponseV1,
-  type ParserIpcSuccessResponseV1,
+  type ParserIpcRequestV2,
+  type ParserIpcResponseV2,
+  type ParserIpcSuccessResponseV2,
 } from '@archon/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -36,12 +37,12 @@ class FakeChildProcess extends EventEmitter implements ParserChildProcessLike {
   connected = true;
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
-  readonly sentRequests: ParserIpcRequestV1[] = [];
+  readonly sentRequests: ParserIpcRequestV2[] = [];
   readonly killSignals: (NodeJS.Signals | number | undefined)[] = [];
   disconnectCalls = 0;
 
   private readonly onSendImpl: (
-    message: ParserIpcRequestV1,
+    message: ParserIpcRequestV2,
     callback: (error: Error | null) => void,
   ) => boolean;
   private readonly onKillImpl?: (signal?: NodeJS.Signals | number) => boolean;
@@ -51,7 +52,7 @@ class FakeChildProcess extends EventEmitter implements ParserChildProcessLike {
       readonly pid?: number | undefined;
       readonly connected?: boolean;
       readonly onSend?: (
-        message: ParserIpcRequestV1,
+        message: ParserIpcRequestV2,
         callback: (error: Error | null) => void,
       ) => boolean;
       readonly onKill?: (signal?: NodeJS.Signals | number) => boolean;
@@ -71,7 +72,7 @@ class FakeChildProcess extends EventEmitter implements ParserChildProcessLike {
     }
   }
 
-  send(message: ParserIpcRequestV1, callback: (error: Error | null) => void): boolean {
+  send(message: ParserIpcRequestV2, callback: (error: Error | null) => void): boolean {
     this.sentRequests.push(message);
     return this.onSendImpl(message, callback);
   }
@@ -109,6 +110,7 @@ class FakeChildProcess extends EventEmitter implements ParserChildProcessLike {
 
 function makeEmptyOutput(): AnalysisOutput {
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: [],
     edges: [],
     warnings: [],
@@ -134,7 +136,7 @@ function makeEmptyOutput(): AnalysisOutput {
 function makeSuccessResponse(
   requestId: string,
   output: AnalysisOutput = makeEmptyOutput(),
-): ParserIpcSuccessResponseV1 {
+): ParserIpcSuccessResponseV2 {
   return {
     protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
     type: 'ANALYZE_SUCCESS',
@@ -512,7 +514,7 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
 
   it('rejects wrong requestId (success & error), null error requestId, wrong protocolVersion, malformed/undefined payload, invalid graph, and request-inconsistent file nodes', async () => {
     const runWithChildMessage = async (
-      buildMsg: (req: ParserIpcRequestV1) => unknown,
+      buildMsg: (req: ParserIpcRequestV2) => unknown,
       expectedCode: ParserRunnerError['code'],
     ): Promise<void> => {
       const runner = createParserRunnerForTesting(
@@ -589,17 +591,25 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
       'REQUEST_ID_MISMATCH',
     );
 
-    // Wrong protocolVersion
+    // Stale V1 & unsupported future V3 protocolVersion + V2 missing/incomplete provenance
     await runWithChildMessage(
-      (req) => ({ ...makeSuccessResponse(req.requestId), protocolVersion: 2 }),
+      (req) => ({ ...makeSuccessResponse(req.requestId), protocolVersion: 1 }),
       'INVALID_RESPONSE',
     );
+    await runWithChildMessage(
+      (req) => ({ ...makeSuccessResponse(req.requestId), protocolVersion: 3 }),
+      'INVALID_RESPONSE',
+    );
+    await runWithChildMessage((req) => {
+      const { snippetProvenanceVersion: _v, ...withoutProv } = makeEmptyOutput();
+      return makeSuccessResponse(req.requestId, withoutProv);
+    }, 'INVALID_RESPONSE');
 
     // Malformed non-object payload & undefined (where JSON.stringify returns undefined)
     await runWithChildMessage(() => 'not-an-object', 'INVALID_RESPONSE');
     await runWithChildMessage(() => undefined, 'INVALID_RESPONSE');
 
-    // Invalid graph (missing edge endpoint)
+    // Invalid graph (missing edge endpoint; valid provenance preserved so endpoint check is isolated)
     await runWithChildMessage(
       (req) =>
         makeSuccessResponse(req.requestId, {
@@ -611,6 +621,9 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
               edgeType: 'IMPORTS',
               callSiteLine: null,
               callSiteSnippet: null,
+              callSiteSnippetStartLine: null,
+              callSiteSnippetEndLine: null,
+              callSiteSnippetTruncated: null,
             },
           ],
           stats: { ...makeEmptyOutput().stats, importsEdgeCount: 1 },
@@ -618,10 +631,11 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
       'INVALID_RESPONSE',
     );
 
-    // Request-inconsistent file node (file not in requested supportedFiles)
+    // Request-inconsistent file node (valid v1 provenance preserved so request-consistency check is isolated)
     await runWithChildMessage(
       (req) =>
         makeSuccessResponse(req.requestId, {
+          snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
           nodes: [
             {
               nodeType: 'file',
@@ -634,6 +648,9 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
               endLine: 1,
               contentHash: VALID_SHA256,
               snippet: '',
+              snippetStartLine: null,
+              snippetEndLine: null,
+              snippetTruncated: false,
             },
           ],
           edges: [],
@@ -1160,7 +1177,7 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
 
   it('enforces explicit precedence when child sends correlated ANALYZE_ERROR with clean vs abnormal exit', async () => {
     const runChildErr = async (
-      errorPayload: Extract<ParserIpcResponseV1, { type: 'ANALYZE_ERROR' }>['error'],
+      errorPayload: Extract<ParserIpcResponseV2, { type: 'ANALYZE_ERROR' }>['error'],
       exitCode: number,
     ) => {
       const runner = createParserRunnerForTesting(
@@ -1681,10 +1698,11 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
         [
           'process.on("message", (req) => {',
           '  process.send({',
-          '    protocolVersion: 1,',
+          '    protocolVersion: 2,',
           '    type: "ANALYZE_SUCCESS",',
           '    requestId: req.requestId,',
           '    output: {',
+          '      snippetProvenanceVersion: 1,',
           '      nodes: [], edges: [], warnings: [],',
           '      stats: {',
           '        discoveredFilesCount: 0, parsedFilesCount: 0, skippedSyntaxErrorFilesCount: 0,',
@@ -2004,14 +2022,16 @@ describe('ParserRunner (Batch 4.3B.2 hardened)', () => {
           '    cwd: process.cwd(),',
           '  });',
           '  process.send({',
-          '    protocolVersion: 1,',
+          '    protocolVersion: 2,',
           '    type: "ANALYZE_SUCCESS",',
           '    requestId: req.requestId,',
           '    output: {',
+          '      snippetProvenanceVersion: 1,',
           '      nodes: [{',
           '        nodeType: "file", name: "probe.ts", qualifiedName: "file:probe.ts",',
           '        filePath: "probe.ts", parentQualifiedName: null, isExported: false,',
           `        startLine: 1, endLine: 1, contentHash: "${VALID_SHA256}", snippet: snapshot,`,
+          '        snippetStartLine: 1, snippetEndLine: 1, snippetTruncated: false,',
           '      }],',
           '      edges: [], warnings: [],',
           '      stats: {',

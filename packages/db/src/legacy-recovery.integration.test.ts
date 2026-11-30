@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { loadEnv } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, loadEnv } from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -114,7 +114,32 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     await clientB?.close();
     if (adminPool !== undefined) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -146,6 +171,8 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     });
     expect(isLegacyReadyRepository(legacy.repository)).toBe(true);
     expect(isEmptyJsTsRepository(legacy.repository)).toBe(false);
+    expect(legacy.repository.graphPersistedAt).toBeNull();
+    expect(legacy.repository.graphProvenanceVersion).toBeNull();
 
     // Simulate historical ownership metadata on the legacy job
     await clientA.db
@@ -173,6 +200,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     expect(recovered.job.id).not.toBe(legacy.job.id);
     expect(recovered.repository.status).toBe('queued');
     expect(recovered.repository.graphPersistedAt).toBeNull();
+    expect(recovered.repository.graphProvenanceVersion).toBeNull();
     expect(recovered.job.attemptGeneration).toBe(0);
     expect(recovered.job.bullmqJobId).toBeNull();
 
@@ -180,6 +208,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     const historicalLoaded = await repoA.findJobWithRepository(legacy.job.id);
     expect(historicalLoaded?.repository.status).toBe('superseded');
     expect(historicalLoaded?.repository.graphPersistedAt).toBeNull();
+    expect(historicalLoaded?.repository.graphProvenanceVersion).toBeNull();
     expect(historicalLoaded?.job.stage).toBe('ready');
     expect(historicalLoaded?.job.attemptGeneration).toBe(2);
     expect(historicalLoaded?.job.bullmqJobId).toBe(legacy.job.id);
@@ -206,6 +235,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     expect(retry.repository.id).not.toBe(recovered.repository.id);
     expect(retry.repository.id).not.toBe(legacy.repository.id);
     expect(retry.repository.status).toBe('queued');
+    expect(retry.repository.graphProvenanceVersion).toBeNull();
   });
 
   it('converges concurrent legacy-ready recovery requests onto one replacement repository/job under real PG row locking', async () => {
@@ -278,6 +308,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
         .where(eq(repositories.commitSha, sha));
       expect(allRows).toHaveLength(2);
       expect(allRows.map((r) => r.status).sort()).toEqual(['queued', 'superseded']);
+      expect(allRows.every((r) => r.graphProvenanceVersion === null)).toBe(true);
     } finally {
       await safeRollbackAndRelease(blocker);
       await Promise.allSettled([pA, pB].filter((p) => p !== undefined));
@@ -285,10 +316,13 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
   });
 
   it('creates verified-empty persisted graphs, reuses persisted-ready repos without replacement, and preserves sample identity on recovery', async () => {
+    if (clientA === undefined) {
+      throw new Error('Expected initialized clientA');
+    }
     const t0 = new Date('2026-11-27T10:00:00.000Z');
     const t1 = new Date('2026-11-27T10:05:00.000Z');
 
-    // 1. Verified-empty creation sets graphPersistedAt atomically and is reused without replacement
+    // 1. Verified-empty creation sets graphPersistedAt & graphProvenanceVersion=1 atomically and is reused without replacement
     const shaEmpty = '3434343434343434343434343434343434343434';
     const emptyCreated = await repoA.createOrGetVerifiedEmpty({
       githubUrl: 'https://github.com/rec-c/empty-repo',
@@ -302,8 +336,15 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     expect(emptyCreated.created).toBe(true);
     expect(isPersistedReadyRepository(emptyCreated.repository)).toBe(true);
     expect(isEmptyJsTsRepository(emptyCreated.repository)).toBe(true);
+    expect(emptyCreated.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect(emptyCreated.job.stage).toBe('ready');
     expect(emptyCreated.job.progressPct).toBe(100);
+    expect(
+      await clientA.db.select().from(nodes).where(eq(nodes.repoId, emptyCreated.repository.id)),
+    ).toEqual([]);
+    expect(
+      await clientA.db.select().from(edges).where(eq(edges.repoId, emptyCreated.repository.id)),
+    ).toEqual([]);
 
     const emptyReused = await repoB.createOrGetActive({
       githubUrl: 'https://github.com/rec-c/empty-repo',
@@ -316,6 +357,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     });
     expect(emptyReused.created).toBe(false);
     expect(emptyReused.repository.id).toBe(emptyCreated.repository.id);
+    expect(emptyReused.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect(
       (emptyReused.repository.expiresAt?.getTime() ?? 0) >
         (emptyCreated.repository.expiresAt?.getTime() ?? 0),
@@ -334,6 +376,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
       initialStatus: 'ready',
       now: t0,
     });
+    expect(legacyEmpty.repository.graphProvenanceVersion).toBeNull();
     const replacedEmpty = await repoA.createOrGetVerifiedEmpty({
       githubUrl: 'https://github.com/rec-c/legacy-empty',
       owner: 'rec-c',
@@ -346,11 +389,19 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     expect(replacedEmpty.created).toBe(true);
     expect(replacedEmpty.supersededRepoId).toBe(legacyEmpty.repository.id);
     expect(isPersistedReadyRepository(replacedEmpty.repository)).toBe(true);
+    expect(replacedEmpty.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    expect(
+      await clientA.db.select().from(nodes).where(eq(nodes.repoId, replacedEmpty.repository.id)),
+    ).toEqual([]);
+    expect(
+      await clientA.db.select().from(edges).where(eq(edges.repoId, replacedEmpty.repository.id)),
+    ).toEqual([]);
     const oldEmptyState = await repoA.findJobWithRepository(legacyEmpty.job.id);
     expect(oldEmptyState?.repository.status).toBe('superseded');
     expect(oldEmptyState?.repository.graphPersistedAt).toBeNull();
+    expect(oldEmptyState?.repository.graphProvenanceVersion).toBeNull();
 
-    // 3. Legacy-ready SAMPLE repository recovery preserves isSample = true and expiresAt = null
+    // 3. Legacy-ready SAMPLE repository recovery preserves isSample = true, expiresAt = null, and NULL provenance
     const shaSample = '3636363636363636363636363636363636363636';
     const legacySample = await repoA.createOrGetActive({
       githubUrl: 'https://github.com/rec-c/sample-repo',
@@ -366,6 +417,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     });
     expect(legacySample.repository.isSample).toBe(true);
     expect(legacySample.repository.expiresAt).toBeNull();
+    expect(legacySample.repository.graphProvenanceVersion).toBeNull();
 
     // Even when a public caller passes isSample: false, sample identity & expiry exemption are preserved
     const recoveredSample = await repoA.createOrGetActive({
@@ -384,6 +436,46 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     expect(recoveredSample.repository.isSample).toBe(true);
     expect(recoveredSample.repository.expiresAt).toBeNull();
     expect(recoveredSample.repository.status).toBe('queued');
+    expect(recoveredSample.repository.graphProvenanceVersion).toBeNull();
+
+    // 4. Historical persisted-ready repo with NULL provenance is NOT classified as legacy and reuses in-place
+    const shaHistPersisted = '3737373737373737373737373737373737373737';
+    const histPersisted = await repoA.createOrGetActive({
+      githubUrl: 'https://github.com/rec-c/hist-persisted',
+      owner: 'rec-c',
+      name: 'hist-persisted',
+      defaultBranch: 'main',
+      commitSha: shaHistPersisted,
+      sizeKb: 40,
+      fileCount: 5,
+      initialStatus: 'ready',
+      now: t0,
+    });
+    await clientA.db
+      .update(repositories)
+      .set({ graphPersistedAt: t0 })
+      .where(eq(repositories.id, histPersisted.repository.id));
+    const histLoaded = await repoA.findJobWithRepository(histPersisted.job.id);
+    if (histLoaded === null) {
+      throw new Error('Expected historical persisted repo');
+    }
+    expect(isLegacyReadyRepository(histLoaded.repository)).toBe(false);
+    expect(isPersistedReadyRepository(histLoaded.repository)).toBe(true);
+    expect(histLoaded.repository.graphProvenanceVersion).toBeNull();
+
+    const histReused = await repoB.createOrGetActive({
+      githubUrl: 'https://github.com/rec-c/hist-persisted',
+      owner: 'rec-c',
+      name: 'hist-persisted',
+      defaultBranch: 'main',
+      commitSha: shaHistPersisted,
+      sizeKb: 40,
+      fileCount: 5,
+      now: t1,
+    });
+    expect(histReused.created).toBe(false);
+    expect(histReused.repository.id).toBe(histPersisted.repository.id);
+    expect(histReused.repository.graphProvenanceVersion).toBeNull();
   });
 
   it('protects active and sample repos from expiration, cascades terminal deletes (jobs/nodes/edges), and handles expiry-extension concurrency', async () => {
@@ -561,12 +653,16 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     expect(await repoA.findJobWithRepository(activeExpired.job.id)).not.toBeNull();
     expect(await repoA.findJobWithRepository(sampleReady.job.id)).not.toBeNull();
 
-    // Extending expiry on contendedExtend protects it from subsequent expiration deletion
+    expect(activeExpired.repository.graphProvenanceVersion).toBeNull();
+    expect(sampleReady.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+
+    // Extending expiry on contendedExtend protects it from subsequent expiration deletion and retains marker 1
     const bumped = await repoA.bumpRepositoryExpiry(contendedExtend.repository.id, {
       ttlDays: 7,
       now: tExpiredNow,
     });
     expect(bumped).not.toBeNull();
+    expect(bumped?.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
 
     // Concurrency B: deletion holds FOR UPDATE lock on contendedDelete while bumpRepositoryExpiry waits;
     // once deletion commits, bumpRepositoryExpiry wakes up and returns null cleanly.
@@ -731,9 +827,13 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
       isSample: false,
       now: t5,
     });
+    expect(legacySample.repository.graphProvenanceVersion).toBeNull();
+    expect(firstRecovery.repository.graphProvenanceVersion).toBeNull();
+    expect(retryA.repository.graphProvenanceVersion).toBeNull();
     expect(emptyRetry.created).toBe(true);
     expect(emptyRetry.repository.isSample).toBe(true);
     expect(emptyRetry.repository.expiresAt).toBeNull();
+    expect(emptyRetry.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect(isPersistedReadyRepository(emptyRetry.repository)).toBe(true);
 
     // 5. Different commitSha for the same owner/name does NOT falsely inherit isSample
@@ -750,6 +850,7 @@ describe('Legacy-ready recovery, verified-empty graphs & expiration safety (Post
     });
     expect(otherShaRepo.repository.isSample).toBe(false);
     expect(otherShaRepo.repository.expiresAt).not.toBeNull();
+    expect(otherShaRepo.repository.graphProvenanceVersion).toBeNull();
 
     // 6. Far-future expiration sweep never deletes any retained or retried sample rows
     const deleted = await repoA.deleteExpiredRepositories(tFarFuture);

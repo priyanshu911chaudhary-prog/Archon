@@ -2,7 +2,7 @@
 
 Codebase archaeologist and blast-radius impact-analysis engine for TypeScript/JavaScript repositories.
 
-Archon's design strictly separates **deterministic structural truth** (AST-extracted `IMPORTS` and `CALLS` dependency graphs) from **semantic reasoning** (planned citation-grounded Gemini AI risk reports).
+Archon's design strictly separates **deterministic structural truth** (AST-extracted `IMPORTS` and `CALLS` dependency graphs) from **semantic reasoning** (citation-grounded Gemini AI risk reports).
 
 ## Implementation Status
 
@@ -18,10 +18,12 @@ Archon is built incrementally. The following sections distinguish implemented ca
 - **Atomic PostgreSQL graph persistence and ownership fencing (`packages/db`, `apps/worker`, `apps/api`):** Persists extracted `nodes` and `edges` atomically in bounded PostgreSQL 17 transactions (`<= 200` nodes, `<= 500` edges, `<= 1 MiB` batch budget) together with `graph_persisted_at` and the `ready` transition (`progress_pct = 100`). Enforces BullMQ `attemptsStarted` delivery-generation fencing, five-outcome `NOWAIT` heartbeats, locked uncertain-`COMMIT` reconciliation, atomic legacy-ready recovery, verified-empty creation, terminal-only expiration deletion, and authoritative extraction/parser file-and-skip count accounting.
 - **Graph query APIs, deterministic blast radius and hub detection (`packages/shared`, `packages/db`, `apps/api`):** Read-only `REPEATABLE READ READ ONLY` HTTP endpoints for folder/file/function semantic zoom (`GET /api/v1/repos/:repoId/graph`), node detail and snippet retrieval (`GET /api/v1/repos/:repoId/nodes/:nodeId`), cursor-paginated edge evidence (`GET /api/v1/repos/:repoId/nodes/:nodeId/edges`), bounded 1–3 hop reverse-edge blast radius (`GET /api/v1/repos/:repoId/nodes/:nodeId/blast-radius`), and configurable hub detection (`GET /api/v1/repos/:repoId/hubs`, strict `inDegreeDistinct > HUB_THRESHOLD` default `30`), protected by shared graph-read Redis rate limiting and bounded concurrency admission (`2` embedded / `3` standalone).
 
+- **Citation-grounded AI risk reports (Phase 7):** `POST /api/v1/repos/:repoId/nodes/:nodeId/risk-report` combines deterministic blast-radius facts with bounded, redacted, provenance-checked source evidence. Gemini generates structured analysis; the server validates citation identities and resolves source coordinates. Independent quota, rate limiting, admission, deadline and cache controls protect the inference path. See the [Phase 7 AI Risk Reports](docs/phase-7-ai-risk-reports.md).
+
 ### Planned / Not Yet Integrated
 
 - **Interactive architecture visualization:** Next.js dependency graph inspector.
-- **Semantic search and AI risk reports:** Vector embeddings and citation-grounded Gemini analysis.
+- **Semantic search:** Vector embeddings and keyword fallback.
 - **Cloud deployment:** Hosted production deployment and verification remain planned.
 
 ## Workspace Structure
@@ -41,9 +43,9 @@ archon/
 
 ## Static Analysis & Sampled Evaluation
 
-The Phase 6 local verification baseline (`76ab23f`, pending Phase 6 PR merge) records **334 unit tests across 39 suites** and **45 Docker-backed integration tests across 10 suites**, for **379 passing tests across 49 suites** (up from 356 in Phase 5 and 293 in Phase 4). Integration coverage exercises real PostgreSQL 17 + Redis 7 graph zoom, blast-radius BFS with independent oracles, hub boundaries, shared Redis rate limiting, ownership fencing, atomic graph publication, compiled parser-child execution, and graceful lifecycle shutdown.
+The historical Phase 6 local verification baseline (`76ab23f`, merged through PR #14) records **334 unit tests across 39 suites** and **45 Docker-backed integration tests across 10 suites**, for **379 passing tests across 49 suites** (up from 356 in Phase 5 and 293 in Phase 4). Integration coverage exercises real PostgreSQL 17 + Redis 7 graph zoom, blast-radius BFS with independent oracles, hub boundaries, shared Redis rate limiting, ownership fencing, atomic graph publication, compiled parser-child execution, and graceful lifecycle shutdown.
 
-The post-correction regression evaluation scored a purposive sample of 30 of 234 supported source files (approximately 12.8%) across `pmndrs/zustand`, `vercel/nextjs-subscription-payments` and `shadcn-ui/taxonomy`, all pinned to specific commits.
+The historical Phase 4 post-correction regression evaluation scored a purposive sample of 30 of 234 supported source files (approximately 12.8%) across `pmndrs/zustand`, `vercel/nextjs-subscription-payments` and `shadcn-ui/taxonomy`, all pinned to specific commits.
 
 | Evaluation scope | Recovered / expected | Precision | Recall |     F1 |
 | :--------------- | -------------------: | --------: | -----: | -----: |
@@ -94,6 +96,15 @@ Phase 6.5 validated all five HTTP graph endpoints under `512 MiB` (`memory.swap.
 - **Latency & correctness:** 700/700 valid primary blast-radius responses across 7 workloads (p95 `6.00 ms`–`48.86 ms`, all `< 200 ms`, 7/7 representative node-hop oracle parity), 150/150 valid secondary endpoint responses (p95 `13.41 ms`–`114.28 ms`), and verified non-overlapping edge pagination (`10.51 ms` / `8.73 ms`, `n = 1` each).
 - **Resources & guards:** Pre-shutdown cgroup peaks of **75.07 MiB** standalone (`+24.84 MiB` idle delta) and **188.46 MiB** embedded (`+10.16 MiB` idle delta), zero recorded OOM events with swap disabled, verified `422` scope/budget rejections, shared `429` rate-limit isolation and recovery, embedded parser/read overlap, and active-DB `SIGTERM` drain (`HTTP 200`, `exit 0`). Local Docker observations are not hosted production latency or leak-free guarantees. See [docs/phase-6-graph-queries.md](./docs/phase-6-graph-queries.md).
 
+### Phase 7.5 Citation-Grounded Risk Report Validation (512 MiB Linux Cgroup)
+
+- **Automated baseline:** 469 unit tests across 52 suites and 79 integration tests across 14 suites, totaling **548 passing tests across 66 suites**. The full integration count includes 13 risk-report route tests using an owned, disposable Redis instance.
+- **Final live synthetic run:** 5/5 scenarios passed automated validation using `gemini-3.5-flash-lite`, with three provider reservations and no corrective retries. Cold report latency was 2.65–4.03 s (three observations); exact cache replay took 55.86 ms without extending the TTL or consuming quota.
+- **Memory:** 85.40 MiB peak (16.68% of 512 MiB), 865 samples, zero swap/OOM/restarts, graceful exit and verified disposable-resource cleanup.
+- **Review scope:** Accepted with minor semantic wording caveats. The fixture contains nine files, not a real-repository ingestion workload. Live Gemini validation on the three frozen public repositories is deferred to Phase 7.9 after the Phase 7 merge. These observations do not establish p95 latency or combined ingestion/inference capacity.
+
+See [the Phase 7 validation report](docs/phase-7-ai-risk-reports.md) for evidence provenance, API contracts and reproduction limits.
+
 ## Prerequisites
 
 - Node.js 24 LTS (see `.nvmrc`)
@@ -126,15 +137,16 @@ docker compose ps
 npm run test:integration
 ```
 
-Local Docker endpoints use PostgreSQL at `127.0.0.1:5432` and Redis at `127.0.0.1:6380`. The integration tests use the configured local environment rather than a production database.
+Local Docker endpoints use PostgreSQL at `127.0.0.1:5432` and Redis at `127.0.0.1:6380`. The integration tests use the configured local environment rather than a production database. The risk-report route integration suite additionally requires its own disposable Redis instance and matching ownership marker; a plain integration run can skip those tests. See [Phase 7 integration requirements](docs/phase-7-ai-risk-reports.md#4-automated-verification).
 
-For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). Graph Query APIs, Blast Radius and Hub Detection (Phase 6) are complete on `feat/phase-6-graph-queries` (pending PR merge); **Phase 7** (Citation-Grounded Gemini Risk Reports) is the next implementation milestone.
+For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). Phase 6 is merged (PR #14). Phase 7 implementation and controlled synthetic acceptance are complete on `feat/phase-7-ai-risk-reports`, with final Git/CI acceptance pending at the time of this report. Next: Phase 7.9 real-repository validation, then Phase 8 semantic-zoom UI.
 
 <!-- CI bootstrap verified -->
 
 ## Development and Project Handoff
 
 - [Contributing and Development Workflow](CONTRIBUTING.md) — development standards, incremental Git checkpoints, verification requirements, and contribution rules.
+- [Phase 7 AI Risk Reports](docs/phase-7-ai-risk-reports.md) — API, evidence provenance, provider isolation, cache, quota and controlled live acceptance.
 - [Phase 6 Graph Queries & Blast-Radius Report](docs/phase-6-graph-queries.md) — HTTP query contracts, semantic zoom, bounded BFS blast radius, hub semantics, rate limiting, admission, and Linux benchmark evidence.
 - [Phase 5 Graph Persistence Report](docs/phase-5-graph-persistence.md) — schema, ownership fencing, legacy recovery, atomic publication, count invariants, and Linux benchmark evidence.
 - [Phase 4 Parser Isolation Report](docs/phase-4-parser-isolation.md) — preserved historical Phase 4 parser isolation and embedded-worker smoke baseline.

@@ -25,9 +25,9 @@ import {
   parseParserIpcResponse,
   type AnalysisOutput,
   type CoreAnalysisErrorCode,
-  type ParserIpcErrorResponseV1,
-  type ParserIpcRequestV1,
-  type ParserIpcSuccessResponseV1,
+  type ParserIpcErrorResponseV2,
+  type ParserIpcRequestV2,
+  type ParserIpcSuccessResponseV2,
 } from '@archon/shared';
 
 export const DEFAULT_PARSER_TIMEOUT_MS = 60_000;
@@ -235,7 +235,7 @@ export interface ParserChildProcessLike extends EventEmitter {
   readonly connected: boolean;
   readonly stdout: Readable | null;
   readonly stderr: Readable | null;
-  send: (message: ParserIpcRequestV1, callback: (error: Error | null) => void) => boolean;
+  send: (message: ParserIpcRequestV2, callback: (error: Error | null) => void) => boolean;
   disconnect: () => void;
   kill: (signal?: NodeJS.Signals | number) => boolean;
 }
@@ -605,7 +605,7 @@ function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function validateGraphAgainstRequest(output: AnalysisOutput, request: ParserIpcRequestV1): boolean {
+function validateGraphAgainstRequest(output: AnalysisOutput, request: ParserIpcRequestV2): boolean {
   const allowedSources = new Set(request.input.supportedFiles);
 
   if (output.stats.discoveredFilesCount > request.input.supportedFiles.length) {
@@ -633,7 +633,7 @@ function validateGraphAgainstRequest(output: AnalysisOutput, request: ParserIpcR
 }
 
 function mapChildErrorToParentError(
-  childErr: ParserIpcErrorResponseV1,
+  childErr: ParserIpcErrorResponseV2,
   requestId: string,
   exitCode: number | null,
   signal: NodeJS.Signals | null,
@@ -798,7 +798,7 @@ function createRunnerInternal(
       });
     }
 
-    const candidateRequest: ParserIpcRequestV1 = {
+    const candidateRequest: ParserIpcRequestV2 = {
       protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
       type: 'ANALYZE_REQUEST',
       requestId,
@@ -898,8 +898,8 @@ function createRunnerInternal(
         sendSettled: true,
         postSpawnError: null as Error | null,
         receivedMessageCount: 0,
-        validSuccess: null as ParserIpcSuccessResponseV1 | null,
-        validChildError: null as ParserIpcErrorResponseV1 | null,
+        validSuccess: null as ParserIpcSuccessResponseV2 | null,
+        validChildError: null as ParserIpcErrorResponseV2 | null,
         serializedResponseBytes: 0,
         parentValidationDurationMs: 0,
         latchedFailure: null as ParserRunnerError | null,

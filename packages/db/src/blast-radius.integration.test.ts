@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
+  SNIPPET_PROVENANCE_VERSION,
   blastRadiusResponseSchema,
   compareBlastRadiusCallSites,
   compareBlastRadiusImpactedFiles,
@@ -16,8 +17,15 @@ import {
 } from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { HARD_MAX_BLAST_RADIUS_LIMITS, validateBlastRadiusLimits } from './blast-radius.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_BLAST_RADIUS_LIMITS,
+  HARD_MAX_BLAST_RADIUS_LIMITS,
+  assertBlastRadiusResponseBudget,
+  executeBlastRadiusInTransaction,
+  prepareBlastRadiusInput,
+  validateBlastRadiusLimits,
+} from './blast-radius.js';
 import {
   buildPoolConfig,
   createDbClient,
@@ -60,6 +68,7 @@ function makeOutput(
   const counts = { folder: 0, file: 0, function: 0, class: 0, symbol: 0 };
   for (const n of outNodes) counts[n.nodeType] += 1;
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: outNodes,
     edges: outEdges,
     warnings: [],
@@ -127,6 +136,7 @@ async function publishFixtureRepo(
     now: params.now,
   });
   if (pub.outcome !== 'published') throw new Error('Expected published');
+  expect(pub.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
   return pub;
 }
 
@@ -143,6 +153,8 @@ async function expectGraphError(promise: Promise<unknown>, code: string): Promis
   return caught;
 }
 
+const SYNTHETIC_FILE_LINES = 20;
+
 function mkFolder(fp: string, parent: string | null): ExtractedNode {
   return {
     nodeType: 'folder',
@@ -155,10 +167,21 @@ function mkFolder(fp: string, parent: string | null): ExtractedNode {
     endLine: null,
     contentHash: null,
     snippet: null,
+    snippetStartLine: null,
+    snippetEndLine: null,
+    snippetTruncated: null,
   };
 }
 
-function mkFile(fp: string, parent: string | null): ExtractedNode {
+function mkFile(
+  fp: string,
+  parent: string | null,
+  lineCount = SYNTHETIC_FILE_LINES,
+): ExtractedNode {
+  const fileSnippet = Array.from(
+    { length: lineCount },
+    (_, idx) => `// ${fp} L${String(idx + 1)}`,
+  ).join('\n');
   return {
     nodeType: 'file',
     name: fp.split('/').at(-1) ?? fp,
@@ -167,9 +190,12 @@ function mkFile(fp: string, parent: string | null): ExtractedNode {
     parentQualifiedName: parent,
     isExported: false,
     startLine: 1,
-    endLine: 20,
+    endLine: lineCount,
     contentHash: H1,
-    snippet: `// ${fp}`,
+    snippet: fileSnippet,
+    snippetStartLine: 1,
+    snippetEndLine: lineCount,
+    snippetTruncated: false,
   };
 }
 
@@ -191,7 +217,61 @@ function mkDecl(
     startLine: line,
     endLine: line + 1,
     contentHash: H2,
-    snippet: `// ${qn}`,
+    snippet: `// ${qn}\n// end ${qn}`,
+    snippetStartLine: line,
+    snippetEndLine: line + 1,
+    snippetTruncated: false,
+  };
+}
+
+function mkImportEdge(sourceQualifiedName: string, targetQualifiedName: string): ExtractedEdge {
+  return {
+    sourceQualifiedName,
+    targetQualifiedName,
+    edgeType: 'IMPORTS',
+    callSiteLine: null,
+    callSiteSnippet: null,
+    callSiteSnippetStartLine: null,
+    callSiteSnippetEndLine: null,
+    callSiteSnippetTruncated: null,
+  };
+}
+
+function mkCallEdge(
+  sourceQualifiedName: string,
+  targetQualifiedName: string,
+  callSiteLine: number,
+  callExpr: string,
+  options: { readonly fileLines?: number; readonly truncated?: boolean } = {},
+): ExtractedEdge {
+  const fileLines = options.fileLines ?? SYNTHETIC_FILE_LINES;
+  if (options.truncated === true) {
+    return {
+      sourceQualifiedName,
+      targetQualifiedName,
+      edgeType: 'CALLS',
+      callSiteLine,
+      callSiteSnippet: callExpr,
+      callSiteSnippetStartLine: callSiteLine,
+      callSiteSnippetEndLine: callSiteLine,
+      callSiteSnippetTruncated: true,
+    };
+  }
+  const startLine = Math.max(1, callSiteLine - 5);
+  const endLine = Math.min(fileLines, callSiteLine + 5);
+  const lines: string[] = [];
+  for (let ln = startLine; ln <= endLine; ln += 1) {
+    lines.push(ln === callSiteLine ? callExpr : `// ctx L${String(ln)}`);
+  }
+  return {
+    sourceQualifiedName,
+    targetQualifiedName,
+    edgeType: 'CALLS',
+    callSiteLine,
+    callSiteSnippet: lines.join('\n'),
+    callSiteSnippetStartLine: startLine,
+    callSiteSnippetEndLine: endLine,
+    callSiteSnippetTruncated: false,
   };
 }
 
@@ -637,146 +717,72 @@ function makeComplexBlastGraph(): AnalysisOutput {
   ];
 
   const gEdges: ExtractedEdge[] = [
-    {
-      sourceQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      targetQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      edgeType: 'CALLS',
-      callSiteLine: 3,
-      callSiteSnippet: 'this.run()',
-    },
-    {
-      sourceQualifiedName: 'src/core/sub/base.ts::fn:sameFileCaller',
-      targetQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      edgeType: 'CALLS',
-      callSiteLine: 6,
-      callSiteSnippet: 'run(1)',
-    },
-    {
-      sourceQualifiedName: 'src/core/sub/base.ts::fn:sameFileCaller',
-      targetQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      edgeType: 'CALLS',
-      callSiteLine: 7,
-      callSiteSnippet: 'run(2)',
-    },
-    {
-      sourceQualifiedName: 'file:src/core/internal.ts',
-      targetQualifiedName: 'file:src/core/sub/base.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'src/core/internal.ts::fn:coreWrap',
-      targetQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      edgeType: 'CALLS',
-      callSiteLine: 2,
-      callSiteSnippet: 'core.run()',
-    },
-    {
-      sourceQualifiedName: 'file:src/app/service.ts',
-      targetQualifiedName: 'file:src/core/sub/base.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'src/app/service.ts::fn:useCore',
-      targetQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      edgeType: 'CALLS',
-      callSiteLine: 2,
-      callSiteSnippet: 'run(10)',
-    },
-    {
-      sourceQualifiedName: 'src/app/service.ts::fn:useCore',
-      targetQualifiedName: 'src/core/sub/base.ts::class:Core::method:run',
-      edgeType: 'CALLS',
-      callSiteLine: 4,
-      callSiteSnippet: 'run(20)',
-    },
-    {
-      sourceQualifiedName: 'src/app/service.ts::fn:localAfter',
-      targetQualifiedName: 'src/app/service.ts::fn:useCore',
-      edgeType: 'CALLS',
-      callSiteLine: 7,
-      callSiteSnippet: 'useCore()',
-    },
-    {
-      sourceQualifiedName: 'file:src/app/bridge.ts',
-      targetQualifiedName: 'file:src/core/sub/base.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'file:src/app/bridge.ts',
-      targetQualifiedName: 'file:src/app/service.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'file:src/app/service.ts',
-      targetQualifiedName: 'file:src/app/bridge.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'src/app/bridge.ts::fn:bridgeFn',
-      targetQualifiedName: 'src/app/service.ts::fn:useCore',
-      edgeType: 'CALLS',
-      callSiteLine: 2,
-      callSiteSnippet: 'useCore()',
-    },
-    {
-      sourceQualifiedName: 'src/app/service.ts::fn:useCore',
-      targetQualifiedName: 'src/app/bridge.ts::fn:bridgeFn',
-      edgeType: 'CALLS',
-      callSiteLine: 5,
-      callSiteSnippet: 'bridgeFn()',
-    },
-    {
-      sourceQualifiedName: 'src/ui/page.ts::fn:renderPage',
-      targetQualifiedName: 'src/core/sub/base.ts::fn:privateOnly',
-      edgeType: 'CALLS',
-      callSiteLine: 9,
-      callSiteSnippet: 'privateOnly()',
-    },
-    {
-      sourceQualifiedName: 'file:src/ui/page.ts',
-      targetQualifiedName: 'file:src/app/service.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'src/ui/page.ts::fn:renderPage',
-      targetQualifiedName: 'src/app/bridge.ts::fn:bridgeFn',
-      edgeType: 'CALLS',
-      callSiteLine: 3,
-      callSiteSnippet: 'bridgeFn()',
-    },
-    {
-      sourceQualifiedName: 'src/ui/widget.ts::fn:renderWidget',
-      targetQualifiedName: 'src/ui/page.ts::fn:renderPage',
-      edgeType: 'CALLS',
-      callSiteLine: 2,
-      callSiteSnippet: 'renderPage()',
-    },
-    {
-      sourceQualifiedName: 'file:root.ts',
-      targetQualifiedName: 'file:src/ui/page.ts',
-      edgeType: 'IMPORTS',
-      callSiteLine: null,
-      callSiteSnippet: null,
-    },
-    {
-      sourceQualifiedName: 'root.ts::fn:main',
-      targetQualifiedName: 'src/app/service.ts::fn:localAfter',
-      edgeType: 'CALLS',
-      callSiteLine: 2,
-      callSiteSnippet: 'localAfter()',
-    },
+    mkCallEdge(
+      'src/core/sub/base.ts::class:Core::method:run',
+      'src/core/sub/base.ts::class:Core::method:run',
+      3,
+      'this.run()',
+    ),
+    mkCallEdge(
+      'src/core/sub/base.ts::fn:sameFileCaller',
+      'src/core/sub/base.ts::class:Core::method:run',
+      6,
+      'run(1)',
+    ),
+    mkCallEdge(
+      'src/core/sub/base.ts::fn:sameFileCaller',
+      'src/core/sub/base.ts::class:Core::method:run',
+      7,
+      'run(2)',
+      { truncated: true },
+    ),
+    mkImportEdge('file:src/core/internal.ts', 'file:src/core/sub/base.ts'),
+    mkCallEdge(
+      'src/core/internal.ts::fn:coreWrap',
+      'src/core/sub/base.ts::class:Core::method:run',
+      2,
+      'core.run()',
+    ),
+    mkImportEdge('file:src/app/service.ts', 'file:src/core/sub/base.ts'),
+    mkCallEdge(
+      'src/app/service.ts::fn:useCore',
+      'src/core/sub/base.ts::class:Core::method:run',
+      2,
+      'run(10)',
+    ),
+    mkCallEdge(
+      'src/app/service.ts::fn:useCore',
+      'src/core/sub/base.ts::class:Core::method:run',
+      4,
+      'run(20)',
+    ),
+    mkCallEdge(
+      'src/app/service.ts::fn:localAfter',
+      'src/app/service.ts::fn:useCore',
+      7,
+      'useCore()',
+    ),
+    mkImportEdge('file:src/app/bridge.ts', 'file:src/core/sub/base.ts'),
+    mkImportEdge('file:src/app/bridge.ts', 'file:src/app/service.ts'),
+    mkImportEdge('file:src/app/service.ts', 'file:src/app/bridge.ts'),
+    mkCallEdge('src/app/bridge.ts::fn:bridgeFn', 'src/app/service.ts::fn:useCore', 2, 'useCore()'),
+    mkCallEdge('src/app/service.ts::fn:useCore', 'src/app/bridge.ts::fn:bridgeFn', 5, 'bridgeFn()'),
+    mkCallEdge(
+      'src/ui/page.ts::fn:renderPage',
+      'src/core/sub/base.ts::fn:privateOnly',
+      9,
+      'privateOnly()',
+    ),
+    mkImportEdge('file:src/ui/page.ts', 'file:src/app/service.ts'),
+    mkCallEdge('src/ui/page.ts::fn:renderPage', 'src/app/bridge.ts::fn:bridgeFn', 3, 'bridgeFn()'),
+    mkCallEdge(
+      'src/ui/widget.ts::fn:renderWidget',
+      'src/ui/page.ts::fn:renderPage',
+      2,
+      'renderPage()',
+    ),
+    mkImportEdge('file:root.ts', 'file:src/ui/page.ts'),
+    mkCallEdge('root.ts::fn:main', 'src/app/service.ts::fn:localAfter', 2, 'localAfter()'),
   ];
   return makeOutput(gNodes, gEdges);
 }
@@ -784,6 +790,7 @@ function makeComplexBlastGraph(): AnalysisOutput {
 describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)', () => {
   const testDbName = `archon_br_test_${randomBytes(6).toString('hex')}`;
   let adminPool: Pool | undefined;
+  let isolatedUrl: string | undefined;
   let clientA: DbClient | undefined;
   let clientB: DbClient | undefined;
   let ingestionRepo: IngestionRepository;
@@ -800,7 +807,7 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       throw new Error(`PostgreSQL unreachable at ${adminTarget}: ${detail}`, { cause: err });
     }
     await adminPool.query(`CREATE DATABASE "${testDbName}"`);
-    const isolatedUrl = replaceDatabaseName(env.DATABASE_URL, testDbName);
+    isolatedUrl = replaceDatabaseName(env.DATABASE_URL, testDbName);
     clientA = createDbClient({ databaseUrl: isolatedUrl, max: 6 });
     clientB = createDbClient({ databaseUrl: isolatedUrl, max: 6 });
     await runMigrations(clientA.db);
@@ -813,7 +820,32 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
     await clientB?.close();
     if (adminPool !== undefined) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -877,7 +909,11 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
         expect(actual.impactedNodes).toEqual(expected.impactedNodes);
         expect(actual.impactedFiles).toEqual(expected.impactedFiles);
         expect(actual.impactedFolders).toEqual(expected.impactedFolders);
-        expect(JSON.stringify(actual)).not.toContain('callSiteSnippet');
+        const serializedActual = JSON.stringify(actual);
+        expect(serializedActual).not.toContain('callSiteSnippet');
+        expect(serializedActual).not.toContain('graphProvenanceVersion');
+        expect(serializedActual).not.toContain('snippetStartLine');
+        expect(serializedActual).not.toContain('snippetTruncated');
       }
     }
 
@@ -943,35 +979,11 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
     ];
     const topLevelEdges: ExtractedEdge[] = [
       // entry.ts BOTH imports lib.ts AND invokes init() at top level (lines 3 & 4)
-      {
-        sourceQualifiedName: 'file:src/a/entry.ts',
-        targetQualifiedName: 'file:src/target/lib.ts',
-        edgeType: 'IMPORTS',
-        callSiteLine: null,
-        callSiteSnippet: null,
-      },
-      {
-        sourceQualifiedName: 'file:src/a/entry.ts',
-        targetQualifiedName: 'src/target/lib.ts::fn:init',
-        edgeType: 'CALLS',
-        callSiteLine: 3,
-        callSiteSnippet: 'init(1)',
-      },
-      {
-        sourceQualifiedName: 'file:src/a/entry.ts',
-        targetQualifiedName: 'src/target/lib.ts::fn:init',
-        edgeType: 'CALLS',
-        callSiteLine: 4,
-        callSiteSnippet: 'init(2)',
-      },
+      mkImportEdge('file:src/a/entry.ts', 'file:src/target/lib.ts'),
+      mkCallEdge('file:src/a/entry.ts', 'src/target/lib.ts::fn:init', 3, 'init(1)'),
+      mkCallEdge('file:src/a/entry.ts', 'src/target/lib.ts::fn:init', 4, 'init(2)'),
       // sibling folder src/b also imports lib.ts -> src/a and src/b share ancestor folder:src!
-      {
-        sourceQualifiedName: 'file:src/b/peer.ts',
-        targetQualifiedName: 'file:src/target/lib.ts',
-        edgeType: 'IMPORTS',
-        callSiteLine: null,
-        callSiteSnippet: null,
-      },
+      mkImportEdge('file:src/b/peer.ts', 'file:src/target/lib.ts'),
     ];
 
     const pub = await publishFixtureRepo(ingestionRepo, {
@@ -1107,6 +1119,7 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       initialStatus: 'ready',
       now: t0,
     });
+    expect(legacy.repository.graphProvenanceVersion).toBeNull();
     await expectGraphError(
       graphRepo.getBlastRadius({ repoId: legacy.repository.id, nodeId: randomUUID(), now: t0 }),
       'LEGACY_GRAPH_UNAVAILABLE',
@@ -1128,6 +1141,7 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       sizeKb: 10,
       now: t0,
     });
+    expect(verifiedEmpty.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     await expectGraphError(
       graphRepo.getBlastRadius({
         repoId: verifiedEmpty.repository.id,
@@ -1160,34 +1174,10 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       mkDecl('function', 'src/outer.ts', 'src/outer.ts::fn:outerFn', 'file:src/outer.ts', true, 1),
     ];
     const exactEdges: ExtractedEdge[] = [
-      {
-        sourceQualifiedName: 'src/mid.ts::fn:midFn',
-        targetQualifiedName: 'src/target.ts::fn:targetFn',
-        edgeType: 'CALLS',
-        callSiteLine: 2,
-        callSiteSnippet: 'targetFn()',
-      },
-      {
-        sourceQualifiedName: 'file:src/outer.ts',
-        targetQualifiedName: 'file:src/mid.ts',
-        edgeType: 'IMPORTS',
-        callSiteLine: null,
-        callSiteSnippet: null,
-      },
-      {
-        sourceQualifiedName: 'src/outer.ts::fn:outerFn',
-        targetQualifiedName: 'src/mid.ts::fn:midFn',
-        edgeType: 'CALLS',
-        callSiteLine: 2,
-        callSiteSnippet: 'midFn(1)',
-      },
-      {
-        sourceQualifiedName: 'src/outer.ts::fn:outerFn',
-        targetQualifiedName: 'src/mid.ts::fn:midFn',
-        edgeType: 'CALLS',
-        callSiteLine: 3,
-        callSiteSnippet: 'midFn(2)',
-      },
+      mkCallEdge('src/mid.ts::fn:midFn', 'src/target.ts::fn:targetFn', 2, 'targetFn()'),
+      mkImportEdge('file:src/outer.ts', 'file:src/mid.ts'),
+      mkCallEdge('src/outer.ts::fn:outerFn', 'src/mid.ts::fn:midFn', 2, 'midFn(1)'),
+      mkCallEdge('src/outer.ts::fn:outerFn', 'src/mid.ts::fn:midFn', 3, 'midFn(2)'),
     ];
     const exactPub = await publishFixtureRepo(ingestionRepo, {
       owner: 'br-exact',
@@ -1282,6 +1272,20 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       'BLAST_RADIUS_BUDGET_EXCEEDED',
     );
 
+    // Historical persisted-ready repository with NULL provenance remains readable by ordinary Phase 6 queries
+    await clientA.db
+      .update(repositories)
+      .set({ graphProvenanceVersion: null })
+      .where(eq(repositories.id, exactPub.repository.id));
+    expect(
+      await graphRepo.getBlastRadius({
+        repoId: exactPub.repository.id,
+        nodeId: exTarget.id,
+        maxDepth: 1,
+        now: t0,
+      }),
+    ).toEqual(exactRes);
+
     // 29 / 30 / 31 hub threshold boundaries (two hop-1 callers: hub30 with 30 deps and hub31 with 31 deps)
     const fanNodes: ExtractedNode[] = [
       mkFolder('src', null),
@@ -1300,40 +1304,17 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       mkDecl('function', 'src/h31.ts', 'src/h31.ts::fn:h31', 'file:src/h31.ts', true, 1),
     ];
     const fanEdges: ExtractedEdge[] = [
-      {
-        sourceQualifiedName: 'src/h30.ts::fn:h30',
-        targetQualifiedName: 'src/target.ts::fn:targetFn',
-        edgeType: 'CALLS',
-        callSiteLine: 2,
-        callSiteSnippet: 'targetFn()',
-      },
-      {
-        sourceQualifiedName: 'src/h31.ts::fn:h31',
-        targetQualifiedName: 'src/target.ts::fn:targetFn',
-        edgeType: 'CALLS',
-        callSiteLine: 2,
-        callSiteSnippet: 'targetFn()',
-      },
+      mkCallEdge('src/h30.ts::fn:h30', 'src/target.ts::fn:targetFn', 2, 'targetFn()'),
+      mkCallEdge('src/h31.ts::fn:h31', 'src/target.ts::fn:targetFn', 2, 'targetFn()'),
     ];
     for (let i = 1; i <= 31; i += 1) {
       const fp = `src/u${String(i).padStart(2, '0')}.ts`;
       const qn = `${fp}::fn:u${String(i).padStart(2, '0')}`;
       fanNodes.push(mkFile(fp, 'folder:src'), mkDecl('function', fp, qn, `file:${fp}`, true, 1));
-      if (i <= 30)
-        fanEdges.push({
-          sourceQualifiedName: qn,
-          targetQualifiedName: 'src/h30.ts::fn:h30',
-          edgeType: 'CALLS',
-          callSiteLine: 2,
-          callSiteSnippet: 'h30()',
-        });
-      fanEdges.push({
-        sourceQualifiedName: qn,
-        targetQualifiedName: 'src/h31.ts::fn:h31',
-        edgeType: 'CALLS',
-        callSiteLine: 3,
-        callSiteSnippet: 'h31()',
-      });
+      if (i <= 30) {
+        fanEdges.push(mkCallEdge(qn, 'src/h30.ts::fn:h30', 2, 'h30()'));
+      }
+      fanEdges.push(mkCallEdge(qn, 'src/h31.ts::fn:h31', 3, 'h31()'));
     }
     const fanPub = await publishFixtureRepo(ingestionRepo, {
       owner: 'br-hub',
@@ -1419,6 +1400,22 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
       'REPO_EXPIRED',
     );
 
+    // Capture authoritative pre-deletion blast-radius response at fixed t0
+    const preDeletionBlast = await graphRepo.getBlastRadius({
+      repoId: fanPub.repository.id,
+      nodeId: fanTarget.id,
+      maxDepth: 1,
+      hubThreshold: 30,
+      now: t0,
+    });
+    const preparedPreDeletion = prepareBlastRadiusInput({
+      repoId: fanPub.repository.id,
+      nodeId: fanTarget.id,
+      maxDepth: 1,
+      hubThreshold: 30,
+      now: t0,
+    });
+
     // Concurrent expiration under REPEATABLE READ READ ONLY: retain & drain BOTH promises safely
     const repoB = createIngestionRepository(clientB.db);
     let releaseGate!: () => void;
@@ -1444,14 +1441,20 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
         .select({ id: edges.id })
         .from(edges)
         .where(eq(edges.repoId, fanPub.repository.id));
-      return eRows.length;
+      // Execute extracted transaction-scoped traversal after concurrent deletion committed while snapshot remains active
+      const inSnapBlast = await executeBlastRadiusInTransaction(
+        tx,
+        preparedPreDeletion,
+        DEFAULT_BLAST_RADIUS_LIMITS,
+      );
+      return { edgeCount: eRows.length, blastResponse: inSnapBlast.response };
     }).catch((err: unknown) => {
       readErr = err;
       return null;
     });
 
     let deletePromise: Promise<readonly string[] | null> | undefined;
-    let snapEdgeCount: number | null;
+    let snapOutcome: { edgeCount: number; blastResponse: typeof preDeletionBlast } | null;
     let deletedIds: readonly string[] | null;
     try {
       await withTimeout(ready, 5_000, 'blast-radius snapshot ready');
@@ -1463,13 +1466,14 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
     } finally {
       releaseGate();
       await Promise.allSettled([snapPromise, deletePromise]);
-      snapEdgeCount = await snapPromise;
+      snapOutcome = await snapPromise;
     }
 
     expect(readErr).toBeNull();
     expect(deleteErr).toBeNull();
     expect(deletedIds).toContain(fanPub.repository.id);
-    expect(snapEdgeCount).toBe(63);
+    expect(snapOutcome?.edgeCount).toBe(63);
+    expect(snapOutcome?.blastResponse).toEqual(preDeletionBlast);
     await expectGraphError(
       graphRepo.getBlastRadius({
         repoId: fanPub.repository.id,
@@ -1478,6 +1482,331 @@ describe('Blast-Radius Engine (PostgreSQL 17 integration + independent oracle)',
         now: tPurge,
       }),
       'REPO_NOT_FOUND',
+    );
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(tx, preparedPreDeletion, DEFAULT_BLAST_RADIUS_LIMITS),
+      ),
+      'REPO_NOT_FOUND',
+    );
+  });
+
+  it('preserves full public/internal parity, single-connection caller-owned transaction isolation, budgets, and gating on executeBlastRadiusInTransaction', async () => {
+    if (clientA === undefined || isolatedUrl === undefined) {
+      throw new Error('Expected initialized clientA and isolatedUrl');
+    }
+    const t0 = new Date('2026-11-28T05:00:00.000Z');
+
+    // 1. Input preparation preserves UUID normalization, defaults, and invalid-input errors
+    const sampleRepoUpper = randomUUID().toUpperCase();
+    const sampleNodeUpper = randomUUID().toUpperCase();
+    const defaultPrepared = prepareBlastRadiusInput({
+      repoId: sampleRepoUpper,
+      nodeId: sampleNodeUpper,
+      now: t0,
+    });
+    expect(defaultPrepared).toEqual({
+      repoId: sampleRepoUpper.toLowerCase(),
+      nodeId: sampleNodeUpper.toLowerCase(),
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    });
+    expect(() =>
+      prepareBlastRadiusInput({ repoId: 'bad-uuid', nodeId: sampleNodeUpper, now: t0 }),
+    ).toThrow(GraphQueryError);
+    expect(() =>
+      prepareBlastRadiusInput({ repoId: sampleRepoUpper, nodeId: 'bad-uuid', now: t0 }),
+    ).toThrow(GraphQueryError);
+    expect(() =>
+      prepareBlastRadiusInput({
+        repoId: sampleRepoUpper,
+        nodeId: sampleNodeUpper,
+        maxDepth: 0,
+        now: t0,
+      }),
+    ).toThrow(GraphQueryError);
+    expect(() =>
+      prepareBlastRadiusInput({
+        repoId: sampleRepoUpper,
+        nodeId: sampleNodeUpper,
+        hubThreshold: 10_001,
+        now: t0,
+      }),
+    ).toThrow(GraphQueryError);
+
+    // Unprepared raw object rejected at runtime by executeBlastRadiusInTransaction
+    const forgedInput = {
+      repoId: sampleRepoUpper.toLowerCase(),
+      nodeId: sampleNodeUpper.toLowerCase(),
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    };
+    await expect(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(tx, forgedInput, DEFAULT_BLAST_RADIUS_LIMITS),
+      ),
+    ).rejects.toThrow(DbError);
+
+    // 2. Full public/internal parity across callable, private callable, file, and folder targets (depths 1..3)
+    const pubA = await publishFixtureRepo(ingestionRepo, {
+      owner: 'br-tx',
+      name: 'parity-a',
+      commitSha: 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+      output: makeComplexBlastGraph(),
+      now: t0,
+    });
+    const pubB = await publishFixtureRepo(ingestionRepo, {
+      owner: 'br-tx',
+      name: 'parity-b',
+      commitSha: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2',
+      output: makeComplexBlastGraph(),
+      now: t0,
+    });
+
+    const rawNodesA = await clientA.db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.repoId, pubA.repository.id));
+    const rawEdgesA = await clientA.db
+      .select()
+      .from(edges)
+      .where(eq(edges.repoId, pubA.repository.id));
+    const rawNodesB = await clientA.db
+      .select()
+      .from(nodes)
+      .where(eq(nodes.repoId, pubB.repository.id));
+
+    const coreMethod = rawNodesA.find(
+      (n) => n.qualifiedName === 'src/core/sub/base.ts::class:Core::method:run',
+    );
+    const privateFn = rawNodesA.find(
+      (n) => n.qualifiedName === 'src/core/sub/base.ts::fn:privateOnly',
+    );
+    const baseFile = rawNodesA.find((n) => n.qualifiedName === 'file:src/core/sub/base.ts');
+    const coreFolder = rawNodesA.find((n) => n.qualifiedName === 'folder:src/core');
+    if (!coreMethod || !privateFn || !baseFile || !coreFolder) {
+      throw new Error('Expected parity fixture nodes');
+    }
+
+    for (const target of [coreMethod, privateFn, baseFile, coreFolder]) {
+      for (const maxDepth of [1, 2, 3] as const) {
+        const callInput = {
+          repoId: pubA.repository.id.toUpperCase(),
+          nodeId: target.id.toUpperCase(),
+          maxDepth,
+          hubThreshold: 30,
+          now: t0,
+        };
+        const publicRes = await graphRepo.getBlastRadius(callInput);
+        const prepared = prepareBlastRadiusInput(callInput);
+        const internalRes = await runBoundedReadTransaction(clientA.db, (tx) =>
+          executeBlastRadiusInTransaction(tx, prepared, DEFAULT_BLAST_RADIUS_LIMITS),
+        );
+
+        // Full response deep equality (including completeness metrics) + oracle parity + internal snapshot context
+        expect(internalRes.response).toEqual(publicRes);
+        expect(internalRes.repository.id).toBe(pubA.repository.id);
+        expect(internalRes.repository.commitSha).toBe(pubA.repository.commitSha);
+        expect(internalRes.repository.status).toBe('ready');
+        expect(internalRes.repository.graphPersistedAt).not.toBeNull();
+        expect(internalRes.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+        expect(internalRes.target).toEqual({
+          id: target.id,
+          nodeType: target.nodeType,
+          name: target.name,
+          qualifiedName: target.qualifiedName,
+          filePath: target.filePath,
+          parentNodeId: target.parentNodeId,
+          isExported: target.isExported,
+          startLine: target.startLine,
+          endLine: target.endLine,
+        });
+
+        const oracle = runIndependentBlastRadiusOracle(rawNodesA, rawEdgesA, {
+          targetNodeId: target.id,
+          maxDepth,
+          hubThreshold: 30,
+        });
+        expect(internalRes.response.impactedNodes).toEqual(oracle.impactedNodes);
+        expect(internalRes.response.impactedFiles).toEqual(oracle.impactedFiles);
+        expect(internalRes.response.impactedFolders).toEqual(oracle.impactedFolders);
+      }
+    }
+
+    // 3. Single-connection ownership proof (max: 1, finite timeout) + nested tx.transaction() detection
+    const singleConnClient = createDbClient({
+      databaseUrl: isolatedUrl,
+      max: 1,
+      connectionTimeoutMillis: 1_000,
+    });
+    let acquireCount = 0;
+    const onAcquire = () => {
+      acquireCount += 1;
+    };
+    singleConnClient.pool.on('acquire', onAcquire);
+    try {
+      const prepared = prepareBlastRadiusInput({
+        repoId: pubA.repository.id,
+        nodeId: baseFile.id,
+        maxDepth: 3,
+        hubThreshold: 30,
+        now: t0,
+      });
+      const singleConnRes = await runBoundedReadTransaction(singleConnClient.db, async (tx) => {
+        expect(acquireCount).toBe(1);
+        const nestedTxSpy = vi.spyOn(tx, 'transaction');
+        try {
+          const out = await executeBlastRadiusInTransaction(
+            tx,
+            prepared,
+            DEFAULT_BLAST_RADIUS_LIMITS,
+          );
+          expect(nestedTxSpy).not.toHaveBeenCalled();
+          expect(acquireCount).toBe(1);
+          expect(singleConnClient.pool.totalCount).toBe(1);
+          expect(singleConnClient.pool.waitingCount).toBe(0);
+          return out;
+        } finally {
+          nestedTxSpy.mockRestore();
+        }
+      });
+      expect(acquireCount).toBe(1);
+      expect(singleConnRes.response.target.id).toBe(baseFile.id);
+    } finally {
+      singleConnClient.pool.off('acquire', onAcquire);
+      await singleConnClient.close();
+    }
+
+    // 4. Internal-path gating & repository isolation (missing repo, queued repo, missing target, cross-repo target)
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({ repoId: randomUUID(), nodeId: baseFile.id, now: t0 }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'REPO_NOT_FOUND',
+    );
+    const queuedRepo = await ingestionRepo.createOrGetActive({
+      githubUrl: 'https://github.com/br-tx/queued-internal',
+      owner: 'br-tx',
+      name: 'queued-internal',
+      defaultBranch: 'main',
+      commitSha: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3',
+      sizeKb: 10,
+      now: t0,
+    });
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({
+            repoId: queuedRepo.repository.id,
+            nodeId: baseFile.id,
+            now: t0,
+          }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'GRAPH_NOT_READY',
+    );
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({ repoId: pubA.repository.id, nodeId: randomUUID(), now: t0 }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'NODE_NOT_FOUND',
+    );
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          prepareBlastRadiusInput({
+            repoId: pubA.repository.id,
+            nodeId: rawNodesB[0]?.id ?? randomUUID(),
+            now: t0,
+          }),
+          DEFAULT_BLAST_RADIUS_LIMITS,
+        ),
+      ),
+      'NODE_NOT_FOUND',
+    );
+
+    // 5. Internal-path traversal budget & exact serialized response-byte-budget boundary
+    const preparedFileD2 = prepareBlastRadiusInput({
+      repoId: pubA.repository.id,
+      nodeId: baseFile.id,
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    });
+    await expectGraphError(
+      runBoundedReadTransaction(clientA.db, (tx) =>
+        executeBlastRadiusInTransaction(
+          tx,
+          preparedFileD2,
+          validateBlastRadiusLimits({ maxCumulativeRawEdges: 2 }),
+        ),
+      ),
+      'BLAST_RADIUS_BUDGET_EXCEEDED',
+    );
+
+    const baselineRes = await graphRepo.getBlastRadius({
+      repoId: pubA.repository.id,
+      nodeId: baseFile.id,
+      maxDepth: 2,
+      hubThreshold: 30,
+      now: t0,
+    });
+    const exactBytes = Buffer.byteLength(JSON.stringify(baselineRes), 'utf8');
+    expect(exactBytes).toBeGreaterThan(100);
+    expect(exactBytes).toBeLessThan(HARD_MAX_BLAST_RADIUS_LIMITS.maxResponseBytes);
+
+    // Public wrapper: exactBytes passes, exactBytes - 1 rejects with GRAPH_RESPONSE_TOO_LARGE
+    const exactByteRepo = createGraphQueryRepository(clientA.db, {
+      blastRadiusLimits: { maxResponseBytes: exactBytes },
+    });
+    expect(
+      await exactByteRepo.getBlastRadius({
+        repoId: pubA.repository.id,
+        nodeId: baseFile.id,
+        maxDepth: 2,
+        hubThreshold: 30,
+        now: t0,
+      }),
+    ).toEqual(baselineRes);
+
+    const underByteRepo = createGraphQueryRepository(clientA.db, {
+      blastRadiusLimits: { maxResponseBytes: exactBytes - 1 },
+    });
+    await expectGraphError(
+      underByteRepo.getBlastRadius({
+        repoId: pubA.repository.id,
+        nodeId: baseFile.id,
+        maxDepth: 2,
+        hubThreshold: 30,
+        now: t0,
+      }),
+      'GRAPH_RESPONSE_TOO_LARGE',
+    );
+
+    // Explicit helper: exactBytes passes, exactBytes - 1 throws GRAPH_RESPONSE_TOO_LARGE
+    const exactByteLimits = validateBlastRadiusLimits({ maxResponseBytes: exactBytes });
+    const underByteLimits = validateBlastRadiusLimits({ maxResponseBytes: exactBytes - 1 });
+    expect(() => {
+      assertBlastRadiusResponseBudget(baselineRes, exactByteLimits);
+    }).not.toThrow();
+    await expectGraphError(
+      Promise.resolve().then(() => {
+        assertBlastRadiusResponseBudget(baselineRes, underByteLimits);
+      }),
+      'GRAPH_RESPONSE_TOO_LARGE',
     );
   });
 });

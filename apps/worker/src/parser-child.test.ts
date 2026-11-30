@@ -21,10 +21,11 @@ import {
   MIN_IPC_RESPONSE_BYTES,
   PARSER_IPC_PROTOCOL_VERSION,
   SAFE_IPC_ERROR_MESSAGES,
+  SNIPPET_PROVENANCE_VERSION,
   parseParserIpcResponse,
   validateAnalysisGraph,
-  type ParserIpcRequestV1,
-  type ParserIpcResponseV1,
+  type ParserIpcRequestV2,
+  type ParserIpcResponseV2,
 } from '@archon/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createParserChildController, executeValidatedRequest } from './parser-child.js';
@@ -315,9 +316,9 @@ async function runCompiledChild(
 
 function buildRequest(
   rootDir: string,
-  overrides: Partial<ParserIpcRequestV1['input']> = {},
+  overrides: Partial<ParserIpcRequestV2['input']> = {},
   extra: { readonly requestId?: string; readonly maxResponseBytes?: number } = {},
-): ParserIpcRequestV1 {
+): ParserIpcRequestV2 {
   return {
     protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
     type: 'ANALYZE_REQUEST',
@@ -426,7 +427,9 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
 
       expect(parsed.data.requestId).toBe(request.requestId);
       expect(parsed.data.output).toEqual(directOutput);
-      expect(validateAnalysisGraph(parsed.data.output)).toEqual({ valid: true, violations: [] });
+      expect(validateAnalysisGraph(parsed.data.output, { requireSnippetProvenance: true })).toEqual(
+        { valid: true, violations: [] },
+      );
       expect(parsed.data.metrics.durationMs).toBeGreaterThanOrEqual(0);
       expect(parsed.data.metrics.postRssBytes).toBeGreaterThan(0);
 
@@ -450,7 +453,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
       // Missing/non-UUID requestId -> response requestId is null
       const badIdOutcome = await runCompiledChild([
         {
-          protocolVersion: 1,
+          protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
           type: 'ANALYZE_REQUEST',
           [sentinelKey]: sentinelValue,
         },
@@ -474,7 +477,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
       const reqId = randomUUID();
       const badInputOutcome = await runCompiledChild([
         {
-          protocolVersion: 1,
+          protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
           type: 'ANALYZE_REQUEST',
           requestId: reqId,
           input: { rootDir: sentinelValue },
@@ -490,6 +493,23 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
       }
       expect(parsedBadInput.data.requestId).toBe(reqId);
       expect(parsedBadInput.data.error.kind).toBe('INVALID_REQUEST');
+
+      // Stale V1 and future V3 protocol requests are rejected cleanly with INVALID_REQUEST
+      for (const badVer of [1, 3]) {
+        const verReq = {
+          ...buildRequest(path.resolve('tmp-ver'), { supportedFiles: [], configFiles: [] }),
+          protocolVersion: badVer,
+        };
+        const verOutcome = await runCompiledChild([verReq]);
+        expect(verOutcome.exitCode).toBe(0);
+        const parsedVer = parseParserIpcResponse(verOutcome.messages[0]);
+        expect(parsedVer.ok).toBe(true);
+        if (!parsedVer.ok || parsedVer.data.type !== 'ANALYZE_ERROR') {
+          throw new Error('Expected ANALYZE_ERROR response for unsupported protocolVersion.');
+        }
+        expect(parsedVer.data.requestId).toBe(verReq.requestId);
+        expect(parsedVer.data.error.kind).toBe('INVALID_REQUEST');
+      }
     },
     REAL_CHILD_TEST_TIMEOUT_MS,
   );
@@ -613,7 +633,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
     const req1 = buildRequest(rootDir, { supportedFiles: [], configFiles: [] });
     const req2 = buildRequest(rootDir, { supportedFiles: [], configFiles: [] });
 
-    const sentMessages: ParserIpcResponseV1[] = [];
+    const sentMessages: ParserIpcResponseV2[] = [];
     const sendCallbacks: ((err: Error | null) => void)[] = [];
     const exitCodes: number[] = [];
 
@@ -632,6 +652,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
           type: 'ANALYZE_SUCCESS',
           requestId: req.requestId,
           output: {
+            snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
             nodes: [],
             edges: [],
             warnings: [],
@@ -755,7 +776,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
         isConnected: () => true,
         send: () => true,
       },
-      analyze: () => new Promise<ParserIpcResponseV1>(() => undefined),
+      analyze: () => new Promise<ParserIpcResponseV2>(() => undefined),
       exit: (code) => {
         discExits.push(code);
       },
@@ -770,7 +791,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
     const rootDir = path.resolve('tmp-controller-secret');
     const req = buildRequest(rootDir, { supportedFiles: [], configFiles: [] });
 
-    const sent: ParserIpcResponseV1[] = [];
+    const sent: ParserIpcResponseV2[] = [];
     const exits: number[] = [];
     const controller = createParserChildController({
       ipc: {
@@ -808,9 +829,9 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
     const rootDir = path.resolve('tmp-controller-budget');
     const req = buildRequest(rootDir, { supportedFiles: [], configFiles: [] });
     // Force an invalid tiny budget via direct controller invocation to verify defensive guard
-    const tinyBudgetReq: ParserIpcRequestV1 = { ...req, maxResponseBytes: 32 };
+    const tinyBudgetReq: ParserIpcRequestV2 = { ...req, maxResponseBytes: 32 };
 
-    const sent: ParserIpcResponseV1[] = [];
+    const sent: ParserIpcResponseV2[] = [];
     const exits: number[] = [];
     const controller = createParserChildController({
       ipc: {
@@ -829,7 +850,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
 
     // Request with maxResponseBytes: 32 is rejected by schema, and the controller still uses default budget
     // so test direct replacement-exceeds-budget by returning an unserializable response under MIN_IPC_RESPONSE_BYTES
-    const unserializableSent: ParserIpcResponseV1[] = [];
+    const unserializableSent: ParserIpcResponseV2[] = [];
     const unserializableExits: number[] = [];
     const controller2 = createParserChildController({
       ipc: {
@@ -847,7 +868,7 @@ describe('compiled parser-child IPC execution (Batch 4.3B.1 hardened)', () => {
           requestId: req.requestId,
         } as unknown as Record<string, unknown>;
         circular.self = circular;
-        return Promise.resolve(circular as unknown as ParserIpcResponseV1);
+        return Promise.resolve(circular as unknown as ParserIpcResponseV2);
       },
       exit: (code) => {
         unserializableExits.push(code);

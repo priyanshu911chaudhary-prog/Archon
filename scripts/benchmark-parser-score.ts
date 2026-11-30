@@ -1,9 +1,18 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analysisOutputSchema, type AnalysisOutput } from '@archon/shared';
 import {
+  SNIPPET_PROVENANCE_VERSION,
+  analysisOutputSchema,
+  type AnalysisOutput,
+  type SnippetProvenanceVersion,
+} from '@archon/shared';
+import {
+  AGGREGATED_BENCHMARK_REPORT_SCHEMA_VERSION,
   BENCHMARK_SCHEMA_VERSION,
+  LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION,
+  PARENT_BENCHMARK_RECORD_SCHEMA_VERSION,
+  SCORED_BENCHMARK_RECORD_SCHEMA_VERSION,
   BenchmarkError,
   PRELIMINARY_MEMORY_COVERAGE_POLICY,
   REFERENCE_WITH_LIB_DIGESTS,
@@ -181,10 +190,38 @@ function validateEdgeSetMetrics<T>(
   };
 }
 
+function assertValidParentRecordVersion(
+  parentRecord: ParentBenchmarkRunRecord,
+  label: string,
+): 1 | 2 {
+  const raw: unknown = parentRecord;
+  if (!isPlainObject(raw)) {
+    throw new BenchmarkError(`${label} must be an object.`);
+  }
+  if (raw.schemaVersion === LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION) {
+    if (raw.expectedSnippetProvenanceVersion !== undefined) {
+      throw new BenchmarkError(
+        `${label}.expectedSnippetProvenanceVersion is not permitted on legacy schemaVersion 1 parent records.`,
+      );
+    }
+    return LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION;
+  }
+  if (raw.schemaVersion === PARENT_BENCHMARK_RECORD_SCHEMA_VERSION) {
+    if (raw.expectedSnippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION) {
+      throw new BenchmarkError(
+        `${label}.expectedSnippetProvenanceVersion must be 1 on schemaVersion 2 parent records.`,
+      );
+    }
+    return PARENT_BENCHMARK_RECORD_SCHEMA_VERSION;
+  }
+  throw new BenchmarkError(`${label}.schemaVersion must be 1 or 2.`);
+}
+
 function validateRepositoryScoreResult(
   raw: unknown,
   spec: FrozenRepoSpec,
   ctx: string,
+  expectedSchemaVersion: 1 | 2,
 ): RepositoryScoreResult {
   if (!isPlainObject(raw)) {
     throw new BenchmarkError(`${ctx} must be an object.`);
@@ -250,6 +287,32 @@ function validateRepositoryScoreResult(
     throw new BenchmarkError(`${ctx}.graphDigest must be a 64-char lowercase hex SHA-256.`);
   }
 
+  let snippetProvenanceVersion: SnippetProvenanceVersion | null;
+  let fullGraphDigest: string | null;
+  if (expectedSchemaVersion === LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION) {
+    const rawProv = raw.snippetProvenanceVersion;
+    const rawFull = raw.fullGraphDigest;
+    const bothAbsent = rawProv === undefined && rawFull === undefined;
+    const bothNull = rawProv === null && rawFull === null;
+    if (!bothAbsent && !bothNull) {
+      throw new BenchmarkError(
+        `${ctx} legacy schemaVersion=1 score cannot carry non-null or partial provenance metadata.`,
+      );
+    }
+    snippetProvenanceVersion = null;
+    fullGraphDigest = null;
+  } else {
+    if (raw.snippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION) {
+      throw new BenchmarkError(`${ctx}.snippetProvenanceVersion must be 1 for schemaVersion=2.`);
+    }
+    const parsedFullDigest = readStr(raw, 'fullGraphDigest', ctx);
+    if (!HEX_64_RE.test(parsedFullDigest)) {
+      throw new BenchmarkError(`${ctx}.fullGraphDigest must be a 64-char lowercase hex SHA-256.`);
+    }
+    snippetProvenanceVersion = SNIPPET_PROVENANCE_VERSION;
+    fullGraphDigest = parsedFullDigest;
+  }
+
   return {
     repository,
     commitSha,
@@ -278,6 +341,8 @@ function validateRepositoryScoreResult(
       violations,
     },
     graphDigest,
+    snippetProvenanceVersion,
+    fullGraphDigest,
   };
 }
 
@@ -436,8 +501,13 @@ export function scorePersistedBenchmarkRun(options: {
   readonly iterationIndex?: number;
 }): ScoredBenchmarkRunRecord {
   const { runId, manifest, parentRecord, persistedGraphOutput, windowsMonitor } = options;
+  const parentSchemaVersion = assertValidParentRecordVersion(parentRecord, 'parentRecord');
   const spec = FROZEN_EVAL_REPOS[parentRecord.repoId];
   const expectedWithLibDigest = REFERENCE_WITH_LIB_DIGESTS[parentRecord.repoId];
+  const scoredSchemaVersion: 1 | 2 =
+    parentSchemaVersion === PARENT_BENCHMARK_RECORD_SCHEMA_VERSION
+      ? SCORED_BENCHMARK_RECORD_SCHEMA_VERSION
+      : LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION;
 
   if (
     parentRecord.repository !== manifest.repository ||
@@ -503,7 +573,7 @@ export function scorePersistedBenchmarkRun(options: {
   if (executionFailureReasons.length > 0 || persistedGraphOutput === null) {
     const failureReason = executionFailureReasons.join(' ');
     return {
-      schemaVersion: BENCHMARK_SCHEMA_VERSION,
+      schemaVersion: scoredSchemaVersion,
       runId,
       scoredAtUtc: new Date().toISOString(),
       executionStatus: 'failed',
@@ -526,11 +596,18 @@ export function scorePersistedBenchmarkRun(options: {
       stats: null,
       warningsCount: null,
       graphDigest: null,
+      snippetProvenanceVersion: null,
+      fullGraphDigest: null,
       expectedWithLibDigest,
       matchesWithLibReferenceDigest: null,
       score: null,
     };
   }
+
+  const provenanceMode =
+    parentSchemaVersion === PARENT_BENCHMARK_RECORD_SCHEMA_VERSION
+      ? ('require-v1' as const)
+      : ('legacy-only' as const);
 
   let score: RepositoryScoreResult;
   try {
@@ -538,13 +615,17 @@ export function scorePersistedBenchmarkRun(options: {
       manifest,
       output: persistedGraphOutput,
       wrapperExtensionCalls: spec.wrapperExtensionCalls,
+      maxFileSnippetChars: parentRecord.runnerConfig.maxFileSnippetChars,
+      maxSymbolSnippetChars: parentRecord.runnerConfig.maxSymbolSnippetChars,
       maxCallSiteSnippetChars: parentRecord.runnerConfig.maxCallSiteSnippetChars,
+      maxWarnings: parentRecord.runnerConfig.maxWarnings,
+      provenanceMode,
     });
   } catch (err: unknown) {
     const detail = err instanceof Error ? err.message : 'Scoring validation failed.';
     const reason = `Scoring/integrity failure: ${detail}`;
     return {
-      schemaVersion: BENCHMARK_SCHEMA_VERSION,
+      schemaVersion: scoredSchemaVersion,
       runId,
       scoredAtUtc: new Date().toISOString(),
       executionStatus: 'failed',
@@ -567,6 +648,8 @@ export function scorePersistedBenchmarkRun(options: {
       stats: persistedGraphOutput.stats,
       warningsCount: persistedGraphOutput.warnings.length,
       graphDigest: null,
+      snippetProvenanceVersion: null,
+      fullGraphDigest: null,
       expectedWithLibDigest,
       matchesWithLibReferenceDigest: null,
       score: null,
@@ -579,7 +662,7 @@ export function scorePersistedBenchmarkRun(options: {
   if (!parentRecord.runnerConfig.skipLoadingLibFiles) {
     if (!matchesWithLibReferenceDigest) {
       accuracyReasons.push(
-        `Library-enabled full graph digest (${score.graphDigest}) does not match expected reference digest (${expectedWithLibDigest}).`,
+        `Library-enabled historical graph digest (${score.graphDigest}) does not match expected reference digest (${expectedWithLibDigest}).`,
       );
     }
     if (
@@ -607,7 +690,7 @@ export function scorePersistedBenchmarkRun(options: {
   const benchmarkAccepted = accuracyAccepted && memoryEval.accepted;
 
   return {
-    schemaVersion: BENCHMARK_SCHEMA_VERSION,
+    schemaVersion: scoredSchemaVersion,
     runId,
     scoredAtUtc: new Date().toISOString(),
     executionStatus: 'success',
@@ -630,6 +713,8 @@ export function scorePersistedBenchmarkRun(options: {
     stats: persistedGraphOutput.stats,
     warningsCount: persistedGraphOutput.warnings.length,
     graphDigest: score.graphDigest,
+    snippetProvenanceVersion: score.snippetProvenanceVersion,
+    fullGraphDigest: score.fullGraphDigest,
     expectedWithLibDigest,
     matchesWithLibReferenceDigest,
     score,
@@ -764,9 +849,13 @@ export function validateScoredBenchmarkRunRecord(
   if (!isPlainObject(raw)) {
     throw new BenchmarkError(`${label} must be a JSON object.`);
   }
-  if (raw.schemaVersion !== BENCHMARK_SCHEMA_VERSION) {
-    throw new BenchmarkError(`${label}.schemaVersion must be 1.`);
+  if (
+    raw.schemaVersion !== LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION &&
+    raw.schemaVersion !== SCORED_BENCHMARK_RECORD_SCHEMA_VERSION
+  ) {
+    throw new BenchmarkError(`${label}.schemaVersion must be 1 or 2.`);
   }
+  const schemaVersion: 1 | 2 = raw.schemaVersion;
   const runId = readStr(raw, 'runId', label);
   const scoredAtUtc = readStr(raw, 'scoredAtUtc', label);
   const executionStatus = raw.executionStatus;
@@ -832,10 +921,47 @@ export function validateScoredBenchmarkRunRecord(
     raw.stats === null ? null : validateBenchmarkAnalysisStats(raw.stats, `${label}.stats`);
   const warningsCount =
     raw.warningsCount === null ? null : readNonNegInt(raw, 'warningsCount', label);
+  if (parentRecord !== null && parentRecord.schemaVersion !== schemaVersion) {
+    throw new BenchmarkError(
+      `${label}.parentRecord.schemaVersion (${String(parentRecord.schemaVersion)}) does not match ${label}.schemaVersion (${String(schemaVersion)}).`,
+    );
+  }
+
   const graphDigest = readNullableStr(raw, 'graphDigest', label);
   if (graphDigest !== null && !HEX_64_RE.test(graphDigest)) {
     throw new BenchmarkError(`${label}.graphDigest must be a 64-char lowercase hex SHA-256.`);
   }
+
+  let snippetProvenanceVersion: SnippetProvenanceVersion | null;
+  let fullGraphDigest: string | null;
+  if (schemaVersion === LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION) {
+    const rawProv = raw.snippetProvenanceVersion;
+    const rawFull = raw.fullGraphDigest;
+    const bothAbsent = rawProv === undefined && rawFull === undefined;
+    const bothNull = rawProv === null && rawFull === null;
+    if (!bothAbsent && !bothNull) {
+      throw new BenchmarkError(
+        `${label} legacy schemaVersion=1 scored record cannot carry non-null or partial provenance metadata.`,
+      );
+    }
+    snippetProvenanceVersion = null;
+    fullGraphDigest = null;
+  } else {
+    const rawProv = raw.snippetProvenanceVersion;
+    if (rawProv !== null && rawProv !== SNIPPET_PROVENANCE_VERSION) {
+      throw new BenchmarkError(
+        `${label}.snippetProvenanceVersion must be 1 or null on schemaVersion=2.`,
+      );
+    }
+    snippetProvenanceVersion = rawProv;
+    fullGraphDigest = readNullableStr(raw, 'fullGraphDigest', label);
+    if (fullGraphDigest !== null && !HEX_64_RE.test(fullGraphDigest)) {
+      throw new BenchmarkError(
+        `${label}.fullGraphDigest must be a 64-char lowercase hex SHA-256 or null.`,
+      );
+    }
+  }
+
   const expectedWithLibDigest = readStr(raw, 'expectedWithLibDigest', label);
   if (expectedWithLibDigest !== REFERENCE_WITH_LIB_DIGESTS[repoIdRaw]) {
     throw new BenchmarkError(`${label}.expectedWithLibDigest does not match reference digest.`);
@@ -846,7 +972,9 @@ export function validateScoredBenchmarkRunRecord(
     label,
   );
   const score =
-    raw.score === null ? null : validateRepositoryScoreResult(raw.score, spec, `${label}.score`);
+    raw.score === null
+      ? null
+      : validateRepositoryScoreResult(raw.score, spec, `${label}.score`, schemaVersion);
 
   // Cross-field consistency checks
   if (executionStatus === 'success') {
@@ -857,6 +985,22 @@ export function validateScoredBenchmarkRunRecord(
     }
     if (score.graphDigest !== graphDigest) {
       throw new BenchmarkError(`${label}.graphDigest does not match score.graphDigest.`);
+    }
+    if (score.snippetProvenanceVersion !== snippetProvenanceVersion) {
+      throw new BenchmarkError(
+        `${label}.snippetProvenanceVersion does not match score.snippetProvenanceVersion.`,
+      );
+    }
+    if (score.fullGraphDigest !== fullGraphDigest) {
+      throw new BenchmarkError(`${label}.fullGraphDigest does not match score.fullGraphDigest.`);
+    }
+    if (
+      schemaVersion === SCORED_BENCHMARK_RECORD_SCHEMA_VERSION &&
+      (snippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION || fullGraphDigest === null)
+    ) {
+      throw new BenchmarkError(
+        `${label} marked executionStatus="success" on schemaVersion=2 requires snippetProvenanceVersion=1 and non-null fullGraphDigest.`,
+      );
     }
     if (matchesWithLibReferenceDigest !== (graphDigest === expectedWithLibDigest)) {
       throw new BenchmarkError(
@@ -874,6 +1018,16 @@ export function validateScoredBenchmarkRunRecord(
         `${label} with executionStatus="failed" requires non-null failureReason.`,
       );
     }
+    if (
+      graphDigest !== null ||
+      snippetProvenanceVersion !== null ||
+      fullGraphDigest !== null ||
+      score !== null
+    ) {
+      throw new BenchmarkError(
+        `${label} with executionStatus="failed" must have null graphDigest, snippetProvenanceVersion, fullGraphDigest, and score.`,
+      );
+    }
   }
   if (benchmarkAccepted && (accuracyAccepted !== true || memoryAccepted !== true)) {
     throw new BenchmarkError(
@@ -882,7 +1036,7 @@ export function validateScoredBenchmarkRunRecord(
   }
 
   return {
-    schemaVersion: 1,
+    schemaVersion,
     runId,
     scoredAtUtc,
     executionStatus,
@@ -905,6 +1059,8 @@ export function validateScoredBenchmarkRunRecord(
     stats,
     warningsCount,
     graphDigest,
+    snippetProvenanceVersion,
+    fullGraphDigest,
     expectedWithLibDigest,
     matchesWithLibReferenceDigest,
     score,
@@ -936,6 +1092,7 @@ export function aggregateBenchmarkRuns(
 
   const seenRunIds = new Set<string>();
   const seenRunSignatures = new Set<string>();
+  let batchSuccessProvenanceVersion: SnippetProvenanceVersion | null | undefined = undefined;
 
   for (let i = 0; i < runs.length; i += 1) {
     const run = runs[i];
@@ -948,7 +1105,46 @@ export function aggregateBenchmarkRuns(
     }
     seenRunIds.add(run.runId);
 
+    // 1. Programmatic per-run integrity & outer/nested consistency checks (not CLI-only)
+    const rawRun: unknown = run;
+    if (!isPlainObject(rawRun)) {
+      throw new BenchmarkError(`Run "${run.runId}" must be a plain object.`);
+    }
+    if (
+      rawRun.schemaVersion !== LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION &&
+      rawRun.schemaVersion !== SCORED_BENCHMARK_RECORD_SCHEMA_VERSION
+    ) {
+      throw new BenchmarkError(
+        `Run "${run.runId}" has unsupported schemaVersion (expected 1 or 2).`,
+      );
+    }
+    const runSchemaVersion: 1 | 2 = rawRun.schemaVersion;
+
+    if (run.expectedWithLibDigest !== REFERENCE_WITH_LIB_DIGESTS[run.repoId]) {
+      throw new BenchmarkError(
+        `Run "${run.runId}" expectedWithLibDigest does not match frozen reference digest.`,
+      );
+    }
+    if (run.graphDigest !== null && !HEX_64_RE.test(run.graphDigest)) {
+      throw new BenchmarkError(
+        `Run "${run.runId}" graphDigest must be a 64-char lowercase hex SHA-256 or null.`,
+      );
+    }
+    if (run.fullGraphDigest !== null && !HEX_64_RE.test(run.fullGraphDigest)) {
+      throw new BenchmarkError(
+        `Run "${run.runId}" fullGraphDigest must be a 64-char lowercase hex SHA-256 or null.`,
+      );
+    }
     if (run.parentRecord !== null) {
+      const parentVer = assertValidParentRecordVersion(
+        run.parentRecord,
+        `Run "${run.runId}".parentRecord`,
+      );
+      if (parentVer !== runSchemaVersion) {
+        throw new BenchmarkError(
+          `Run "${run.runId}" has inconsistent parentRecord.schemaVersion (${String(parentVer)}) vs schemaVersion (${String(runSchemaVersion)}).`,
+        );
+      }
       if (run.parentRecord.iterations.length !== 1) {
         throw new BenchmarkError(
           `Run "${run.runId}" contains ${String(run.parentRecord.iterations.length)} iterations; single-run matrix aggregation rejects multi-iteration repeated-job records (deferred to Batch 4.3C.3).`,
@@ -969,7 +1165,77 @@ export function aggregateBenchmarkRuns(
       seenRunSignatures.add(signature);
     }
 
+    if (run.executionStatus === 'success') {
+      if (run.score === null || run.graphDigest === null || run.stats === null) {
+        throw new BenchmarkError(
+          `Run "${run.runId}" marked executionStatus="success" requires non-null score, stats, and graphDigest.`,
+        );
+      }
+      if (run.graphDigest !== run.score.graphDigest) {
+        throw new BenchmarkError(
+          `Run "${run.runId}" outer graphDigest does not match score.graphDigest.`,
+        );
+      }
+      if (run.snippetProvenanceVersion !== run.score.snippetProvenanceVersion) {
+        throw new BenchmarkError(
+          `Run "${run.runId}" outer snippetProvenanceVersion does not match score.snippetProvenanceVersion.`,
+        );
+      }
+      if (run.fullGraphDigest !== run.score.fullGraphDigest) {
+        throw new BenchmarkError(
+          `Run "${run.runId}" outer fullGraphDigest does not match score.fullGraphDigest.`,
+        );
+      }
+      if (run.matchesWithLibReferenceDigest !== (run.graphDigest === run.expectedWithLibDigest)) {
+        throw new BenchmarkError(
+          `Run "${run.runId}" matchesWithLibReferenceDigest is inconsistent with graphDigest.`,
+        );
+      }
+      if (runSchemaVersion === SCORED_BENCHMARK_RECORD_SCHEMA_VERSION) {
+        if (
+          run.snippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION ||
+          run.fullGraphDigest === null
+        ) {
+          throw new BenchmarkError(
+            `Run "${run.runId}" on schemaVersion=2 requires snippetProvenanceVersion=1 and valid fullGraphDigest.`,
+          );
+        }
+      } else if (run.snippetProvenanceVersion !== null || run.fullGraphDigest !== null) {
+        throw new BenchmarkError(
+          `Legacy run "${run.runId}" on schemaVersion=1 must have null snippetProvenanceVersion and fullGraphDigest.`,
+        );
+      }
+    } else {
+      if (run.benchmarkAccepted) {
+        throw new BenchmarkError(`Failed run "${run.runId}" cannot have benchmarkAccepted=true.`);
+      }
+      if (run.failureReason === null) {
+        throw new BenchmarkError(`Failed run "${run.runId}" requires non-null failureReason.`);
+      }
+      if (
+        run.graphDigest !== null ||
+        run.snippetProvenanceVersion !== null ||
+        run.fullGraphDigest !== null ||
+        run.score !== null
+      ) {
+        throw new BenchmarkError(
+          `Failed run "${run.runId}" must have null graphDigest, snippetProvenanceVersion, fullGraphDigest, and score.`,
+        );
+      }
+    }
+    if (run.benchmarkAccepted && (run.accuracyAccepted !== true || run.memoryAccepted !== true)) {
+      throw new BenchmarkError(
+        `Run "${run.runId}" cannot have benchmarkAccepted=true unless accuracyAccepted=true and memoryAccepted=true.`,
+      );
+    }
+
+    // 2. Reject mixed artifact schema versions FIRST before provenance/config comparisons
     if (i > 0) {
+      if (runSchemaVersion !== first.schemaVersion) {
+        throw new BenchmarkError(
+          `Cannot aggregate mixed benchmark artifact schemaVersion ("${run.runId}" has ${String(runSchemaVersion)}, "${first.runId}" has ${String(first.schemaVersion)}).`,
+        );
+      }
       if (!configsStrictlyMatch(first.runnerConfig, run.runnerConfig)) {
         throw new BenchmarkError(
           `Inconsistent runnerConfig across runs ("${run.runId}" differs from "${first.runId}").`,
@@ -983,6 +1249,17 @@ export function aggregateBenchmarkRuns(
       if (!environmentsStrictlyMatch(first.environment, run.environment)) {
         throw new BenchmarkError(
           `Inconsistent runtime environment across runs ("${run.runId}" differs from "${first.runId}"; keep Windows/Linux and Node/TS versions separate).`,
+        );
+      }
+    }
+
+    // 3. Enforce consistent provenance version across successful runs
+    if (run.executionStatus === 'success') {
+      if (batchSuccessProvenanceVersion === undefined) {
+        batchSuccessProvenanceVersion = run.snippetProvenanceVersion;
+      } else if (batchSuccessProvenanceVersion !== run.snippetProvenanceVersion) {
+        throw new BenchmarkError(
+          `Cannot aggregate mixed provenance versions across successful runs ("${run.runId}" has ${String(run.snippetProvenanceVersion)}, expected ${String(batchSuccessProvenanceVersion)}).`,
         );
       }
     }
@@ -1061,18 +1338,40 @@ export function aggregateBenchmarkRuns(
     }
 
     const firstSuccess = succeededRuns[0];
+    let snippetProvenanceVersion: SnippetProvenanceVersion | null = null;
     let deterministicGraphDigest: boolean | null = null;
     let graphDigest: string | null = null;
+    let deterministicFullGraphDigest: boolean | null = null;
+    let fullGraphDigest: string | null = null;
     let matchesWithLibReferenceDigest: boolean | null = null;
 
     if (firstSuccess !== undefined && firstSuccess.graphDigest !== null) {
       graphDigest = firstSuccess.graphDigest;
+      snippetProvenanceVersion = firstSuccess.snippetProvenanceVersion;
       matchesWithLibReferenceDigest = firstSuccess.matchesWithLibReferenceDigest;
       deterministicGraphDigest = succeededRuns.every((r) => r.graphDigest === graphDigest);
       if (!deterministicGraphDigest) {
         throw new BenchmarkError(
           `Non-deterministic graphDigest detected across benchmark runs for "${repoId}".`,
         );
+      }
+      if (snippetProvenanceVersion === SNIPPET_PROVENANCE_VERSION) {
+        fullGraphDigest = firstSuccess.fullGraphDigest;
+        if (fullGraphDigest === null) {
+          throw new BenchmarkError(
+            `Missing fullGraphDigest on provenance-v1 run "${firstSuccess.runId}" for "${repoId}".`,
+          );
+        }
+        deterministicFullGraphDigest = succeededRuns.every(
+          (r) =>
+            r.snippetProvenanceVersion === SNIPPET_PROVENANCE_VERSION &&
+            r.fullGraphDigest === fullGraphDigest,
+        );
+        if (!deterministicFullGraphDigest) {
+          throw new BenchmarkError(
+            `Non-deterministic fullGraphDigest detected across benchmark runs for "${repoId}".`,
+          );
+        }
       }
       if (firstSuccess.score !== null) {
         representativeScores.push(firstSuccess.score);
@@ -1126,8 +1425,11 @@ export function aggregateBenchmarkRuns(
       executionSucceededRuns: succeededRuns.length,
       acceptedRuns: acceptedRuns.length,
       failedOrUnacceptedRuns: repoRuns.length - acceptedRuns.length,
+      snippetProvenanceVersion,
       deterministicGraphDigest,
       graphDigest,
+      deterministicFullGraphDigest,
+      fullGraphDigest,
       matchesWithLibReferenceDigest,
       childAnalysisDurationMs: summarizeNumbers(childDurations),
       endToEndDurationMs: summarizeNumbers(endToEndDurations),
@@ -1149,13 +1451,19 @@ export function aggregateBenchmarkRuns(
   const accepted =
     complete && !hasUnacceptedRuns && allReposAccepted && acceptedRunsCount === runs.length;
 
+  const reportSchemaVersion: 1 | 2 =
+    first.schemaVersion === SCORED_BENCHMARK_RECORD_SCHEMA_VERSION
+      ? AGGREGATED_BENCHMARK_REPORT_SCHEMA_VERSION
+      : LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION;
+
   return {
-    schemaVersion: BENCHMARK_SCHEMA_VERSION,
+    schemaVersion: reportSchemaVersion,
     generatedAtUtc: new Date().toISOString(),
     complete,
     accepted,
     hasFailures,
     hasUnacceptedRuns,
+    snippetProvenanceVersion: batchSuccessProvenanceVersion ?? null,
     expectedReposCount: ORDERED_FROZEN_REPOS.length,
     expectedRunsPerRepo,
     totalRunsProvided: runs.length,
@@ -1195,7 +1503,7 @@ export function formatBenchmarkMarkdown(report: AggregatedBenchmarkReport): stri
     `- Environment: Node \`${report.environment.nodeVersion}\`, bundled TS \`${report.environment.bundledTypeScriptVersion}\`, \`${report.environment.platform}/${report.environment.arch}\` (release \`${report.environment.osRelease}\`)`,
   );
   lines.push(
-    `- Runs: ${String(report.acceptedRunsCount)} accepted / ${String(report.executionSucceededCount)} executed OK / ${String(report.failedRunsCount)} failed / ${String(report.totalRunsProvided)} total`,
+    `- Runs: ${String(report.acceptedRunsCount)} accepted / ${String(report.executionSucceededCount)} executed OK / ${String(report.failedRunsCount)} failed / ${String(report.totalRunsProvided)} total | Provenance: \`${report.snippetProvenanceVersion === null ? 'legacy / unavailable' : `v${String(report.snippetProvenanceVersion)}`}\``,
   );
   lines.push('');
   lines.push(
@@ -1343,7 +1651,7 @@ export async function runScoreCli(argv: readonly string[]): Promise<void> {
       outPath,
     });
     process.stdout.write(
-      `[score] ${scored.runId} | execution=${scored.executionStatus} | accepted=${String(scored.benchmarkAccepted)} (acc=${String(scored.accuracyAccepted)}, mem=${String(scored.memoryAccepted)}) | digest=${scored.graphDigest?.slice(0, 12) ?? 'NONE'} | matchesRef=${String(scored.matchesWithLibReferenceDigest)}\n`,
+      `[score] ${scored.runId} | execution=${scored.executionStatus} | accepted=${String(scored.benchmarkAccepted)} (acc=${String(scored.accuracyAccepted)}, mem=${String(scored.memoryAccepted)}) | hist=${scored.graphDigest?.slice(0, 12) ?? 'NONE'} | full=${scored.fullGraphDigest?.slice(0, 12) ?? 'NONE'} | matchesRef=${String(scored.matchesWithLibReferenceDigest)}\n`,
     );
     return;
   }

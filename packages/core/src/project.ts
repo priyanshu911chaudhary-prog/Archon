@@ -2,6 +2,7 @@ import { posix as posixPath } from 'node:path';
 import { Project, type SourceFile, ts } from 'ts-morph';
 import { truncateWarningMessage, type LoadedWorkspaceFile } from './discovery.js';
 import { createWorkspaceModuleResolver, type WorkspaceModuleResolver } from './module-resolver.js';
+import { getPhysicalLineAtOffset } from './physical-line-index.js';
 import { VIRTUAL_REPO_ROOT, toVirtualRepoPath, type ResolvedTsConfig } from './tsconfig-loader.js';
 import type { AnalysisWarning } from './types.js';
 
@@ -48,14 +49,7 @@ function normalizeVirtualPath(filePath: string): string {
 }
 
 function computeOneIndexedLine(sourceText: string, offset: number): number {
-  const clamped = Math.max(0, Math.min(offset, sourceText.length));
-  let line = 1;
-  for (let i = 0; i < clamped; i += 1) {
-    if (sourceText.charCodeAt(i) === 10) {
-      line += 1;
-    }
-  }
-  return line;
+  return getPhysicalLineAtOffset(sourceText, offset);
 }
 
 /**

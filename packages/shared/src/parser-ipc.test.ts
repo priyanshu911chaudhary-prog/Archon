@@ -16,6 +16,7 @@ import {
   MIN_IPC_RESPONSE_BYTES,
   PARSER_IPC_PROTOCOL_VERSION,
   SAFE_IPC_ERROR_MESSAGES,
+  SNIPPET_PROVENANCE_VERSION,
   enforceIpcResponseByteBudget,
   extractValidIpcRequestId,
   getSafeCoreAnalysisErrorMessage,
@@ -24,9 +25,9 @@ import {
   parseParserIpcRequest,
   parseParserIpcResponse,
   sanitizeIpcErrorMessage,
-  type ParserIpcRequestV1,
-  type ParserIpcResponseV1,
-  type ParserIpcSuccessResponseV1,
+  type ParserIpcRequestV2,
+  type ParserIpcResponseV2,
+  type ParserIpcSuccessResponseV2,
 } from './index.js';
 
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
@@ -34,8 +35,8 @@ const ABS_ROOT = path.resolve('tmp-archon-workspace');
 const VALID_SHA256 = 'a'.repeat(64);
 
 function makeValidRequest(
-  overrides: Partial<ParserIpcRequestV1['input']> = {},
-): ParserIpcRequestV1 {
+  overrides: Partial<ParserIpcRequestV2['input']> = {},
+): ParserIpcRequestV2 {
   return {
     protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
     type: 'ANALYZE_REQUEST',
@@ -59,12 +60,13 @@ function makeValidRequest(
   };
 }
 
-function makeSuccessResponse(snippet = ''): ParserIpcSuccessResponseV1 {
+function makeSuccessResponse(snippet = ''): ParserIpcSuccessResponseV2 {
   return {
     protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
     type: 'ANALYZE_SUCCESS',
     requestId: VALID_UUID,
     output: {
+      snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
       nodes: [
         {
           nodeType: 'file',
@@ -77,6 +79,9 @@ function makeSuccessResponse(snippet = ''): ParserIpcSuccessResponseV1 {
           endLine: 1,
           contentHash: VALID_SHA256,
           snippet,
+          snippetStartLine: snippet.length > 0 ? 1 : null,
+          snippetEndLine: snippet.length > 0 ? 1 : null,
+          snippetTruncated: false,
         },
       ],
       edges: [],
@@ -214,17 +219,60 @@ describe('parser-ipc (versioned IPC protocol schemas & guards)', () => {
     ).toBe(false);
   });
 
-  it('rejects wrong protocolVersion, invalid requestId, and extra properties', () => {
+  it('rejects stale V1 and unsupported V3 protocolVersion, invalid requestId, and extra properties', () => {
     const valid = makeValidRequest();
-    expect(parseParserIpcRequest({ ...valid, protocolVersion: 2 }).ok).toBe(false);
+    expect(PARSER_IPC_PROTOCOL_VERSION).toBe(2);
+    expect(parseParserIpcRequest({ ...valid, protocolVersion: 1 }).ok).toBe(false);
+    expect(parseParserIpcRequest({ ...valid, protocolVersion: 3 }).ok).toBe(false);
     expect(parseParserIpcRequest({ ...valid, requestId: 'not-a-uuid' }).ok).toBe(false);
     expect(parseParserIpcRequest({ ...valid, unexpectedFlag: true }).ok).toBe(false);
   });
 
-  it('validates success and error responses strictly, allowing null requestId only on ANALYZE_ERROR', () => {
+  it('validates V2 success and error responses strictly, rejects V1/V3 and missing/partial provenance, and allows null requestId only on ANALYZE_ERROR', () => {
     const validSuccess = makeSuccessResponse();
     expect(parseParserIpcResponse(validSuccess).ok).toBe(true);
+    expect(parseParserIpcResponse({ ...validSuccess, protocolVersion: 1 }).ok).toBe(false);
+    expect(parseParserIpcResponse({ ...validSuccess, protocolVersion: 3 }).ok).toBe(false);
     expect(parseParserIpcResponse({ ...validSuccess, requestId: null }).ok).toBe(false);
+
+    const firstNode = validSuccess.output.nodes[0];
+    if (firstNode === undefined) {
+      throw new Error('Required IPC success fixture node is missing.');
+    }
+
+    // Reject V2 ANALYZE_SUCCESS with missing or incomplete provenance
+    const { snippetProvenanceVersion: _v, ...legacyOutput } = validSuccess.output;
+    expect(
+      parseParserIpcResponse({
+        ...validSuccess,
+        output: {
+          ...legacyOutput,
+          nodes: [
+            {
+              nodeType: 'file',
+              name: 'a.ts',
+              qualifiedName: 'file:a.ts',
+              filePath: 'a.ts',
+              parentQualifiedName: null,
+              isExported: false,
+              startLine: 1,
+              endLine: 1,
+              contentHash: VALID_SHA256,
+              snippet: '',
+            },
+          ],
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseParserIpcResponse({
+        ...validSuccess,
+        output: {
+          ...validSuccess.output,
+          nodes: [{ ...firstNode, snippetTruncated: undefined }],
+        },
+      }).ok,
+    ).toBe(false);
 
     const validNullIdError = {
       protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
@@ -237,6 +285,8 @@ describe('parser-ipc (versioned IPC protocol schemas & guards)', () => {
       },
     };
     expect(parseParserIpcResponse(validNullIdError).ok).toBe(true);
+    expect(parseParserIpcResponse({ ...validNullIdError, protocolVersion: 1 }).ok).toBe(false);
+    expect(parseParserIpcResponse({ ...validNullIdError, protocolVersion: 3 }).ok).toBe(false);
 
     expect(
       parseParserIpcResponse({
@@ -306,8 +356,8 @@ describe('parser-ipc (versioned IPC protocol schemas & guards)', () => {
     }
 
     // 4. Every fixed error envelope fits within MIN_IPC_RESPONSE_BYTES (256), and tiny budget rejects replacement
-    const fixedErrorResponses: readonly ParserIpcResponseV1[] = [
-      ...CORE_ANALYSIS_ERROR_CODES.map((code): ParserIpcResponseV1 => ({
+    const fixedErrorResponses: readonly ParserIpcResponseV2[] = [
+      ...CORE_ANALYSIS_ERROR_CODES.map((code): ParserIpcResponseV2 => ({
         protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
         type: 'ANALYZE_ERROR',
         requestId: VALID_UUID,
@@ -373,7 +423,7 @@ describe('parser-ipc (versioned IPC protocol schemas & guards)', () => {
     const circularResp = makeSuccessResponse() as unknown as Record<string, unknown>;
     circularResp.self = circularResp;
     const serialFailed = enforceIpcResponseByteBudget(
-      circularResp as unknown as ParserIpcResponseV1,
+      circularResp as unknown as ParserIpcResponseV2,
       MIN_IPC_RESPONSE_BYTES,
     );
     expect(serialFailed.ok).toBe(true);
@@ -440,5 +490,158 @@ describe('parser-ipc (versioned IPC protocol schemas & guards)', () => {
     expect(isCanonicalRepoRelativePosixPath('src/index.ts')).toBe(true);
     expect(isCanonicalRepoRelativePosixPath('app/(dashboard)/[id]/page.tsx')).toBe(true);
     expect(isCanonicalRepoRelativePosixPath('src/bad\x1f.ts')).toBe(false);
+  });
+
+  it('rejects V2 success responses with impossible provenance using safe static errors and blocks requireSnippetProvenance=false bypass', () => {
+    const sourceSentinel = 'SENTINEL_IPC_PROVENANCE_SECRET_42';
+    const pathSentinel = 'src/secret_path_sentinel.ts';
+
+    const validBase = makeSuccessResponse(`const secret = "${sourceSentinel}";`);
+    const baseFile = validBase.output.nodes[0];
+    if (baseFile === undefined) {
+      throw new Error('Expected base file node in makeSuccessResponse.');
+    }
+
+    // 1. Caller cannot bypass required provenance by passing requireSnippetProvenance: false
+    const { snippetProvenanceVersion: _v, ...legacyOutput } = validBase.output;
+    const legacyV2Envelope = {
+      ...validBase,
+      output: {
+        ...legacyOutput,
+        nodes: [
+          {
+            nodeType: 'file' as const,
+            name: baseFile.name,
+            qualifiedName: baseFile.qualifiedName,
+            filePath: pathSentinel,
+            parentQualifiedName: null,
+            isExported: false,
+            startLine: 1,
+            endLine: 1,
+            contentHash: VALID_SHA256,
+            snippet: `const s = "${sourceSentinel}";`,
+          },
+        ],
+      },
+    };
+    const bypassAttempt = parseParserIpcResponse(legacyV2Envelope, {
+      requireSnippetProvenance: false,
+    });
+    expect(bypassAttempt).toEqual({
+      ok: false,
+      message: SAFE_IPC_ERROR_MESSAGES.INVALID_GRAPH_OUTPUT,
+    });
+
+    // 2. Complete file claiming unseen physical lines rejected with static safe error (no sentinel leak)
+    const unseenFileLines = parseParserIpcResponse({
+      ...validBase,
+      output: {
+        ...validBase.output,
+        nodes: [
+          {
+            ...baseFile,
+            filePath: pathSentinel,
+            endLine: 3,
+            snippetTruncated: false,
+          },
+        ],
+      },
+    });
+    expect(unseenFileLines).toEqual({
+      ok: false,
+      message: SAFE_IPC_ERROR_MESSAGES.INVALID_GRAPH_OUTPUT,
+    });
+    if (!unseenFileLines.ok) {
+      expect(unseenFileLines.message).not.toContain(sourceSentinel);
+      expect(unseenFileLines.message).not.toContain(pathSentinel);
+    }
+
+    // 3. CALLS edge exceeding source file bounds or ±5 context window rejected with static safe error
+    const multiLineText = Array.from(
+      { length: 10 },
+      (_, i) => `const l${String(i + 1)} = "${sourceSentinel}";`,
+    ).join('\n');
+    const validCallsEnvelope: ParserIpcSuccessResponseV2 = {
+      ...validBase,
+      output: {
+        snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+        nodes: [
+          {
+            ...baseFile,
+            filePath: pathSentinel,
+            startLine: 1,
+            endLine: 10,
+            snippet: multiLineText,
+            snippetStartLine: 1,
+            snippetEndLine: 10,
+            snippetTruncated: false,
+          },
+        ],
+        edges: [
+          {
+            sourceQualifiedName: baseFile.qualifiedName,
+            targetQualifiedName: baseFile.qualifiedName,
+            edgeType: 'CALLS',
+            callSiteLine: 8,
+            callSiteSnippet: multiLineText.split('\n').slice(2, 10).join('\n'),
+            callSiteSnippetStartLine: 3,
+            callSiteSnippetEndLine: 10,
+            callSiteSnippetTruncated: false,
+          },
+        ],
+        warnings: [],
+        stats: {
+          ...validBase.output.stats,
+          callsEdgeCount: 1,
+        },
+      },
+    };
+    expect(parseParserIpcResponse(validCallsEnvelope).ok).toBe(true);
+
+    const callEdge = validCallsEnvelope.output.edges[0];
+    if (callEdge === undefined) {
+      throw new Error('Expected CALLS edge in validCallsEnvelope.');
+    }
+
+    const outOfBoundsAnchor = parseParserIpcResponse({
+      ...validCallsEnvelope,
+      output: {
+        ...validCallsEnvelope.output,
+        edges: [
+          {
+            ...callEdge,
+            callSiteLine: 11,
+            callSiteSnippet: '',
+            callSiteSnippetStartLine: null,
+            callSiteSnippetEndLine: null,
+            callSiteSnippetTruncated: true,
+          },
+        ],
+      },
+    });
+    expect(outOfBoundsAnchor).toEqual({
+      ok: false,
+      message: SAFE_IPC_ERROR_MESSAGES.INVALID_GRAPH_OUTPUT,
+    });
+
+    const incompleteUntruncatedWindow = parseParserIpcResponse({
+      ...validCallsEnvelope,
+      output: {
+        ...validCallsEnvelope.output,
+        edges: [
+          {
+            ...callEdge,
+            callSiteSnippet: multiLineText.split('\n').slice(6, 9).join('\n'),
+            callSiteSnippetStartLine: 7,
+            callSiteSnippetEndLine: 9,
+            callSiteSnippetTruncated: false,
+          },
+        ],
+      },
+    });
+    expect(incompleteUntruncatedWindow).toEqual({
+      ok: false,
+      message: SAFE_IPC_ERROR_MESSAGES.INVALID_GRAPH_OUTPUT,
+    });
   });
 });

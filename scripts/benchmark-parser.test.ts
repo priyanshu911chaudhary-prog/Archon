@@ -4,7 +4,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { AnalysisOutput } from '@archon/shared';
+import {
+  SNIPPET_PROVENANCE_VERSION,
+  validateAnalysisGraph,
+  type AnalysisOutput,
+} from '@archon/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runMeasuredBenchmarkParent } from './benchmark-parser-parent.js';
 import {
@@ -17,6 +21,8 @@ import {
 } from './benchmark-parser-score.js';
 import {
   BENCHMARK_SCHEMA_VERSION,
+  LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION,
+  PARENT_BENCHMARK_RECORD_SCHEMA_VERSION,
   BenchmarkError,
   WINDOWS_CLOCK_DOMAIN_NOTES,
   WINDOWS_COUNTER_SEMANTICS,
@@ -25,12 +31,14 @@ import {
   validateWindowsMonitorSummary,
   writeFileExclusiveJson,
   type ParentBenchmarkRunRecord,
+  type ParentBenchmarkRunRecordBase,
   type PreparedSnapshotInventory,
   type ScoredBenchmarkRunRecord,
   type WindowsMonitorSummary,
 } from './benchmark-parser-types.js';
 import {
   FROZEN_EVAL_REPOS,
+  computeFullGraphOutputDigest,
   computeGraphOutputDigest,
   verifyAndLoadFrozenManifest,
   type FrozenRepoId,
@@ -100,15 +108,32 @@ function runFreshImportProbe(entryFilePath: string, invokeRunnerLoader = false):
   return JSON.parse(stdout) as ImportProbeResult;
 }
 
+function makeLegacyParentRecord(
+  repoId: FrozenRepoId,
+  overrides: Partial<ParentBenchmarkRunRecordBase> = {},
+  seed = 1,
+): ParentBenchmarkRunRecord {
+  const base = makeParentRecord(repoId, overrides, seed);
+  if (base.schemaVersion === 1) {
+    return base;
+  }
+  const { expectedSnippetProvenanceVersion: _v, schemaVersion: _s, ...rest } = base;
+  return {
+    ...rest,
+    schemaVersion: LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION,
+  };
+}
+
 function makeParentRecord(
   repoId: FrozenRepoId,
-  overrides: Partial<ParentBenchmarkRunRecord> = {},
+  overrides: Partial<ParentBenchmarkRunRecordBase> = {},
   seed = 1,
 ): ParentBenchmarkRunRecord {
   const spec = FROZEN_EVAL_REPOS[repoId];
   const reqSuffix = String(seed).padStart(12, '0');
   return {
-    schemaVersion: BENCHMARK_SCHEMA_VERSION,
+    schemaVersion: PARENT_BENCHMARK_RECORD_SCHEMA_VERSION,
+    expectedSnippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     runStatus: 'success',
     parentTopology: 'lightweight-parser-only-parent',
     parentRunnerMode: 'instrumented-spawn-pid-hook',
@@ -280,6 +305,68 @@ function makeMonitorSummary(
     failureDetails: null,
     quarantinedOwnedProcesses: [],
     ...overrides,
+  };
+}
+
+function buildValidVersionedMatchingOutput(manifest: GroundTruthManifest): AnalysisOutput {
+  const legacy = buildMinimalMatchingOutput(manifest);
+  const maxLineByFile = new Map<string, number>();
+  for (const c of manifest.expectedCalls) {
+    const sep = c.sourceQualifiedName.indexOf('::');
+    const fp = c.sourceQualifiedName.startsWith('file:')
+      ? c.sourceQualifiedName.slice('file:'.length)
+      : sep > 0
+        ? c.sourceQualifiedName.slice(0, sep)
+        : '';
+    const prev = maxLineByFile.get(fp) ?? 1;
+    if (c.callSiteLine > prev) {
+      maxLineByFile.set(fp, c.callSiteLine);
+    }
+  }
+
+  return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+    nodes: legacy.nodes.map((n) => {
+      if (n.nodeType === 'file') {
+        const endLine = maxLineByFile.get(n.filePath) ?? 1;
+        return {
+          ...n,
+          startLine: 1,
+          endLine,
+          snippet: 'export const ok = 1;',
+          snippetStartLine: 1,
+          snippetEndLine: 1,
+          snippetTruncated: endLine > 1,
+        };
+      }
+      return {
+        ...n,
+        startLine: 1,
+        endLine: 1,
+        snippet: 'export function fn() {}',
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
+      };
+    }),
+    edges: legacy.edges.map((e) => {
+      if (e.edgeType === 'IMPORTS') {
+        return {
+          ...e,
+          callSiteSnippetStartLine: null,
+          callSiteSnippetEndLine: null,
+          callSiteSnippetTruncated: null,
+        };
+      }
+      return {
+        ...e,
+        callSiteSnippetStartLine: e.callSiteLine,
+        callSiteSnippetEndLine: e.callSiteLine,
+        callSiteSnippetTruncated: true,
+      };
+    }),
+    warnings: legacy.warnings,
+    stats: legacy.stats,
   };
 }
 
@@ -494,7 +581,7 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
 
   it('separates executionStatus from benchmarkAccepted: rejects with-lib digest mismatch for acceptance while accepting skipLoadingLibFiles=true runs without digest parity', async () => {
     const manifest = await loadFrozenManifest('zustand');
-    const output = buildMinimalMatchingOutput(manifest);
+    const output = buildValidVersionedMatchingOutput(manifest);
 
     // 1. With-lib run whose synthetic graph has a non-reference digest: execution succeeds, accuracyAccepted=false, benchmarkAccepted=false
     const withLibScored = scorePersistedBenchmarkRun({
@@ -543,7 +630,7 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
 
   it('enforces preliminary memory-coverage acceptance (handle_unavailable, zero paired samples, PID mismatch) while preserving raw execution and accuracy evidence', async () => {
     const manifest = await loadFrozenManifest('zustand');
-    const output = buildMinimalMatchingOutput(manifest);
+    const output = buildValidVersionedMatchingOutput(manifest);
     const noLibParent = makeParentRecord('zustand', {
       runnerConfig: { ...makeParentRecord('zustand').runnerConfig, skipLoadingLibFiles: true },
     });
@@ -650,7 +737,7 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
       parentRecord: makeParentRecord('zustand', {
         runnerConfig: { ...makeParentRecord('zustand').runnerConfig, skipLoadingLibFiles: true },
       }),
-      persistedGraphOutput: buildMinimalMatchingOutput(manifest),
+      persistedGraphOutput: buildValidVersionedMatchingOutput(manifest),
       windowsMonitor: makeMonitorSummary({
         monitorStatus: 'supervisor_timeout',
         failureDetails: 'Supervisor deadline expired.',
@@ -699,9 +786,9 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
     const pManifest = await loadFrozenManifest('nextjs-subscription-payments');
     const tManifest = await loadFrozenManifest('taxonomy');
 
-    const zOut = buildMinimalMatchingOutput(zManifest);
-    const pOut = buildMinimalMatchingOutput(pManifest);
-    const tOut = buildMinimalMatchingOutput(tManifest);
+    const zOut = buildValidVersionedMatchingOutput(zManifest);
+    const pOut = buildValidVersionedMatchingOutput(pManifest);
+    const tOut = buildValidVersionedMatchingOutput(tManifest);
 
     // Use skipLoadingLibFiles=true so synthetic minimal graphs satisfy benchmarkAccepted=true
     const makeScored = (
@@ -831,7 +918,7 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
 
   it('preserves unaccepted with-lib digest-mismatch runs without marking aggregate accepted, and rejects duplicate CLI --run files', async () => {
     const zManifest = await loadFrozenManifest('zustand');
-    const zOut = buildMinimalMatchingOutput(zManifest);
+    const zOut = buildValidVersionedMatchingOutput(zManifest);
 
     // With-lib run whose synthetic graph does not match the real 49-file digest -> complete execution but NOT accepted
     const unacceptedRun = scorePersistedBenchmarkRun({
@@ -951,10 +1038,29 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
       );
       expect(validateParentBenchmarkRunRecord(rec1, 'e2e-rec1').runStatus).toBe('success');
 
+      expect(rec1.schemaVersion).toBe(2);
+      if (rec1.schemaVersion === 2) {
+        expect(rec1.expectedSnippetProvenanceVersion).toBe(1);
+      }
       const graphText = await readFile(path.join(outDir1, 'graph-output-iter1.json'), 'utf8');
       const graph = JSON.parse(graphText) as AnalysisOutput;
+      expect(graph.snippetProvenanceVersion).toBe(1);
       expect(graph.stats.importsEdgeCount).toBe(1);
       expect(graph.stats.callsEdgeCount).toBe(1);
+
+      // Compatibility-only smoke check on synthetic 2-file fixture (NOT frozen Zustand parity/accuracy)
+      const scoredRealPath = path.join(outDir1, 'scored-real-v2.json');
+      const scoredReal = await scoreRunDirectory({
+        runDir: outDir1,
+        runId: 'synthetic-compiled-v2-compat',
+        parentRecordPath: outRec1,
+        outPath: scoredRealPath,
+      });
+      expect(scoredReal.schemaVersion).toBe(2);
+      expect(scoredReal.executionStatus).toBe('success');
+      expect(scoredReal.snippetProvenanceVersion).toBe(1);
+      expect(scoredReal.graphDigest).toBe(computeGraphOutputDigest(graph));
+      expect(scoredReal.fullGraphDigest).toBe(computeFullGraphOutputDigest(graph));
 
       const outDir2 = path.join(baseDir, 'run-pub');
       const outRec2 = path.join(outDir2, 'parent-run-record.json');
@@ -967,9 +1073,251 @@ describe('Parser subprocess benchmark harness (Batch 4.3C.1 final acceptance)', 
         parserTimeoutMs: 20_000,
         emitEvents: false,
       });
+      expect(rec2.schemaVersion).toBe(2);
       expect(rec2.runStatus).toBe('success');
       expect(rec2.iterations[0]?.childPid).toBeNull();
     },
     REAL_CHILD_TIMEOUT_MS,
   );
+
+  it('enforces A-E artifact compatibility matrix, programmatic parent/scored guards, legacy v1 readability, fullGraphDigest drift, and mixed-version rejection (Batch 7.3A.1b)', async () => {
+    const zManifest = await loadFrozenManifest('zustand');
+    const legacyGraph = buildMinimalMatchingOutput(zManifest);
+    const currentGraph = buildValidVersionedMatchingOutput(zManifest);
+
+    // Positive control: validate currentGraph semantically before scoring or digest comparisons
+    expect(validateAnalysisGraph(currentGraph, { requireSnippetProvenance: true })).toEqual({
+      valid: true,
+      violations: [],
+    });
+
+    const noLibV1Parent = (seed: number) =>
+      makeLegacyParentRecord(
+        'zustand',
+        {
+          runnerConfig: { ...makeParentRecord('zustand').runnerConfig, skipLoadingLibFiles: true },
+        },
+        seed,
+      );
+    const noLibV2Parent = (seed: number) =>
+      makeParentRecord(
+        'zustand',
+        {
+          runnerConfig: { ...makeParentRecord('zustand').runnerConfig, skipLoadingLibFiles: true },
+        },
+        seed,
+      );
+
+    // Case A: Historical parent (v1) + valid legacy graph -> allowed, schemaVersion=1, null provenance/fullDigest
+    const caseA = scorePersistedBenchmarkRun({
+      runId: 'case-a-legacy',
+      manifest: zManifest,
+      parentRecord: noLibV1Parent(1),
+      persistedGraphOutput: legacyGraph,
+      windowsMonitor: makeMonitorSummary({}, 1),
+    });
+    expect(caseA.schemaVersion).toBe(1);
+    expect(caseA.executionStatus).toBe('success');
+    expect(caseA.benchmarkAccepted).toBe(true);
+    expect(caseA.graphDigest).toBe(computeGraphOutputDigest(legacyGraph));
+    expect(caseA.snippetProvenanceVersion).toBeNull();
+    expect(caseA.fullGraphDigest).toBeNull();
+
+    // Historical v1 scored record on disk with genuinely omitted new properties remains readable and normalizes to null
+    const {
+      snippetProvenanceVersion: _lp,
+      fullGraphDigest: _lf,
+      score: caseAScore,
+      ...caseARest
+    } = caseA;
+    if (caseAScore === null) {
+      throw new Error('Expected non-null score on caseA.');
+    }
+    const { snippetProvenanceVersion: _lsp, fullGraphDigest: _lsf, ...caseAScoreRest } = caseAScore;
+    const parsedLegacyScored = validateScoredBenchmarkRunRecord(
+      { ...caseARest, score: caseAScoreRest },
+      'legacy-disk',
+    );
+    expect(parsedLegacyScored.schemaVersion).toBe(1);
+    expect(parsedLegacyScored.snippetProvenanceVersion).toBeNull();
+    expect(parsedLegacyScored.fullGraphDigest).toBeNull();
+
+    // Case B: Current parent (v2) + valid provenance-v1 graph -> schemaVersion=2 with both digests
+    const caseB1 = scorePersistedBenchmarkRun({
+      runId: 'case-b-v2-1',
+      manifest: zManifest,
+      parentRecord: noLibV2Parent(2),
+      persistedGraphOutput: currentGraph,
+      windowsMonitor: makeMonitorSummary({}, 2),
+    });
+    expect(caseB1.schemaVersion).toBe(2);
+    expect(caseB1.executionStatus).toBe('success');
+    expect(caseB1.benchmarkAccepted).toBe(true);
+    expect(caseB1.snippetProvenanceVersion).toBe(1);
+    expect(caseB1.graphDigest).toBe(computeGraphOutputDigest(currentGraph));
+    expect(caseB1.fullGraphDigest).toBe(computeFullGraphOutputDigest(currentGraph));
+    expect(validateScoredBenchmarkRunRecord(caseB1, 'case-b').schemaVersion).toBe(2);
+
+    // Case C: Current parent (v2) + legacy provenance-free graph -> rejected as failed scoring
+    const caseC = scorePersistedBenchmarkRun({
+      runId: 'case-c-v2-legacy-graph',
+      manifest: zManifest,
+      parentRecord: noLibV2Parent(3),
+      persistedGraphOutput: legacyGraph,
+      windowsMonitor: makeMonitorSummary({}, 3),
+    });
+    expect(caseC.schemaVersion).toBe(2);
+    expect(caseC.executionStatus).toBe('failed');
+    expect(caseC.accuracyAccepted).toBe(false);
+    expect(caseC.benchmarkAccepted).toBe(false);
+    expect(caseC.graphDigest).toBeNull();
+    expect(caseC.snippetProvenanceVersion).toBeNull();
+    expect(caseC.fullGraphDigest).toBeNull();
+    expect(caseC.failureReason).toContain('Scoring/integrity failure');
+
+    // Case D: Historical parent (v1) + provenance-v1 graph -> rejected as inconsistent generation metadata
+    const caseD = scorePersistedBenchmarkRun({
+      runId: 'case-d-v1-current-graph',
+      manifest: zManifest,
+      parentRecord: noLibV1Parent(4),
+      persistedGraphOutput: currentGraph,
+      windowsMonitor: makeMonitorSummary({}, 4),
+    });
+    expect(caseD.schemaVersion).toBe(1);
+    expect(caseD.executionStatus).toBe('failed');
+    expect(caseD.accuracyAccepted).toBe(false);
+    expect(caseD.benchmarkAccepted).toBe(false);
+    expect(caseD.graphDigest).toBeNull();
+    expect(caseD.fullGraphDigest).toBeNull();
+
+    // Case E: Failed current execution (v2) preserves diagnostics & memory with null graph metadata
+    const caseE = scorePersistedBenchmarkRun({
+      runId: 'case-e-v2-failed-exec',
+      manifest: zManifest,
+      parentRecord: noLibV2Parent(7),
+      persistedGraphOutput: null,
+      graphLoadError: 'Simulated missing graph artifact.',
+      windowsMonitor: makeMonitorSummary({}, 7),
+    });
+    expect(caseE.schemaVersion).toBe(2);
+    expect(caseE.executionStatus).toBe('failed');
+    expect(caseE.memoryAccepted).toBe(true);
+    expect(caseE.graphDigest).toBeNull();
+    expect(caseE.snippetProvenanceVersion).toBeNull();
+    expect(caseE.fullGraphDigest).toBeNull();
+    expect(validateScoredBenchmarkRunRecord(caseE, 'case-e').schemaVersion).toBe(2);
+
+    // Programmatic parent-version guards reject unsupported version 3 and v1 with expectedSnippetProvenanceVersion
+    const unsupportedV3Parent: ParentBenchmarkRunRecord = { ...noLibV2Parent(8) };
+    Object.defineProperty(unsupportedV3Parent, 'schemaVersion', {
+      value: 3,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(() =>
+      scorePersistedBenchmarkRun({
+        runId: 'bad-parent-v3',
+        manifest: zManifest,
+        parentRecord: unsupportedV3Parent,
+        persistedGraphOutput: currentGraph,
+        windowsMonitor: makeMonitorSummary({}, 8),
+      }),
+    ).toThrow(/parentRecord\.schemaVersion must be 1 or 2/);
+
+    const badV1ParentWithProv: ParentBenchmarkRunRecord = { ...noLibV1Parent(9) };
+    Object.defineProperty(badV1ParentWithProv, 'expectedSnippetProvenanceVersion', {
+      value: 1,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(() =>
+      scorePersistedBenchmarkRun({
+        runId: 'bad-parent-v1-prov',
+        manifest: zManifest,
+        parentRecord: badV1ParentWithProv,
+        persistedGraphOutput: legacyGraph,
+        windowsMonitor: makeMonitorSummary({}, 9),
+      }),
+    ).toThrow(/not permitted on legacy schemaVersion 1/);
+
+    // Genuine missing-property tests on v2 parent and v2 scored readers
+    const v2ParentForOmit = noLibV2Parent(10);
+    if (v2ParentForOmit.schemaVersion === 2) {
+      const { expectedSnippetProvenanceVersion: _ep, ...v2ParentMissingExp } = v2ParentForOmit;
+      expect(() => validateParentBenchmarkRunRecord(v2ParentMissingExp, 'v2-parent-omit')).toThrow(
+        /expectedSnippetProvenanceVersion must be 1/,
+      );
+    }
+    const { fullGraphDigest: _omitB1Full, ...caseB1MissingFull } = caseB1;
+    const { snippetProvenanceVersion: _omitB1Prov, ...caseB1MissingProv } = caseB1;
+    expect(() => validateScoredBenchmarkRunRecord(caseB1MissingFull, 'v2-omit-full')).toThrow(
+      BenchmarkError,
+    );
+    expect(() => validateScoredBenchmarkRunRecord(caseB1MissingProv, 'v2-omit-prov')).toThrow(
+      BenchmarkError,
+    );
+    expect(() =>
+      validateScoredBenchmarkRunRecord({ ...caseB1, fullGraphDigest: null }, 'v2-null-full'),
+    ).toThrow(BenchmarkError);
+    expect(() =>
+      validateScoredBenchmarkRunRecord(
+        { ...caseB1, fullGraphDigest: 'f'.repeat(64) },
+        'outer-nested-mismatch',
+      ),
+    ).toThrow(/does not match score\.fullGraphDigest/);
+    expect(() => aggregateBenchmarkRuns([{ ...caseB1, fullGraphDigest: 'f'.repeat(64) }])).toThrow(
+      /outer fullGraphDigest does not match score\.fullGraphDigest/,
+    );
+
+    // Historical-only aggregation succeeds and reports deterministicFullGraphDigest: null
+    const caseA2 = scorePersistedBenchmarkRun({
+      runId: 'case-a-legacy-2',
+      manifest: zManifest,
+      parentRecord: noLibV1Parent(5),
+      persistedGraphOutput: legacyGraph,
+      windowsMonitor: makeMonitorSummary({}, 5),
+    });
+    const legacyAgg = aggregateBenchmarkRuns([caseA, caseA2], { expectedRunsPerRepo: 2 });
+    expect(legacyAgg.schemaVersion).toBe(1);
+    expect(legacyAgg.snippetProvenanceVersion).toBeNull();
+    expect(legacyAgg.repositories[0]?.deterministicGraphDigest).toBe(true);
+    expect(legacyAgg.repositories[0]?.deterministicFullGraphDigest).toBeNull();
+    expect(legacyAgg.repositories[0]?.fullGraphDigest).toBeNull();
+
+    // Mixed legacy (v1) + current (v2) aggregation rejected with explicit schemaVersion diagnostic first
+    expect(() => aggregateBenchmarkRuns([caseA, caseB1])).toThrow(
+      /Cannot aggregate mixed benchmark artifact schemaVersion/,
+    );
+
+    // Equal historical graphDigest but different valid fullGraphDigest fails determinism
+    const firstDecl = currentGraph.nodes.find((n) => n.nodeType === 'function');
+    if (firstDecl === undefined) {
+      throw new Error('Expected function node in currentGraph.');
+    }
+    const driftedProvGraph: AnalysisOutput = {
+      ...currentGraph,
+      nodes: currentGraph.nodes.map((n) =>
+        n.qualifiedName === firstDecl.qualifiedName ? { ...n, snippetTruncated: true } : n,
+      ),
+    };
+    expect(validateAnalysisGraph(driftedProvGraph, { requireSnippetProvenance: true })).toEqual({
+      valid: true,
+      violations: [],
+    });
+    expect(computeGraphOutputDigest(driftedProvGraph)).toBe(computeGraphOutputDigest(currentGraph));
+    expect(computeFullGraphOutputDigest(driftedProvGraph)).not.toBe(
+      computeFullGraphOutputDigest(currentGraph),
+    );
+    const caseBDrifted = scorePersistedBenchmarkRun({
+      runId: 'case-b-v2-drifted',
+      manifest: zManifest,
+      parentRecord: noLibV2Parent(6),
+      persistedGraphOutput: driftedProvGraph,
+      windowsMonitor: makeMonitorSummary({}, 6),
+    });
+    expect(caseBDrifted.executionStatus).toBe('success');
+    expect(() => aggregateBenchmarkRuns([caseB1, caseBDrifted])).toThrow(
+      /Non-deterministic fullGraphDigest/,
+    );
+  });
 });

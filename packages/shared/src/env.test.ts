@@ -29,6 +29,7 @@ describe('parseEnv', () => {
       REDIS_URL: 'redis://127.0.0.1:6380',
       GITHUB_TOKEN: 'ghp_test_token_123',
       GEMINI_API_KEY: undefined,
+      GEMINI_MODEL: undefined,
       WEB_ORIGIN: DEFAULT_DEV_WEB_ORIGIN,
       INGEST_RATE_LIMIT_PER_HOUR: 5,
       TRUST_PROXY_HOPS: 1,
@@ -224,6 +225,42 @@ describe('parseEnv', () => {
       ).toThrow(/MAX_REPO_SIZE_MB/);
     }
   });
+
+  it('accepts optional plain GEMINI_MODEL identifiers and normalizes blank/whitespace to undefined', () => {
+    expect(parseEnv({ ...BASE_VALID_ENV, GEMINI_MODEL: '' }).GEMINI_MODEL).toBeUndefined();
+    expect(parseEnv({ ...BASE_VALID_ENV, GEMINI_MODEL: '   \t  ' }).GEMINI_MODEL).toBeUndefined();
+    expect(parseEnv({ ...BASE_VALID_ENV, GEMINI_MODEL: 'gemini-2.5-flash' }).GEMINI_MODEL).toBe(
+      'gemini-2.5-flash',
+    );
+    expect(
+      parseEnv({ ...BASE_VALID_ENV, GEMINI_MODEL: 'gemini-3.1-flash_lite-001' }).GEMINI_MODEL,
+    ).toBe('gemini-3.1-flash_lite-001');
+  });
+
+  it('rejects malformed, URL-like, path-like, control-char, or oversized GEMINI_MODEL values', () => {
+    const invalidModels = [
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash',
+      'models/gemini-2.5-flash',
+      'models\\gemini-2.5-flash',
+      'gemini..flash',
+      'gemini-flash.',
+      '-gemini-flash',
+      '.gemini-flash',
+      'gemini-flash?key=placeholder',
+      'gemini-flash#fragment',
+      'gemini flash',
+      ' gemini-2.5-flash ',
+      'gemini\nflash',
+      'gemini\u0000flash',
+      'a'.repeat(101),
+    ];
+
+    for (const badModel of invalidModels) {
+      expect(() => parseEnv({ ...BASE_VALID_ENV, GEMINI_MODEL: badModel })).toThrow(
+        EnvValidationError,
+      );
+    }
+  });
 });
 
 describe('findRepoRoot and loadEnv', () => {
@@ -240,6 +277,8 @@ describe('findRepoRoot and loadEnv', () => {
       'DATABASE_URL',
       'REDIS_URL',
       'GITHUB_TOKEN',
+      'GEMINI_API_KEY',
+      'GEMINI_MODEL',
       'NODE_ENV',
       'HUB_THRESHOLD',
       'WEB_ORIGIN',

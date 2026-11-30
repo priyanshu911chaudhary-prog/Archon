@@ -177,3 +177,7 @@ export {
   type BlastRadiusLimits,
   type GetBlastRadiusInput,
 } from './blast-radius.js';
+export {
+  type GetRiskReportEvidenceInput,
+  type RiskReportEvidenceRepository,
+} from './risk-report-evidence.js';

@@ -4,6 +4,9 @@ export const ARCHON_VERSION = '0.1.0' as const;
 export {
   DEFAULT_DEV_WEB_ORIGIN,
   EnvValidationError,
+  GEMINI_MODEL_ID_RE,
+  MAX_GEMINI_MODEL_LENGTH,
+  geminiModelIdentifierSchema,
   envSchema,
   findRepoRoot,
   loadEnv,
@@ -38,3 +41,4 @@ export * from './analysis-contracts.js';
 export * from './parser-ipc.js';
 export * from './graph-query-contracts.js';
 export * from './blast-radius-contracts.js';
+export * from './risk-report-contracts.js';

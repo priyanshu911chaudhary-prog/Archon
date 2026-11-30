@@ -17,7 +17,13 @@ import {
   type DbClient,
   type IngestionRepository,
 } from '@archon/db';
-import { createLogger, loadEnv, validateAnalysisGraph, type AnalysisOutput } from '@archon/shared';
+import {
+  SNIPPET_PROVENANCE_VERSION,
+  createLogger,
+  loadEnv,
+  validateAnalysisGraph,
+  type AnalysisOutput,
+} from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -193,7 +199,11 @@ function makeStandardFixtureEntries(prefix: string): readonly UstarFixtureEntry[
 }
 
 function assertExpectedStandardGraph(output: AnalysisOutput): void {
-  expect(validateAnalysisGraph(output)).toEqual({ valid: true, violations: [] });
+  expect(output.snippetProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+  expect(validateAnalysisGraph(output, { requireSnippetProvenance: true })).toEqual({
+    valid: true,
+    violations: [],
+  });
   expect(output.warnings).toEqual([]);
 
   expect(output.stats.discoveredFilesCount).toBe(2);
@@ -232,6 +242,9 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
     endLine: null,
     contentHash: null,
     snippet: null,
+    snippetStartLine: null,
+    snippetEndLine: null,
+    snippetTruncated: null,
   });
 
   expect(nodeByQn.get('file:src/helper.ts')).toMatchObject({
@@ -241,6 +254,10 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
     parentQualifiedName: 'folder:src',
     isExported: false,
     startLine: 1,
+    endLine: 4,
+    snippetStartLine: 1,
+    snippetEndLine: 3,
+    snippetTruncated: false,
   });
 
   expect(nodeByQn.get('file:src/index.ts')).toMatchObject({
@@ -250,6 +267,10 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
     parentQualifiedName: 'folder:src',
     isExported: false,
     startLine: 1,
+    endLine: 5,
+    snippetStartLine: 1,
+    snippetEndLine: 4,
+    snippetTruncated: false,
   });
 
   expect(nodeByQn.get('src/helper.ts::fn:helper')).toMatchObject({
@@ -260,6 +281,9 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
     isExported: true,
     startLine: 1,
     endLine: 3,
+    snippetStartLine: 1,
+    snippetEndLine: 3,
+    snippetTruncated: false,
   });
 
   expect(nodeByQn.get('src/index.ts::fn:run')).toMatchObject({
@@ -270,6 +294,9 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
     isExported: true,
     startLine: 2,
     endLine: 4,
+    snippetStartLine: 2,
+    snippetEndLine: 4,
+    snippetTruncated: false,
   });
 
   const importsEdges = output.edges.filter((edge) => edge.edgeType === 'IMPORTS');
@@ -282,6 +309,9 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
       edgeType: 'IMPORTS',
       callSiteLine: null,
       callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
     },
   ]);
 
@@ -291,8 +321,90 @@ function assertExpectedStandardGraph(output: AnalysisOutput): void {
     targetQualifiedName: 'src/helper.ts::fn:helper',
     edgeType: 'CALLS',
     callSiteLine: 3,
+    callSiteSnippetStartLine: 1,
+    callSiteSnippetEndLine: 5,
+    callSiteSnippetTruncated: false,
   });
   expect(callsEdges[0]?.callSiteSnippet).toContain('helper()');
+}
+
+async function assertPersistedStandardGraphProvenance(
+  client: DbClient,
+  repoId: string,
+): Promise<void> {
+  const persistedNodes = await client.db.select().from(nodes).where(eq(nodes.repoId, repoId));
+  const persistedEdges = await client.db.select().from(edges).where(eq(edges.repoId, repoId));
+  expect(persistedNodes).toHaveLength(5);
+  expect(persistedEdges).toHaveLength(2);
+
+  const byQn = new Map(persistedNodes.map((n) => [n.qualifiedName, n]));
+  const qnById = new Map(persistedNodes.map((n) => [n.id, n.qualifiedName]));
+
+  expect(byQn.get('folder:src')).toMatchObject({
+    snippetStartLine: null,
+    snippetEndLine: null,
+    snippetTruncated: null,
+  });
+  expect(byQn.get('file:src/helper.ts')).toMatchObject({
+    startLine: 1,
+    endLine: 4,
+    snippetStartLine: 1,
+    snippetEndLine: 3,
+    snippetTruncated: false,
+  });
+  expect(byQn.get('file:src/index.ts')).toMatchObject({
+    startLine: 1,
+    endLine: 5,
+    snippetStartLine: 1,
+    snippetEndLine: 4,
+    snippetTruncated: false,
+  });
+  expect(byQn.get('src/helper.ts::fn:helper')).toMatchObject({
+    startLine: 1,
+    endLine: 3,
+    snippetStartLine: 1,
+    snippetEndLine: 3,
+    snippetTruncated: false,
+  });
+  expect(byQn.get('src/index.ts::fn:run')).toMatchObject({
+    startLine: 2,
+    endLine: 4,
+    snippetStartLine: 2,
+    snippetEndLine: 4,
+    snippetTruncated: false,
+  });
+
+  const impEdge = persistedEdges.find((e) => e.edgeType === 'IMPORTS');
+  const callEdge = persistedEdges.find((e) => e.edgeType === 'CALLS');
+  expect(impEdge).toMatchObject({
+    edgeType: 'IMPORTS',
+    callSiteLine: null,
+    callSiteSnippet: null,
+    callSiteSnippetStartLine: null,
+    callSiteSnippetEndLine: null,
+    callSiteSnippetTruncated: null,
+  });
+  expect(impEdge !== undefined ? qnById.get(impEdge.sourceNodeId) : undefined).toBe(
+    'file:src/index.ts',
+  );
+  expect(impEdge !== undefined ? qnById.get(impEdge.targetNodeId) : undefined).toBe(
+    'file:src/helper.ts',
+  );
+
+  expect(callEdge).toMatchObject({
+    edgeType: 'CALLS',
+    callSiteLine: 3,
+    callSiteSnippetStartLine: 1,
+    callSiteSnippetEndLine: 5,
+    callSiteSnippetTruncated: false,
+  });
+  expect(callEdge !== undefined ? qnById.get(callEdge.sourceNodeId) : undefined).toBe(
+    'src/index.ts::fn:run',
+  );
+  expect(callEdge !== undefined ? qnById.get(callEdge.targetNodeId) : undefined).toBe(
+    'src/helper.ts::fn:helper',
+  );
+  expect(callEdge?.callSiteSnippet).toContain('return helper();');
 }
 
 async function confirmWorkerClosed(worker: IngestionWorker, timeoutMs = 10_000): Promise<boolean> {
@@ -338,8 +450,12 @@ function makeFakeIntegrationParserAdapter(
         endLine: 1,
         contentHash: fakeHash,
         snippet: 'export {};',
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
       }));
       const output: AnalysisOutput = {
+        snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
         nodes: fileNodes,
         edges: [],
         warnings: [],
@@ -511,7 +627,32 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
 
     if (allWorkersConfirmedClosed && adminPool) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -595,12 +736,26 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
 
     const loaded = await repository.findJobWithRepository(created.job.id);
     expect(loaded?.repository.status).toBe('ready');
+    expect(loaded?.repository.graphPersistedAt).not.toBeNull();
+    expect(loaded?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect(loaded?.repository.fileCount).toBe(2);
     expect(loaded?.repository.skippedFilesCount).toBe(1);
     expect(loaded?.job.stage).toBe('ready');
     expect(loaded?.job.progressPct).toBe(100);
     expect(loaded?.job.bullmqJobId).toBe(created.job.id);
     expect(parsedRelativeFiles).toEqual(['src/helper.ts', 'src/index.ts']);
+    if (dbClient !== undefined) {
+      const persisted = await dbClient.db
+        .select()
+        .from(nodes)
+        .where(eq(nodes.repoId, created.repository.id));
+      expect(persisted).toHaveLength(2);
+      expect(
+        persisted.every(
+          (n) => n.snippetStartLine === 1 && n.snippetEndLine === 1 && n.snippetTruncated === false,
+        ),
+      ).toBe(true);
+    }
 
     // Ephemeral extraction directory must be completely purged
     expect(await readdir(tempBaseDir)).toEqual([]);
@@ -680,6 +835,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
     const loaded = await repository.findJobWithRepository(created.job.id);
     expect(loaded?.repository.status).toBe('failed');
     expect(loaded?.repository.errorCode).toBe('TARBALL_SECURITY_VIOLATION');
+    expect(loaded?.repository.graphProvenanceVersion).toBeNull();
     expect(loaded?.job.stage).toBe('failed');
 
     // Ephemeral extraction directory must still be completely empty after failure
@@ -822,21 +978,13 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       const loaded1 = await repository.findJobWithRepository(created1.job.id);
       expect(loaded1?.repository.status).toBe('ready');
       expect(loaded1?.repository.graphPersistedAt).not.toBeNull();
+      expect(loaded1?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(loaded1?.repository.fileCount).toBe(2);
       expect(loaded1?.repository.skippedFilesCount).toBe(1);
       expect(loaded1?.job.stage).toBe('ready');
       expect(loaded1?.job.progressPct).toBe(STAGE_PROGRESS.ready);
       if (dbClient !== undefined) {
-        const persistedNodes1 = await dbClient.db
-          .select()
-          .from(nodes)
-          .where(eq(nodes.repoId, created1.repository.id));
-        const persistedEdges1 = await dbClient.db
-          .select()
-          .from(edges)
-          .where(eq(edges.repoId, created1.repository.id));
-        expect(persistedNodes1).toHaveLength(5);
-        expect(persistedEdges1).toHaveLength(2);
+        await assertPersistedStandardGraphProvenance(dbClient, created1.repository.id);
       }
       expect(adapter.hasActiveChild()).toBe(false);
       expect(adapter.isFatal()).toBe(false);
@@ -882,21 +1030,13 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       const loaded2 = await repository.findJobWithRepository(created2.job.id);
       expect(loaded2?.repository.status).toBe('ready');
       expect(loaded2?.repository.graphPersistedAt).not.toBeNull();
+      expect(loaded2?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(loaded2?.repository.fileCount).toBe(2);
       expect(loaded2?.repository.skippedFilesCount).toBe(1);
       expect(loaded2?.job.stage).toBe('ready');
       expect(loaded2?.job.progressPct).toBe(STAGE_PROGRESS.ready);
       if (dbClient !== undefined) {
-        const persistedNodes2 = await dbClient.db
-          .select()
-          .from(nodes)
-          .where(eq(nodes.repoId, created2.repository.id));
-        const persistedEdges2 = await dbClient.db
-          .select()
-          .from(edges)
-          .where(eq(edges.repoId, created2.repository.id));
-        expect(persistedNodes2).toHaveLength(5);
-        expect(persistedEdges2).toHaveLength(2);
+        await assertPersistedStandardGraphProvenance(dbClient, created2.repository.id);
       }
 
       // Verify exact independently specified graph, metrics, and sequential reuse invariants
@@ -1084,6 +1224,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       const loaded = await repository.findJobWithRepository(created.job.id);
       expect(loaded?.repository.status).toBe('failed');
       expect(loaded?.repository.errorCode).toBe('PARSER_SIZE_LIMIT_EXCEEDED');
+      expect(loaded?.repository.graphProvenanceVersion).toBeNull();
       expect(loaded?.repository.errorMessage).toBe('Repository exceeds maximum allowed byte size.');
       expect(loaded?.job.stage).toBe('failed');
       expect(loaded?.job.errorDetail).toBe('SIZE_LIMIT_EXCEEDED');
@@ -1262,6 +1403,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       const loaded = await repository.findJobWithRepository(created.job.id);
       expect(loaded?.repository.status).toBe('failed');
       expect(loaded?.repository.errorCode).toBe('WORKER_ERROR');
+      expect(loaded?.repository.graphProvenanceVersion).toBeNull();
       expect(loaded?.repository.errorMessage).toBe(
         'An unexpected error occurred during repository ingestion.',
       );
@@ -1507,6 +1649,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       const finalLoaded = await repository.findJobWithRepository(created.job.id);
       expect(finalLoaded?.repository.status).toBe('failed');
       expect(finalLoaded?.repository.errorCode).toBe('INGESTION_CANCELLED');
+      expect(finalLoaded?.repository.graphProvenanceVersion).toBeNull();
       expect(finalLoaded?.job.stage).toBe('failed');
       expect(finalLoaded?.job.errorDetail).toBe('INGESTION_CANCELLED');
 
@@ -1885,6 +2028,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       const loaded = await repository.findJobWithRepository(created.job.id);
       expect(loaded?.repository.status).toBe('ready');
       expect(loaded?.repository.graphPersistedAt).not.toBeNull();
+      expect(loaded?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       // Exact counts: 1 supported .ts file discovered, 2 skipped (1 README + 1 broken.ts) — NEVER double-counted
       expect(loaded?.repository.fileCount).toBe(1);
       expect(loaded?.repository.skippedFilesCount).toBe(2);
@@ -1934,20 +2078,37 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       limits: { maxSupportedFiles: 500, maxTotalBytes: 50 * 1024 * 1024 },
     });
 
+    let publishCalls = 0;
     let reconcileCalls = 0;
+    let failedTransitionCalls = 0;
     const lostAckRepository: IngestionRepository = {
       ...repository,
+      async transitionJobStage(ownership, input) {
+        if (input.toStatus === 'failed') {
+          failedTransitionCalls += 1;
+        }
+        return repository.transitionJobStage(ownership, input);
+      },
       async publishRepositoryGraph(ownership, input) {
+        publishCalls += 1;
         // Real PostgreSQL transaction commits completely, then transport drops the COMMIT ack (08007)
         const committed = await repository.publishRepositoryGraph(ownership, input);
         expect(committed.outcome).toBe('published');
+        if (committed.outcome === 'published') {
+          expect(committed.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+        }
         throw new DbError('DB_QUERY_ERROR', 'Simulated lost COMMIT acknowledgement', {
           pgCode: PG_TRANSACTION_RESOLUTION_UNKNOWN_CODE,
         });
       },
       async reconcilePublishedAttempt(ownership) {
         reconcileCalls += 1;
-        return repository.reconcilePublishedAttempt(ownership);
+        const reconciled = await repository.reconcilePublishedAttempt(ownership);
+        expect(reconciled.outcome).toBe('published_by_owner');
+        if (reconciled.outcome === 'published_by_owner') {
+          expect(reconciled.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+        }
+        return reconciled;
       },
     };
 
@@ -1998,20 +2159,18 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       });
 
       await withTimeout(done.promise, 20_000, 'lost COMMIT ack reconciled completion');
+      expect(publishCalls).toBe(1);
       expect(reconcileCalls).toBe(1);
+      expect(failedTransitionCalls).toBe(0);
 
       const loaded = await repository.findJobWithRepository(created.job.id);
       expect(loaded?.repository.status).toBe('ready');
       expect(loaded?.repository.graphPersistedAt).not.toBeNull();
+      expect(loaded?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(loaded?.job.stage).toBe('ready');
       expect(loaded?.job.progressPct).toBe(100);
       if (dbClient !== undefined) {
-        expect(
-          await dbClient.db.select().from(nodes).where(eq(nodes.repoId, created.repository.id)),
-        ).toHaveLength(5);
-        expect(
-          await dbClient.db.select().from(edges).where(eq(edges.repoId, created.repository.id)),
-        ).toHaveLength(2);
+        await assertPersistedStandardGraphProvenance(dbClient, created.repository.id);
       }
       expect(await readdir(caseTempDir)).toEqual([]);
     } finally {
@@ -2226,6 +2385,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       expect(finalLoaded?.repository.status).toBe('failed');
       expect(finalLoaded?.repository.errorCode).toBe('INGESTION_CANCELLED');
       expect(finalLoaded?.repository.graphPersistedAt).toBeNull();
+      expect(finalLoaded?.repository.graphProvenanceVersion).toBeNull();
       expect(finalLoaded?.job.stage).toBe('failed');
       expect(existsSync(capturedWorkspaceDir)).toBe(false);
       expect(await readdir(caseTempDir)).toEqual([]);
@@ -2423,6 +2583,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       }
       expect(loadedEmpty.repository.status).toBe('ready');
       expect(loadedEmpty.repository.graphPersistedAt).not.toBeNull();
+      expect(loadedEmpty.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(loadedEmpty.repository.fileCount).toBe(0);
       expect(loadedEmpty.repository.skippedFilesCount).toBe(3);
       expect(isEmptyJsTsRepository(loadedEmpty.repository)).toBe(true);
@@ -2435,6 +2596,7 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       }
       expect(loadedAllOversized.repository.status).toBe('ready');
       expect(loadedAllOversized.repository.graphPersistedAt).not.toBeNull();
+      expect(loadedAllOversized.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(loadedAllOversized.repository.fileCount).toBe(2);
       expect(loadedAllOversized.repository.skippedFilesCount).toBe(3);
       expect(isEmptyJsTsRepository(loadedAllOversized.repository)).toBe(false);
@@ -2448,17 +2610,13 @@ describe('BullMQ ingestion worker (PostgreSQL + Redis integration)', () => {
       }
       expect(loadedMixed.repository.status).toBe('ready');
       expect(loadedMixed.repository.graphPersistedAt).not.toBeNull();
+      expect(loadedMixed.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(loadedMixed.repository.fileCount).toBe(4); // helper.ts + index.ts + broken.ts + oversized huge.ts
       expect(loadedMixed.repository.skippedFilesCount).toBe(4); // README.md + oversized huge.ts + oversized package.json + broken.ts
       expect(isEmptyJsTsRepository(loadedMixed.repository)).toBe(false);
       expect(loadedMixed.job.attemptGeneration).toBe(2);
 
-      expect(
-        await dbClient.db.select().from(nodes).where(eq(nodes.repoId, createdMixed.repository.id)),
-      ).toHaveLength(5);
-      expect(
-        await dbClient.db.select().from(edges).where(eq(edges.repoId, createdMixed.repository.id)),
-      ).toHaveLength(2);
+      await assertPersistedStandardGraphProvenance(dbClient, createdMixed.repository.id);
       expect(await readdir(caseTempDir)).toEqual([]);
     } finally {
       const closed = await confirmWorkerClosed(worker, 10_000);

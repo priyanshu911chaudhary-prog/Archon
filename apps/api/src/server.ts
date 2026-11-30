@@ -25,15 +25,14 @@ import {
   type ProductionParserLogEvent,
 } from '@archon/worker';
 import { buildApp } from './app.js';
+import { GitHubPrecheckClient } from './github/precheck.js';
 import {
   DEFAULT_EMBEDDED_GRAPH_QUERY_CONCURRENCY,
   DEFAULT_STANDALONE_GRAPH_QUERY_CONCURRENCY,
   createGraphQueryAdmissionGate,
 } from './graph-admission.js';
-import { GitHubPrecheckClient } from './github/precheck.js';
 import { createBullMqIngestionEnqueuer } from './queue/enqueuer.js';
-import { createRedisRateLimitStoreConfig } from './rate-limit.js';
-import { createRedisRateLimitStore } from './redis-rate-limit-store.js';
+import { createRiskReportProductionRuntime } from './risk-report-runtime.js';
 
 const STARTUP_REDIS_READY_TIMEOUT_MS = 5_000;
 
@@ -130,22 +129,18 @@ export async function startServer(): Promise<void> {
     });
     lifecycle.addRedisClient(apiRedis);
 
-    // Decision 2: wait briefly for Redis on startup; if unreachable, log warning and boot in degraded mode
-    try {
-      await waitForRedisReady(apiRedis, STARTUP_REDIS_READY_TIMEOUT_MS);
-      logger.info({ redisTarget }, 'API Redis client ready');
-    } catch (err) {
-      if (await abortIfShutdownDuringStartup()) {
-        return;
-      }
-      logger.warn(
-        {
-          redisTarget,
-          err: err instanceof Error ? err.message : String(err),
-        },
-        'Redis unavailable at startup; starting API in degraded mode',
-      );
-    }
+    const riskReportRuntime = createRiskReportProductionRuntime({
+      env,
+      logger,
+      lifecycle,
+      repository: graphQueryRepository,
+      standardRedis: apiRedis,
+      waitForStandardRedisReady: (timeoutMs) => waitForRedisReady(apiRedis, timeoutMs),
+    });
+
+    // Wait concurrently (one shared 5,000 ms budget) for standard API Redis and both
+    // dedicated risk-report Redis clients; unavailability degrades without blocking API boot.
+    await riskReportRuntime.waitForRedisReadiness(STARTUP_REDIS_READY_TIMEOUT_MS);
 
     if (await abortIfShutdownDuringStartup()) {
       return;
@@ -173,12 +168,6 @@ export async function startServer(): Promise<void> {
     const enqueuer = createBullMqIngestionEnqueuer({
       queue: ingestionQueue,
     });
-
-    const rateLimitStoreCtor = createRedisRateLimitStore({
-      client: apiRedis,
-      logger,
-    });
-    const rateLimitStore = createRedisRateLimitStoreConfig(rateLimitStoreCtor);
 
     const githubPrecheck = new GitHubPrecheckClient({
       token: env.GITHUB_TOKEN,
@@ -223,11 +212,13 @@ export async function startServer(): Promise<void> {
       repository,
       graphQueryRepository,
       graphQueryAdmission,
+      riskReportService: riskReportRuntime.service,
+      riskReportAdmission: riskReportRuntime.admission,
       checkDbHealth: () => dbClient.ping(),
       checkRedisHealth,
       githubPrecheck,
       enqueuer,
-      rateLimitStore,
+      rateLimitStore: riskReportRuntime.rateLimitStoreConfig,
       onAppCreated: (createdApp) => {
         // Register Fastify ownership immediately so even a partial-construction failure closes
         // through the coordinated lifecycle without suppressing app.close() rejections.
