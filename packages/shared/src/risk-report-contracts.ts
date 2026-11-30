@@ -415,7 +415,7 @@ export const riskReportSourceRangeSchema = z
   .strict()
   .refine((r) => r.endLine >= r.startLine, {
     path: ['endLine'],
-    message: 'endLine must be greater than or equal to startLine.',
+    error: 'endLine must be greater than or equal to startLine.',
   });
 
 // ---------------------------------------------------------------------------
@@ -1456,7 +1456,7 @@ export const riskReportNodeCitationSchema = z
   .strict()
   .refine((c) => c.endLine >= c.startLine, {
     path: ['endLine'],
-    message: 'endLine must be >= startLine.',
+    error: 'endLine must be >= startLine.',
   });
 
 export const riskReportCallSiteCitationSchema = z
