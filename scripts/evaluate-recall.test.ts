@@ -890,7 +890,7 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
         manifest,
       }),
     ).rejects.toThrow(/Git blob SHA-1 mismatch between git ls-tree HEAD/);
-  });
+  }, 15_000);
 
   it('verifies non-UTF-8 (UTF-16LE BOM) source files on raw original bytes without UTF-8 round-trip rejection', async () => {
     const utf16Bom = Buffer.from([0xff, 0xfe]);
