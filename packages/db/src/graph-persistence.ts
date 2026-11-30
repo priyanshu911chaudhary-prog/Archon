@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import {
   EDGE_TYPES,
   NODE_TYPES,
+  SNIPPET_PROVENANCE_VERSION,
   validateAnalysisGraph,
   type AnalysisOutput,
   type ExtractedEdge,
   type ExtractedNode,
   type GraphValidationLimits,
+  type SnippetProvenanceVersion,
 } from '@archon/shared';
 import { DbError } from './errors.js';
 import { MAX_QUALIFIED_NAME_UTF8_BYTES, type NewEdgeRecord, type NewNodeRecord } from './schema.js';
@@ -38,6 +40,7 @@ export type GraphValidationReasonCode =
   | 'INVALID_EDGE_METADATA'
   | 'INVALID_GRAPH_STATS'
   | 'INVALID_GRAPH_WARNINGS'
+  | 'INVALID_SNIPPET_PROVENANCE'
   | 'OVERSIZED_BATCH_RECORD';
 
 /**
@@ -75,6 +78,7 @@ export interface GraphBatchOptions {
 }
 
 export interface GraphPersistencePlan {
+  readonly graphProvenanceVersion: SnippetProvenanceVersion;
   readonly nodeCount: number;
   readonly edgeCount: number;
   readonly fileNodeCount: number;
@@ -168,6 +172,39 @@ function assertPositivePgInt32(value: number | null): asserts value is number {
   }
 }
 
+function assertPositiveProvenancePgInt32(
+  value: number | null | undefined,
+  message: string,
+): asserts value is number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_PG_INT32_VALUE
+  ) {
+    throw new GraphPersistenceValidationError('INVALID_SNIPPET_PROVENANCE', message);
+  }
+}
+
+interface ValidatedNodeProvenance {
+  readonly snippet: string | null;
+  readonly snippetStartLine: number | null;
+  readonly snippetEndLine: number | null;
+  readonly snippetTruncated: boolean | null;
+}
+
+interface ValidatedEdgeProvenance {
+  readonly sourceNodeId: string;
+  readonly targetNodeId: string;
+  readonly callSiteSnippet: string | null;
+  readonly callSiteSnippetStartLine: number | null;
+  readonly callSiteSnippetEndLine: number | null;
+  readonly callSiteSnippetTruncated: boolean | null;
+}
+
+const PROVENANCE_VIOLATION_RE =
+  /snippetProvenanceVersion|provenance|snippetStartLine|snippetEndLine|snippetTruncated|callSiteSnippetTruncated|snippet range|Complete file node|Empty untruncated file node|Truncated file node|Complete declaration node|represented line count|line slot count|context window|outside source file|authoritative source file|ambiguous source file|cannot originate from folder node|marked untruncated/i;
+
 function assertNonNegativeStatInt32(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_PG_INT32_VALUE) {
     throw new GraphPersistenceValidationError(
@@ -186,7 +223,7 @@ function assertBatchBound(name: string, value: number, max: number): void {
   }
 }
 
-function validateNodeAndNormalizeSnippet(node: ExtractedNode): string | null {
+function validateNodeAndNormalizeSnippet(node: ExtractedNode): ValidatedNodeProvenance {
   if (!VALID_NODE_TYPES.has(node.nodeType)) {
     throw new GraphPersistenceValidationError('INVALID_NODE_TYPE', 'Unsupported graph node type.');
   }
@@ -231,11 +268,32 @@ function validateNodeAndNormalizeSnippet(node: ExtractedNode): string | null {
         'Folder node must not carry export flag, line numbers, contentHash, or snippet.',
       );
     }
-    return null;
+    if (
+      node.snippetStartLine !== null ||
+      node.snippetEndLine !== null ||
+      node.snippetTruncated !== null
+    ) {
+      throw new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'Folder node must carry explicit null snippet provenance fields.',
+      );
+    }
+    return {
+      snippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
+    };
   }
 
   assertPositivePgInt32(node.startLine);
   assertPositivePgInt32(node.endLine);
+  if (node.nodeType === 'file' && node.startLine !== 1) {
+    throw new GraphPersistenceValidationError(
+      'INVALID_NODE_METADATA',
+      'File node startLine must equal 1.',
+    );
+  }
   if (node.endLine < node.startLine) {
     throw new GraphPersistenceValidationError(
       'INVALID_NODE_METADATA',
@@ -260,7 +318,55 @@ function validateNodeAndNormalizeSnippet(node: ExtractedNode): string | null {
       'Graph node snippet must use normalized LF line endings.',
     );
   }
-  return normalizeSnippetText(node.snippet);
+  const normalizedSnippet = normalizeSnippetText(node.snippet);
+
+  if (typeof node.snippetTruncated !== 'boolean') {
+    throw new GraphPersistenceValidationError(
+      'INVALID_SNIPPET_PROVENANCE',
+      'Non-folder node must carry a boolean snippetTruncated flag.',
+    );
+  }
+
+  if (normalizedSnippet.length === 0) {
+    if (node.snippetStartLine !== null || node.snippetEndLine !== null) {
+      throw new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'Empty node snippet must have null snippet line coordinates.',
+      );
+    }
+    return {
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: node.snippetTruncated,
+    };
+  }
+
+  assertPositiveProvenancePgInt32(
+    node.snippetStartLine,
+    'Non-empty node snippet requires a positive 32-bit integer snippetStartLine.',
+  );
+  assertPositiveProvenancePgInt32(
+    node.snippetEndLine,
+    'Non-empty node snippet requires a positive 32-bit integer snippetEndLine.',
+  );
+  if (
+    node.snippetStartLine !== node.startLine ||
+    node.snippetEndLine < node.snippetStartLine ||
+    node.snippetEndLine > node.endLine
+  ) {
+    throw new GraphPersistenceValidationError(
+      'INVALID_SNIPPET_PROVENANCE',
+      'Node snippet line range is inconsistent with node line extent.',
+    );
+  }
+
+  return {
+    snippet: normalizedSnippet,
+    snippetStartLine: node.snippetStartLine,
+    snippetEndLine: node.snippetEndLine,
+    snippetTruncated: node.snippetTruncated,
+  };
 }
 
 function validateEdgeAndNormalizeSnippet(
@@ -268,11 +374,7 @@ function validateEdgeAndNormalizeSnippet(
   nodeIdByQualifiedName: ReadonlyMap<string, string>,
   seenImportKeys: Set<string>,
   seenCallKeys: Set<string>,
-): {
-  readonly sourceNodeId: string;
-  readonly targetNodeId: string;
-  readonly callSiteSnippet: string | null;
-} {
+): ValidatedEdgeProvenance {
   if (!VALID_EDGE_TYPES.has(edge.edgeType)) {
     throw new GraphPersistenceValidationError('INVALID_EDGE_TYPE', 'Unsupported graph edge type.');
   }
@@ -309,7 +411,24 @@ function validateEdgeAndNormalizeSnippet(
       );
     }
     seenImportKeys.add(importKey);
-    return { sourceNodeId, targetNodeId, callSiteSnippet: null };
+    if (
+      edge.callSiteSnippetStartLine !== null ||
+      edge.callSiteSnippetEndLine !== null ||
+      edge.callSiteSnippetTruncated !== null
+    ) {
+      throw new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'IMPORTS edge must carry explicit null call-site provenance fields.',
+      );
+    }
+    return {
+      sourceNodeId,
+      targetNodeId,
+      callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
+    };
   }
 
   if (
@@ -345,7 +464,58 @@ function validateEdgeAndNormalizeSnippet(
     );
   }
   seenCallKeys.add(callKey);
-  return { sourceNodeId, targetNodeId, callSiteSnippet: normalizedCallSnippet };
+
+  if (typeof edge.callSiteSnippetTruncated !== 'boolean') {
+    throw new GraphPersistenceValidationError(
+      'INVALID_SNIPPET_PROVENANCE',
+      'CALLS edge must carry a boolean callSiteSnippetTruncated flag.',
+    );
+  }
+
+  if (normalizedCallSnippet.length === 0) {
+    if (edge.callSiteSnippetStartLine !== null || edge.callSiteSnippetEndLine !== null) {
+      throw new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'Empty CALLS snippet must have null call-site snippet coordinates.',
+      );
+    }
+    return {
+      sourceNodeId,
+      targetNodeId,
+      callSiteSnippet: '',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: edge.callSiteSnippetTruncated,
+    };
+  }
+
+  assertPositiveProvenancePgInt32(
+    edge.callSiteSnippetStartLine,
+    'Non-empty CALLS snippet requires a positive 32-bit integer callSiteSnippetStartLine.',
+  );
+  assertPositiveProvenancePgInt32(
+    edge.callSiteSnippetEndLine,
+    'Non-empty CALLS snippet requires a positive 32-bit integer callSiteSnippetEndLine.',
+  );
+  if (
+    edge.callSiteSnippetEndLine < edge.callSiteSnippetStartLine ||
+    edge.callSiteLine < edge.callSiteSnippetStartLine ||
+    edge.callSiteLine > edge.callSiteSnippetEndLine
+  ) {
+    throw new GraphPersistenceValidationError(
+      'INVALID_SNIPPET_PROVENANCE',
+      'CALLS snippet line range must contain callSiteLine.',
+    );
+  }
+
+  return {
+    sourceNodeId,
+    targetNodeId,
+    callSiteSnippet: normalizedCallSnippet,
+    callSiteSnippetStartLine: edge.callSiteSnippetStartLine,
+    callSiteSnippetEndLine: edge.callSiteSnippetEndLine,
+    callSiteSnippetTruncated: edge.callSiteSnippetTruncated,
+  };
 }
 
 function validateCompleteStatsAndWarnings(
@@ -389,9 +559,13 @@ function validateCompleteStatsAndWarnings(
     }
   }
 
-  // Single-pass semantic validation without cloning `output` (checks stats parity,
-  // warning caps, and snippet char caps). Never echoes raw violation text.
-  const semanticCheck = validateAnalysisGraph(output, limits);
+  // Single-pass semantic validation without cloning `output` (enforces mandatory provenance v1,
+  // source-file bounds, context windows, stats parity, warning caps, and snippet char caps).
+  // Never echoes raw violation text.
+  const semanticCheck = validateAnalysisGraph(output, {
+    ...limits,
+    requireSnippetProvenance: true,
+  });
   if (!semanticCheck.valid) {
     const first = semanticCheck.violations[0] ?? '';
     if (first.startsWith('AnalysisStats.')) {
@@ -404,6 +578,12 @@ function validateCompleteStatsAndWarnings(
       throw new GraphPersistenceValidationError(
         'INVALID_GRAPH_WARNINGS',
         'Analysis graph warnings violate contract limits.',
+      );
+    }
+    if (PROVENANCE_VIOLATION_RE.test(first)) {
+      throw new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'Analysis graph snippet provenance violates contract invariants.',
       );
     }
     if (first.includes('CALLS edge') || first.includes('IMPORTS edge')) {
@@ -502,18 +682,26 @@ export function prepareGraphPersistencePlan(
   assertBatchBound('maxEdgesPerBatch', maxEdgesPerBatch, GRAPH_EDGE_BATCH_MAX_ROWS);
   assertBatchBound('maxBatchBytes', maxBatchBytes, GRAPH_BATCH_MAX_BYTES);
 
+  const rawProvenanceVersion: unknown = output.snippetProvenanceVersion;
+  if (rawProvenanceVersion !== SNIPPET_PROVENANCE_VERSION) {
+    throw new GraphPersistenceValidationError(
+      'INVALID_SNIPPET_PROVENANCE',
+      'Analysis graph requires snippetProvenanceVersion 1.',
+    );
+  }
+
   const indexByQualifiedName = new Map<string, number>();
-  const normalizedSnippetsByIndex: (string | null)[] = [];
+  const validatedNodeProvenanceByIndex: (ValidatedNodeProvenance | undefined)[] = [];
   let fileNodeCount = 0;
 
   for (let i = 0; i < output.nodes.length; i += 1) {
     const node = output.nodes[i];
     if (node === undefined) {
-      normalizedSnippetsByIndex.push(null);
+      validatedNodeProvenanceByIndex.push(undefined);
       continue;
     }
-    const normalizedSnippet = validateNodeAndNormalizeSnippet(node);
-    normalizedSnippetsByIndex.push(normalizedSnippet);
+    const validatedNode = validateNodeAndNormalizeSnippet(node);
+    validatedNodeProvenanceByIndex.push(validatedNode);
     if (node.nodeType === 'file') {
       fileNodeCount += 1;
     }
@@ -592,6 +780,14 @@ export function prepareGraphPersistencePlan(
       );
     }
 
+    const validatedNode = validatedNodeProvenanceByIndex[idx];
+    if (validatedNode === undefined) {
+      throw new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'Missing validated node provenance record.',
+      );
+    }
+
     orderedNodeRecords.push({
       id: nodeId,
       repoId,
@@ -604,7 +800,10 @@ export function prepareGraphPersistencePlan(
       startLine: node.startLine,
       endLine: node.endLine,
       contentHash: node.contentHash,
-      snippet: normalizedSnippetsByIndex[idx] ?? null,
+      snippet: validatedNode.snippet,
+      snippetStartLine: validatedNode.snippetStartLine,
+      snippetEndLine: validatedNode.snippetEndLine,
+      snippetTruncated: validatedNode.snippetTruncated,
     });
   }
 
@@ -613,7 +812,7 @@ export function prepareGraphPersistencePlan(
   const edgeRecords: NewEdgeRecord[] = [];
 
   for (const edge of output.edges) {
-    const { sourceNodeId, targetNodeId, callSiteSnippet } = validateEdgeAndNormalizeSnippet(
+    const validatedEdge = validateEdgeAndNormalizeSnippet(
       edge,
       nodeIdByQualifiedName,
       seenImportKeys,
@@ -621,15 +820,18 @@ export function prepareGraphPersistencePlan(
     );
     edgeRecords.push({
       repoId,
-      sourceNodeId,
-      targetNodeId,
+      sourceNodeId: validatedEdge.sourceNodeId,
+      targetNodeId: validatedEdge.targetNodeId,
       edgeType: edge.edgeType,
       callSiteLine: edge.callSiteLine,
-      callSiteSnippet,
+      callSiteSnippet: validatedEdge.callSiteSnippet,
+      callSiteSnippetStartLine: validatedEdge.callSiteSnippetStartLine,
+      callSiteSnippetEndLine: validatedEdge.callSiteSnippetEndLine,
+      callSiteSnippetTruncated: validatedEdge.callSiteSnippetTruncated,
     });
   }
 
-  // Validate complete stats, warnings, and semantic contract caps without cloning `output`
+  // Validate complete stats, warnings, provenance invariants, and semantic caps without cloning `output`
   validateCompleteStatsAndWarnings(output, options.validationLimits);
 
   const nodeBatches = chunkRecords(
@@ -646,6 +848,7 @@ export function prepareGraphPersistencePlan(
   );
 
   return {
+    graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodeCount: orderedNodeRecords.length,
     edgeCount: edgeRecords.length,
     fileNodeCount,

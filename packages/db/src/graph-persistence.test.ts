@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { AnalysisOutput, AnalysisStats, ExtractedEdge, ExtractedNode } from '@archon/shared';
+import {
+  SNIPPET_PROVENANCE_VERSION,
+  countNodeSnippetRepresentedLines,
+  type AnalysisOutput,
+  type AnalysisStats,
+  type ExtractedEdge,
+  type ExtractedNode,
+} from '@archon/shared';
 import { describe, expect, it } from 'vitest';
 import {
   GRAPH_BATCH_MAX_BYTES,
@@ -50,6 +57,7 @@ function makeOutput(
   const callsEdgeCount = edges.filter((e) => e.edgeType === 'CALLS').length;
 
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes,
     edges,
     warnings: [],
@@ -85,6 +93,9 @@ function makeFolder(name: string, parentQualifiedName: string | null = null): Ex
     endLine: null,
     contentHash: null,
     snippet: null,
+    snippetStartLine: null,
+    snippetEndLine: null,
+    snippetTruncated: null,
   };
 }
 
@@ -93,7 +104,13 @@ function makeFile(
   parentQualifiedName: string | null,
   snippet = 'export const x = 1;',
   qualifiedName = `file:${filePath}`,
+  options: { readonly endLine?: number; readonly snippetTruncated?: boolean } = {},
 ): ExtractedNode {
+  const representedLines = countNodeSnippetRepresentedLines(snippet);
+  const completeEndLine =
+    snippet.length === 0 ? 1 : representedLines + (snippet.endsWith('\n') ? 1 : 0);
+  const endLine = options.endLine ?? completeEndLine;
+  const snippetTruncated = options.snippetTruncated ?? endLine > completeEndLine;
   return {
     nodeType: 'file',
     name: filePath.split('/').at(-1) ?? filePath,
@@ -102,9 +119,12 @@ function makeFile(
     parentQualifiedName,
     isExported: false,
     startLine: 1,
-    endLine: 3,
+    endLine,
     contentHash: HASH_A,
     snippet,
+    snippetStartLine: snippet.length === 0 ? null : 1,
+    snippetEndLine: snippet.length === 0 ? null : representedLines,
+    snippetTruncated,
   };
 }
 
@@ -177,7 +197,7 @@ describe('packages/db/src/graph-persistence', () => {
     expect(nulErr.message).not.toContain(secret);
 
     // CALLS snippet lone surrogate is normalized via toWellFormed(); CALLS NUL is rejected
-    const f1 = makeFile('src/a.ts', null);
+    const f1 = makeFile('src/a.ts', null, 'const first = 1;\ncall("\uD800");');
     const f2 = makeFile('src/b.ts', null);
     const callPlan = prepareGraphPersistencePlan(
       REPO_ID,
@@ -189,12 +209,18 @@ describe('packages/db/src/graph-persistence', () => {
             targetQualifiedName: f2.qualifiedName,
             edgeType: 'CALLS',
             callSiteLine: 2,
-            callSiteSnippet: 'call("\uD800")',
+            callSiteSnippet: 'const first = 1;\ncall("\uD800");',
+            callSiteSnippetStartLine: 1,
+            callSiteSnippetEndLine: 2,
+            callSiteSnippetTruncated: false,
           },
         ],
       ),
     );
-    expect(callPlan.edgeBatches[0]?.[0]?.callSiteSnippet).toBe('call("\uFFFD")');
+    expect(callPlan.edgeBatches[0]?.[0]?.callSiteSnippet).toBe('const first = 1;\ncall("\uFFFD");');
+    expect(callPlan.edgeBatches[0]?.[0]?.callSiteSnippetStartLine).toBe(1);
+    expect(callPlan.edgeBatches[0]?.[0]?.callSiteSnippetEndLine).toBe(2);
+    expect(callPlan.edgeBatches[0]?.[0]?.callSiteSnippetTruncated).toBe(false);
 
     expectValidationReason(
       () =>
@@ -209,6 +235,9 @@ describe('packages/db/src/graph-persistence', () => {
                 edgeType: 'CALLS',
                 callSiteLine: 2,
                 callSiteSnippet: 'call("\u0000")',
+                callSiteSnippetStartLine: 2,
+                callSiteSnippetEndLine: 2,
+                callSiteSnippetTruncated: true,
               },
             ],
           ),
@@ -273,6 +302,9 @@ describe('packages/db/src/graph-persistence', () => {
                 edgeType: 'IMPORTS',
                 callSiteLine: null,
                 callSiteSnippet: null,
+                callSiteSnippetStartLine: null,
+                callSiteSnippetEndLine: null,
+                callSiteSnippetTruncated: null,
               },
             ],
           ),
@@ -293,6 +325,9 @@ describe('packages/db/src/graph-persistence', () => {
                 edgeType: 'IMPORTS',
                 callSiteLine: null,
                 callSiteSnippet: null,
+                callSiteSnippetStartLine: null,
+                callSiteSnippetEndLine: null,
+                callSiteSnippetTruncated: null,
               },
             ],
           ),
@@ -306,6 +341,9 @@ describe('packages/db/src/graph-persistence', () => {
       edgeType: 'IMPORTS',
       callSiteLine: null,
       callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
     };
     expectValidationReason(
       () => prepareGraphPersistencePlan(REPO_ID, makeOutput([f1, f2], [impEdge, impEdge])),
@@ -316,7 +354,8 @@ describe('packages/db/src/graph-persistence', () => {
   it('orders children strictly after parents even when input is reversed and preallocates resolved UUIDs', () => {
     const root = makeFolder('src', null);
     const sub = makeFolder('src/nested', root.qualifiedName);
-    const file = makeFile('src/nested/index.ts', sub.qualifiedName);
+    const runSource = 'export function run() {\n  return run();\n}';
+    const file = makeFile('src/nested/index.ts', sub.qualifiedName, runSource);
     const fn: ExtractedNode = {
       nodeType: 'function',
       name: 'run',
@@ -327,7 +366,10 @@ describe('packages/db/src/graph-persistence', () => {
       startLine: 1,
       endLine: 3,
       contentHash: HASH_B,
-      snippet: 'export function run() { return run(); }',
+      snippet: runSource,
+      snippetStartLine: 1,
+      snippetEndLine: 3,
+      snippetTruncated: false,
     };
 
     const plan = prepareGraphPersistencePlan(
@@ -339,8 +381,11 @@ describe('packages/db/src/graph-persistence', () => {
             sourceQualifiedName: fn.qualifiedName,
             targetQualifiedName: fn.qualifiedName,
             edgeType: 'CALLS',
-            callSiteLine: 1,
-            callSiteSnippet: 'run()',
+            callSiteLine: 2,
+            callSiteSnippet: runSource,
+            callSiteSnippetStartLine: 1,
+            callSiteSnippetEndLine: 3,
+            callSiteSnippetTruncated: false,
           },
         ],
       ),
@@ -374,7 +419,12 @@ describe('packages/db/src/graph-persistence', () => {
 
   it('enforces row limits (200 / 500), strict 1 MiB byte budget, and rejects oversized singleton batches', () => {
     const manyNodes: ExtractedNode[] = Array.from({ length: 450 }, (_, i) =>
-      makeFile(`src/f${String(i)}.ts`, null, 'x'),
+      i === 0
+        ? makeFile('src/f0.ts', null, 'x', 'file:src/f0.ts', {
+            endLine: 1_100,
+            snippetTruncated: true,
+          })
+        : makeFile(`src/f${String(i)}.ts`, null, 'x'),
     );
     const manyEdges: ExtractedEdge[] = Array.from({ length: 1_100 }, (_, i) => ({
       sourceQualifiedName: manyNodes[0]?.qualifiedName ?? 'file:src/f0.ts',
@@ -382,6 +432,9 @@ describe('packages/db/src/graph-persistence', () => {
       edgeType: 'CALLS',
       callSiteLine: i + 1,
       callSiteSnippet: 'call()',
+      callSiteSnippetStartLine: i + 1,
+      callSiteSnippetEndLine: i + 1,
+      callSiteSnippetTruncated: true,
     }));
 
     const rowPlan = prepareGraphPersistencePlan(REPO_ID, makeOutput(manyNodes, manyEdges));
@@ -565,6 +618,323 @@ describe('packages/db/src/graph-persistence', () => {
           makeOutput([]),
         ),
       'INVALID_GRAPH_STATS',
+    );
+  });
+
+  it('requires provenance v1, copies all node/edge provenance fields verbatim without mutating input, and rejects invalid provenance or file bounds (Batch 7.3A.2b.1)', () => {
+    const tenLines = Array.from(
+      { length: 10 },
+      (_, idx) => `const line${String(idx + 1)} = ${String(idx + 1)};`,
+    );
+    const fileAText = tenLines.join('\n');
+    const truncatedFileAPrefix = `${tenLines.slice(0, 3).join('\n')}\n`;
+    const asymCallWindow = tenLines.slice(2, 7).join('\n'); // lines 3..7 around callSiteLine 6
+
+    const folderNode = makeFolder('src', null);
+    const fileANode: ExtractedNode = {
+      nodeType: 'file',
+      name: 'a.ts',
+      qualifiedName: 'file:src/a.ts',
+      filePath: 'src/a.ts',
+      parentQualifiedName: folderNode.qualifiedName,
+      isExported: false,
+      startLine: 1,
+      endLine: 10,
+      contentHash: HASH_A,
+      snippet: truncatedFileAPrefix,
+      snippetStartLine: 1,
+      snippetEndLine: 3,
+      snippetTruncated: true,
+    };
+    const emptyFileNode: ExtractedNode = makeFile('src/empty.ts', folderNode.qualifiedName, '');
+    const declCompleteNode: ExtractedNode = {
+      nodeType: 'function',
+      name: 'caller',
+      qualifiedName: 'src/a.ts::fn:caller',
+      filePath: 'src/a.ts',
+      parentQualifiedName: fileANode.qualifiedName,
+      isExported: true,
+      startLine: 4,
+      endLine: 7,
+      contentHash: HASH_B,
+      snippet: tenLines.slice(3, 7).join('\n'),
+      snippetStartLine: 4,
+      snippetEndLine: 7,
+      snippetTruncated: false,
+    };
+    const emptyTruncatedDecl: ExtractedNode = {
+      nodeType: 'symbol',
+      name: 'ZERO_CAP',
+      qualifiedName: 'src/a.ts::sym:ZERO_CAP',
+      filePath: 'src/a.ts',
+      parentQualifiedName: fileANode.qualifiedName,
+      isExported: true,
+      startLine: 9,
+      endLine: 9,
+      contentHash: HASH_B,
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: true,
+    };
+    const classNode: ExtractedNode = {
+      nodeType: 'class',
+      name: 'Svc',
+      qualifiedName: 'src/a.ts::class:Svc',
+      filePath: 'src/a.ts',
+      parentQualifiedName: fileANode.qualifiedName,
+      isExported: true,
+      startLine: 1,
+      endLine: 3,
+      contentHash: HASH_B,
+      snippet: `${tenLines[0] ?? ''}\n`,
+      snippetStartLine: 1,
+      snippetEndLine: 1,
+      snippetTruncated: true,
+    };
+
+    const importsEdge: ExtractedEdge = {
+      sourceQualifiedName: fileANode.qualifiedName,
+      targetQualifiedName: emptyFileNode.qualifiedName,
+      edgeType: 'IMPORTS',
+      callSiteLine: null,
+      callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
+    };
+    const asymCallsEdge: ExtractedEdge = {
+      sourceQualifiedName: declCompleteNode.qualifiedName,
+      targetQualifiedName: classNode.qualifiedName,
+      edgeType: 'CALLS',
+      callSiteLine: 6,
+      callSiteSnippet: asymCallWindow,
+      callSiteSnippetStartLine: 3,
+      callSiteSnippetEndLine: 7,
+      callSiteSnippetTruncated: true,
+    };
+    const emptyCallsEdge: ExtractedEdge = {
+      sourceQualifiedName: declCompleteNode.qualifiedName,
+      targetQualifiedName: emptyTruncatedDecl.qualifiedName,
+      edgeType: 'CALLS',
+      callSiteLine: 7,
+      callSiteSnippet: '',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: true,
+    };
+
+    const validControl = makeOutput(
+      [folderNode, fileANode, emptyFileNode, declCompleteNode, emptyTruncatedDecl, classNode],
+      [importsEdge, asymCallsEdge, emptyCallsEdge],
+    );
+    const beforeSnapshot = JSON.stringify(validControl);
+
+    // 1. Valid version-1 graph copies exact provenance values & preserves original input unmodified
+    const plan = prepareGraphPersistencePlan(REPO_ID, validControl);
+    expect(plan.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    expect(JSON.stringify(validControl)).toBe(beforeSnapshot);
+    expect(fileAText.split('\n')).toHaveLength(10);
+
+    const nodesByQn = new Map(plan.nodeBatches.flat().map((n) => [n.qualifiedName, n]));
+    expect(nodesByQn.get('folder:src')).toMatchObject({
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
+    });
+    expect(nodesByQn.get('file:src/a.ts')).toMatchObject({
+      snippetStartLine: 1,
+      snippetEndLine: 3,
+      snippetTruncated: true,
+    });
+    expect(nodesByQn.get('file:src/empty.ts')).toMatchObject({
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: false,
+    });
+    expect(nodesByQn.get('src/a.ts::fn:caller')).toMatchObject({
+      snippetStartLine: 4,
+      snippetEndLine: 7,
+      snippetTruncated: false,
+    });
+    expect(nodesByQn.get('src/a.ts::sym:ZERO_CAP')).toMatchObject({
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: true,
+    });
+
+    const flatEdges = plan.edgeBatches.flat();
+    expect(flatEdges[0]).toMatchObject({
+      edgeType: 'IMPORTS',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
+    });
+    expect(flatEdges[1]).toMatchObject({
+      edgeType: 'CALLS',
+      callSiteLine: 6,
+      callSiteSnippetStartLine: 3,
+      callSiteSnippetEndLine: 7,
+      callSiteSnippetTruncated: true,
+    });
+    expect(flatEdges[2]).toMatchObject({
+      edgeType: 'CALLS',
+      callSiteLine: 7,
+      callSiteSnippet: '',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: true,
+    });
+
+    // 2. Empty graph with snippetProvenanceVersion: 1 succeeds
+    const emptyPlan = prepareGraphPersistencePlan(REPO_ID, makeOutput([]));
+    expect(emptyPlan.graphProvenanceVersion).toBe(1);
+    expect(emptyPlan.nodeCount).toBe(0);
+    expect(emptyPlan.edgeCount).toBe(0);
+
+    // 3. Missing top-level version, unsupported version, and bypass attempt via validationLimits rejected
+    const { snippetProvenanceVersion: _omitVer, ...missingVerOutput } = validControl;
+    expectValidationReason(
+      () => prepareGraphPersistencePlan(REPO_ID, missingVerOutput),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, missingVerOutput, {
+          validationLimits: { requireSnippetProvenance: false },
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+
+    const unsupportedVerOutput: AnalysisOutput = { ...validControl };
+    Object.defineProperty(unsupportedVerOutput, 'snippetProvenanceVersion', {
+      value: 2,
+      enumerable: true,
+      configurable: true,
+    });
+    expectValidationReason(
+      () => prepareGraphPersistencePlan(REPO_ID, unsupportedVerOutput),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+
+    // 4. Missing or partial row provenance rejected (folder, node, IMPORTS, CALLS)
+    const { snippetTruncated: _omitTrunc, ...nodeMissingTrunc } = declCompleteNode;
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          nodes: validControl.nodes.map((n) =>
+            n.qualifiedName === declCompleteNode.qualifiedName ? nodeMissingTrunc : n,
+          ),
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          nodes: validControl.nodes.map((n) =>
+            n.nodeType === 'folder' ? { ...n, snippetTruncated: false } : n,
+          ),
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          edges: validControl.edges.map((e) =>
+            e.edgeType === 'IMPORTS' ? { ...e, callSiteSnippetTruncated: false } : e,
+          ),
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+    const { callSiteSnippetEndLine: _omitCallEnd, ...callMissingEnd } = asymCallsEdge;
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          edges: [importsEdge, callMissingEnd, emptyCallsEdge],
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+
+    // 5. Inconsistent represented line count, CALLS range excluding anchor, and >±5 context window rejected
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          nodes: validControl.nodes.map((n) =>
+            n.qualifiedName === declCompleteNode.qualifiedName ? { ...n, snippetEndLine: 6 } : n,
+          ),
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          edges: [
+            importsEdge,
+            {
+              ...asymCallsEdge,
+              callSiteLine: 8, // outside 3..7
+            },
+            emptyCallsEdge,
+          ],
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          edges: [
+            importsEdge,
+            {
+              ...asymCallsEdge,
+              callSiteLine: 7,
+              callSiteSnippet: tenLines.slice(0, 7).join('\n'),
+              callSiteSnippetStartLine: 1, // 7 - 1 = 6 > 5
+              callSiteSnippetEndLine: 7,
+              callSiteSnippetTruncated: true,
+            },
+            emptyCallsEdge,
+          ],
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
+    );
+
+    // 6. Narrow persistence-specific file startLine === 1 invariant & PostgreSQL 32-bit int overflow
+    const badFileStart: ExtractedNode = {
+      ...emptyFileNode,
+      startLine: 2,
+      endLine: 2,
+      snippet: 'const x = 1;',
+      snippetStartLine: 2,
+      snippetEndLine: 2,
+      snippetTruncated: false,
+    };
+    expectValidationReason(
+      () => prepareGraphPersistencePlan(REPO_ID, makeOutput([folderNode, badFileStart])),
+      'INVALID_NODE_METADATA',
+    );
+    const pgIntOverflow = 2_147_483_648;
+    const overflowDecl: ExtractedNode = {
+      ...declCompleteNode,
+      snippetEndLine: pgIntOverflow,
+    };
+    expectValidationReason(
+      () =>
+        prepareGraphPersistencePlan(REPO_ID, {
+          ...validControl,
+          nodes: validControl.nodes.map((n) =>
+            n.qualifiedName === declCompleteNode.qualifiedName ? overflowDecl : n,
+          ),
+        }),
+      'INVALID_SNIPPET_PROVENANCE',
     );
   });
 });

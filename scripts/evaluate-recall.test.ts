@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AnalysisOutput, ExtractedEdge, ExtractedNode } from '@archon/core';
+import { SNIPPET_PROVENANCE_VERSION, validateAnalysisGraph } from '@archon/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   EvaluationError,
@@ -13,6 +14,7 @@ import {
   compareCallIdentities,
   compareImportIdentities,
   computeEdgeSetMetrics,
+  computeFullGraphOutputDigest,
   computeGraphOutputDigest,
   gitBlobSha1Hex,
   meetsRecallTarget,
@@ -315,7 +317,7 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       makeCallEdge('src/a.ts::fn:run', 'src/c.ts::fn:extra', 9),
     ]);
 
-    const res = scoreRepositoryAnalysis({ manifest, output });
+    const res = scoreRepositoryAnalysis({ manifest, output, provenanceMode: 'legacy-only' });
     expect(res.imports.tp).toBe(1);
     expect(res.imports.fp).toBe(0);
     expect(res.imports.fn).toBe(0);
@@ -448,7 +450,7 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       makeCallEdge('src/a.ts::fn:actuallyInUnselected', 'custom-prefix::fn:inSelected', 8),
     ]);
 
-    const res = scoreRepositoryAnalysis({ manifest, output });
+    const res = scoreRepositoryAnalysis({ manifest, output, provenanceMode: 'legacy-only' });
     expect(res.scopedPredictedCallsCount).toBe(1);
     expect(res.primaryCalls.falsePositives).toEqual([
       {
@@ -475,7 +477,11 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       true,
     );
     expect(() =>
-      scoreRepositoryAnalysis({ manifest: makeSyntheticManifest(), output: missingSrcOutput }),
+      scoreRepositoryAnalysis({
+        manifest: makeSyntheticManifest(),
+        output: missingSrcOutput,
+        provenanceMode: 'legacy-only',
+      }),
     ).toThrow(EvaluationError);
 
     // Duplicate graph edge must be flagged
@@ -521,7 +527,11 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       ],
     });
 
-    const res = scoreRepositoryAnalysis({ manifest, output: makeOutput(nodes, []) });
+    const res = scoreRepositoryAnalysis({
+      manifest,
+      output: makeOutput(nodes, []),
+      provenanceMode: 'legacy-only',
+    });
     expect(res.imports.fn).toBe(1);
     expect(res.imports.recall).toBe(0);
     expect(res.primaryCalls.fn).toBe(1);
@@ -609,6 +619,7 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       manifest,
       output,
       wrapperExtensionCalls: PAYMENTS_WRAPPER_EXTENSION_CALLS,
+      provenanceMode: 'legacy-only',
     });
 
     // Primary CALLS: expected=1 (createClient), predicted=2 (createClient + wrong-line getProducts)
@@ -651,6 +662,7 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       return scoreRepositoryAnalysis({
         manifest: makeSyntheticManifest({ expectedCalls }),
         output: makeOutput(nodes, predictedEdges),
+        provenanceMode: 'legacy-only',
       });
     };
 
@@ -700,8 +712,8 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
       makeCallEdge('src/a.ts::fn:run', 'src/b.ts::fn:alpha', 12),
     ]);
 
-    const res1 = scoreRepositoryAnalysis({ manifest, output });
-    const res2 = scoreRepositoryAnalysis({ manifest, output });
+    const res1 = scoreRepositoryAnalysis({ manifest, output, provenanceMode: 'legacy-only' });
+    const res2 = scoreRepositoryAnalysis({ manifest, output, provenanceMode: 'legacy-only' });
 
     expect(res1.primaryCalls.falseNegatives.map((e) => e.targetQualifiedName)).toEqual([
       'src/b.ts::fn:alpha',
@@ -761,6 +773,7 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
         manifest: valid,
         output: makeOutput([makeNode('file:src/a.ts', 'file', 'src/a.ts')], []),
         wrapperExtensionCalls: PAYMENTS_WRAPPER_EXTENSION_CALLS,
+        provenanceMode: 'legacy-only',
       }),
     ).toThrow(EvaluationError);
   });
@@ -944,11 +957,14 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
     readonly primaryCallsFpCount?: number;
     readonly primaryCallsFnCount?: number;
     readonly matchedExtensionCount?: number;
+    readonly schemaVersion?: 1 | 2;
     readonly skipLoadingLibFiles?: boolean;
     readonly maxCallSiteSnippetChars?: number;
     readonly graphDigest?: string;
+    readonly fullGraphDigest?: string | null;
     readonly nodeVersion?: string;
   }): SingleRepoRunRecord {
+    const schemaVersion: 1 | 2 = options.schemaVersion ?? 1;
     const spec = FROZEN_EVAL_REPOS[options.repoId];
     const importsFpCount = options.importsFpCount ?? 0;
     const importsFnCount = options.importsFnCount ?? 0;
@@ -1029,8 +1045,13 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
     const totalGraphImports = importsMetrics.predictedCount + 10;
     const totalGraphCalls = broaderMetrics.predictedCount + 20;
 
+    const computedFullDigest =
+      schemaVersion === 2
+        ? (options.fullGraphDigest ?? sha256BufferHex(Buffer.from(`${spec.id}:full`, 'utf8')))
+        : null;
+
     return {
-      schemaVersion: 1,
+      schemaVersion,
       repoId: spec.id,
       manifestRelativePath: spec.manifestRelativePath,
       manifestSha256: spec.manifestSha256,
@@ -1101,6 +1122,8 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
           violations: [],
         },
         graphDigest: options.graphDigest ?? sha256BufferHex(Buffer.from(spec.id, 'utf8')),
+        snippetProvenanceVersion: schemaVersion === 2 ? SNIPPET_PROVENANCE_VERSION : null,
+        fullGraphDigest: computedFullDigest,
       },
     };
   }
@@ -1485,5 +1508,319 @@ describe('Recall evaluator policy, scoring, and snapshot verification (Stage C-A
 
     const md = formatMarkdownReport(report);
     expect(md).toContain('Official Baseline');
+    expect(report.schemaVersion).toBe(1);
+    expect(report.snippetProvenanceVersion).toBeNull();
+    expect(report.repositories.every((r) => r.fullGraphDeterministicAcrossRuns === null)).toBe(
+      true,
+    );
+  });
+
+  it('preserves exact historical digest across legacy and v1 graphs while detecting provenance-only drift in fullGraphDigest (Batch 7.3A.1b)', () => {
+    const legacyNodes: readonly ExtractedNode[] = [
+      {
+        nodeType: 'folder',
+        name: 'src',
+        qualifiedName: 'folder:src',
+        filePath: 'src',
+        parentQualifiedName: null,
+        isExported: false,
+        startLine: null,
+        endLine: null,
+        contentHash: null,
+        snippet: null,
+      },
+      {
+        nodeType: 'file',
+        name: 'a.ts',
+        qualifiedName: 'file:src/a.ts',
+        filePath: 'src/a.ts',
+        parentQualifiedName: 'folder:src',
+        isExported: false,
+        startLine: 1,
+        endLine: 2,
+        contentHash: FAKE_SHA256,
+        snippet: 'export const msg = "🚀";\n',
+      },
+      {
+        nodeType: 'file',
+        name: 'b.ts',
+        qualifiedName: 'file:src/b.ts',
+        filePath: 'src/b.ts',
+        parentQualifiedName: 'folder:src',
+        isExported: false,
+        startLine: 1,
+        endLine: 1,
+        contentHash: FAKE_SHA256,
+        snippet: 'export function b() { return 1; }',
+      },
+    ];
+    const legacyEdges: readonly ExtractedEdge[] = [
+      {
+        sourceQualifiedName: 'file:src/a.ts',
+        targetQualifiedName: 'file:src/b.ts',
+        edgeType: 'IMPORTS',
+        callSiteLine: null,
+        callSiteSnippet: null,
+      },
+      {
+        sourceQualifiedName: 'file:src/b.ts',
+        targetQualifiedName: 'file:src/b.ts',
+        edgeType: 'CALLS',
+        callSiteLine: 1,
+        callSiteSnippet: 'b()',
+      },
+    ];
+    const legacyOutput = makeOutput(legacyNodes, legacyEdges);
+
+    // Independent pre-provenance historical oracle computed from exact original field order
+    const independentHistoricalPayload = JSON.stringify({
+      nodes: legacyNodes,
+      edges: legacyEdges,
+      warnings: legacyOutput.warnings,
+      stats: legacyOutput.stats,
+    });
+    const independentHistoricalDigest = sha256BufferHex(
+      Buffer.from(independentHistoricalPayload, 'utf8'),
+    );
+
+    const [folderNode, fileANode, fileBNode] = legacyNodes;
+    const [impEdge, callEdge] = legacyEdges;
+    if (
+      folderNode === undefined ||
+      fileANode === undefined ||
+      fileBNode === undefined ||
+      impEdge === undefined ||
+      callEdge === undefined
+    ) {
+      throw new Error('Expected test fixture nodes and edges.');
+    }
+
+    const v1Output: AnalysisOutput = {
+      snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+      nodes: [
+        {
+          ...folderNode,
+          snippetStartLine: null,
+          snippetEndLine: null,
+          snippetTruncated: null,
+        },
+        {
+          ...fileANode,
+          snippetStartLine: 1,
+          snippetEndLine: 1,
+          snippetTruncated: false,
+        },
+        {
+          ...fileBNode,
+          snippetStartLine: 1,
+          snippetEndLine: 1,
+          snippetTruncated: false,
+        },
+      ],
+      edges: [
+        {
+          ...impEdge,
+          callSiteSnippetStartLine: null,
+          callSiteSnippetEndLine: null,
+          callSiteSnippetTruncated: null,
+        },
+        {
+          ...callEdge,
+          callSiteSnippetStartLine: 1,
+          callSiteSnippetEndLine: 1,
+          callSiteSnippetTruncated: false,
+        },
+      ],
+      warnings: [],
+      stats: legacyOutput.stats,
+    };
+
+    // Valid provenance-only change (1-line CALLS char-clipped truncated: true vs false)
+    const v1ProvenanceChanged: AnalysisOutput = {
+      ...v1Output,
+      edges: v1Output.edges.map((e) =>
+        e.edgeType === 'CALLS' ? { ...e, callSiteSnippetTruncated: true } : e,
+      ),
+    };
+
+    // Positive controls: validate BOTH current graphs semantically before comparing digests
+    expect(validateAnalysisGraph(v1Output, { requireSnippetProvenance: true })).toEqual({
+      valid: true,
+      violations: [],
+    });
+    expect(validateAnalysisGraph(v1ProvenanceChanged, { requireSnippetProvenance: true })).toEqual({
+      valid: true,
+      violations: [],
+    });
+
+    // Historical digest matches exact pre-provenance oracle on BOTH legacy and v1 outputs
+    expect(computeGraphOutputDigest(legacyOutput)).toBe(independentHistoricalDigest);
+    expect(computeGraphOutputDigest(v1Output)).toBe(independentHistoricalDigest);
+
+    // Changing any historical field changes the historical digest
+    const changedHistorical: AnalysisOutput = {
+      ...v1Output,
+      nodes: v1Output.nodes.map((n) =>
+        n.qualifiedName === 'file:src/b.ts'
+          ? { ...n, snippet: 'export function b() { return 2; }' }
+          : n,
+      ),
+    };
+    expect(computeGraphOutputDigest(changedHistorical)).not.toBe(independentHistoricalDigest);
+
+    // Provenance-only change preserves historical digest while changing fullGraphDigest
+    const full1 = computeFullGraphOutputDigest(v1Output);
+    const full1Repeat = computeFullGraphOutputDigest(v1Output);
+    const full2 = computeFullGraphOutputDigest(v1ProvenanceChanged);
+    expect(full1).toBe(full1Repeat);
+    expect(computeGraphOutputDigest(v1ProvenanceChanged)).toBe(independentHistoricalDigest);
+    expect(full2).not.toBe(full1);
+
+    // computeFullGraphOutputDigest rejects legacy, unsupported version, and incomplete row provenance
+    expect(() => computeFullGraphOutputDigest(legacyOutput)).toThrow(
+      /requires snippetProvenanceVersion=1/,
+    );
+    const badVersionOutput: AnalysisOutput = { ...v1Output };
+    Object.defineProperty(badVersionOutput, 'snippetProvenanceVersion', {
+      value: 2,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(() => computeFullGraphOutputDigest(badVersionOutput)).toThrow(
+      /requires snippetProvenanceVersion=1/,
+    );
+
+    const v1Node0 = v1Output.nodes[0];
+    const v1Edge0 = v1Output.edges[0];
+    if (v1Node0 === undefined || v1Edge0 === undefined) {
+      throw new Error('Expected v1 nodes and edges.');
+    }
+    const { snippetTruncated: _omitNodeTrunc, ...nodeMissingProv } = v1Node0;
+    const { callSiteSnippetTruncated: _omitEdgeTrunc, ...edgeMissingProv } = v1Edge0;
+    const incompleteNodeOutput: AnalysisOutput = {
+      ...v1Output,
+      nodes: [nodeMissingProv, ...v1Output.nodes.slice(1)],
+    };
+    const incompleteEdgeOutput: AnalysisOutput = {
+      ...v1Output,
+      edges: [edgeMissingProv, ...v1Output.edges.slice(1)],
+    };
+    expect(() => computeFullGraphOutputDigest(incompleteNodeOutput)).toThrow(
+      /missing explicit snippet provenance/,
+    );
+    expect(() => computeFullGraphOutputDigest(incompleteEdgeOutput)).toThrow(
+      /missing explicit call-site provenance/,
+    );
+
+    // Default scoreRepositoryAnalysis requires valid provenance-v1 and rejects legacy/incomplete graphs
+    const manifest = makeSyntheticManifest({
+      selectedSourceFiles: ['src/a.ts'],
+      expectedImports: [
+        {
+          sourceQualifiedName: 'file:src/a.ts',
+          targetQualifiedName: 'file:src/b.ts',
+          edgeType: 'IMPORTS',
+          evidence: 'L1',
+        },
+      ],
+    });
+    const v1Scored = scoreRepositoryAnalysis({ manifest, output: v1Output });
+    expect(v1Scored.graphDigest).toBe(independentHistoricalDigest);
+    expect(v1Scored.snippetProvenanceVersion).toBe(1);
+    expect(v1Scored.fullGraphDigest).toBe(full1);
+
+    expect(() => scoreRepositoryAnalysis({ manifest, output: legacyOutput })).toThrow(
+      EvaluationError,
+    );
+    expect(() => scoreRepositoryAnalysis({ manifest, output: incompleteNodeOutput })).toThrow(
+      EvaluationError,
+    );
+    expect(() => scoreRepositoryAnalysis({ manifest, output: incompleteEdgeOutput })).toThrow(
+      EvaluationError,
+    );
+    expect(() =>
+      scoreRepositoryAnalysis({ manifest, output: v1Output, provenanceMode: 'legacy-only' }),
+    ).toThrow(EvaluationError);
+  });
+
+  it('validates legacy v1 and current v2 run records and enforces fullGraphDigest determinism & mixed-version rejection (Batch 7.3A.1b)', () => {
+    // 1. Historical v1 artifact with genuinely omitted new properties remains readable and normalizes to null
+    const legacyRaw = makeSyntheticRunRecord({ repoId: 'zustand', schemaVersion: 1 });
+    const {
+      snippetProvenanceVersion: _lp,
+      fullGraphDigest: _lf,
+      ...legacyScoreWithoutNewFields
+    } = legacyRaw.score;
+    const parsedLegacy = parseAndValidateRunRecord(
+      { ...legacyRaw, score: legacyScoreWithoutNewFields },
+      'legacy-disk-v1',
+    );
+    expect(parsedLegacy.schemaVersion).toBe(1);
+    expect(parsedLegacy.score.snippetProvenanceVersion).toBeNull();
+    expect(parsedLegacy.score.fullGraphDigest).toBeNull();
+
+    // 2. Complete current v2 artifact accepted; omitted, null, malformed, and inconsistent fields rejected
+    const v2Run1 = makeSyntheticRunRecord({ repoId: 'zustand', schemaVersion: 2 });
+    const v2Run2 = makeSyntheticRunRecord({ repoId: 'zustand', schemaVersion: 2 });
+    const parsedV2 = parseAndValidateRunRecord(v2Run1, 'current-v2');
+    expect(parsedV2.schemaVersion).toBe(2);
+    expect(parsedV2.score.snippetProvenanceVersion).toBe(1);
+    expect(parsedV2.score.fullGraphDigest).toBe(v2Run1.score.fullGraphDigest);
+
+    const { fullGraphDigest: _omitFull, ...v2ScoreMissingFull } = v2Run1.score;
+    const { snippetProvenanceVersion: _omitProv, ...v2ScoreMissingProv } = v2Run1.score;
+    expect(() =>
+      parseAndValidateRunRecord({ ...v2Run1, score: v2ScoreMissingFull }, 'v2-omitted-full'),
+    ).toThrow(EvaluationError);
+    expect(() =>
+      parseAndValidateRunRecord({ ...v2Run1, score: v2ScoreMissingProv }, 'v2-omitted-prov'),
+    ).toThrow(EvaluationError);
+    expect(() =>
+      parseAndValidateRunRecord(
+        { ...v2Run1, score: { ...v2Run1.score, fullGraphDigest: null } },
+        'v2-null-full',
+      ),
+    ).toThrow(EvaluationError);
+    expect(() =>
+      parseAndValidateRunRecord(
+        { ...v2Run1, score: { ...v2Run1.score, fullGraphDigest: 'not-hex' } },
+        'v2-bad-hex',
+      ),
+    ).toThrow(EvaluationError);
+    expect(() =>
+      parseAndValidateRunRecord(
+        { ...v2Run1, score: { ...v2Run1.score, snippetProvenanceVersion: 2 } },
+        'v2-bad-prov',
+      ),
+    ).toThrow(EvaluationError);
+    expect(() =>
+      parseAndValidateRunRecord(
+        { ...legacyRaw, score: { ...legacyRaw.score, snippetProvenanceVersion: 1 } },
+        'v1-with-prov',
+      ),
+    ).toThrow(EvaluationError);
+
+    // 3. Compatible v2 repetitions aggregate with fullGraphDeterministicAcrossRuns: true
+    const v2Report = buildAggregatedReport([v2Run1, v2Run2], { mode: 'partial' });
+    expect(v2Report.schemaVersion).toBe(2);
+    expect(v2Report.snippetProvenanceVersion).toBe(1);
+    expect(v2Report.repositories[0]?.fullGraphDeterministicAcrossRuns).toBe(true);
+    expect(v2Report.repositories[0]?.fullGraphDigest).toBe(v2Run1.score.fullGraphDigest);
+
+    // 4. Equal historical graphDigest but different fullGraphDigest fails determinism
+    const v2DriftedFull = makeSyntheticRunRecord({
+      repoId: 'zustand',
+      schemaVersion: 2,
+      graphDigest: v2Run1.score.graphDigest,
+      fullGraphDigest: 'c'.repeat(64),
+    });
+    expect(() => buildAggregatedReport([v2Run1, v2DriftedFull], { mode: 'partial' })).toThrow(
+      /Non-deterministic fullGraphDigest/,
+    );
+
+    // 5. Mixed legacy v1 + current v2 aggregation rejected
+    expect(() => buildAggregatedReport([legacyRaw, v2Run1], { mode: 'partial' })).toThrow(
+      /Cannot mix incompatible run artifact versions/,
+    );
   });
 });

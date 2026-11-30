@@ -9,6 +9,7 @@ import {
   type DbClient,
 } from '@archon/db';
 import {
+  SNIPPET_PROVENANCE_VERSION,
   blastRadiusResponseSchema,
   computeGraphCursorQueryHash,
   createLogger,
@@ -77,6 +78,32 @@ async function scanRedisKeys(client: Redis, pattern: string): Promise<string[]> 
   return keys;
 }
 
+const FORBIDDEN_PUBLIC_PROVENANCE_KEYS = [
+  'graphProvenanceVersion',
+  'snippetStartLine',
+  'snippetEndLine',
+  'snippetTruncated',
+  'callSiteSnippetStartLine',
+  'callSiteSnippetEndLine',
+  'callSiteSnippetTruncated',
+] as const;
+
+function expectNoPublicProvenanceFields(rawBody: string): void {
+  const parsed: unknown = JSON.parse(rawBody);
+  const visit = (value: unknown): void => {
+    if (typeof value !== 'object' || value === null) {
+      return;
+    }
+    for (const key of FORBIDDEN_PUBLIC_PROVENANCE_KEYS) {
+      expect(key in value).toBe(false);
+    }
+    for (const child of Object.values(value)) {
+      visit(child);
+    }
+  };
+  visit(parsed);
+}
+
 function makeOutput(
   outNodes: readonly ExtractedNode[],
   outEdges: readonly ExtractedEdge[],
@@ -84,6 +111,7 @@ function makeOutput(
   const counts = { folder: 0, file: 0, function: 0, class: 0, symbol: 0 };
   for (const n of outNodes) counts[n.nodeType] += 1;
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: outNodes,
     edges: outEdges,
     warnings: [],
@@ -206,6 +234,19 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
     const t0 = new Date('2026-11-28T06:00:00.000Z');
     const nowRef = { current: t0 };
 
+    const coreLines = [
+      'export function hubFn() {',
+      '  return 1;',
+      'export function leafFn() {',
+      '  return 2;',
+    ];
+    const callerLines = [
+      'export function c() {',
+      '  hubFn();',
+      '  leafFn();',
+      '}',
+      '// end caller',
+    ];
     const gNodes: ExtractedNode[] = [
       {
         nodeType: 'folder',
@@ -218,6 +259,9 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         endLine: null,
         contentHash: null,
         snippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
       },
       {
         nodeType: 'file',
@@ -227,9 +271,12 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         parentQualifiedName: 'folder:src',
         isExported: false,
         startLine: 1,
-        endLine: 10,
+        endLine: 4,
         contentHash: H1,
-        snippet: 'export function hubFn(){}\nexport function leafFn(){}',
+        snippet: coreLines.join('\n'),
+        snippetStartLine: 1,
+        snippetEndLine: 4,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -241,7 +288,10 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         startLine: 1,
         endLine: 2,
         contentHash: H1,
-        snippet: 'export function hubFn(){}',
+        snippet: coreLines.slice(0, 2).join('\n'),
+        snippetStartLine: 1,
+        snippetEndLine: 2,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -253,7 +303,10 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         startLine: 3,
         endLine: 4,
         contentHash: H1,
-        snippet: 'export function leafFn(){}',
+        snippet: coreLines.slice(2, 4).join('\n'),
+        snippetStartLine: 3,
+        snippetEndLine: 4,
+        snippetTruncated: false,
       },
     ];
     const gEdges: ExtractedEdge[] = [];
@@ -271,7 +324,10 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
           startLine: 1,
           endLine: 5,
           contentHash: H2,
-          snippet: 'export function c(){}',
+          snippet: callerLines.join('\n'),
+          snippetStartLine: 1,
+          snippetEndLine: 5,
+          snippetTruncated: false,
         },
         {
           nodeType: 'function',
@@ -283,7 +339,10 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
           startLine: 1,
           endLine: 4,
           contentHash: H2,
-          snippet: 'export function c(){}',
+          snippet: callerLines.slice(0, 4).join('\n'),
+          snippetStartLine: 1,
+          snippetEndLine: 4,
+          snippetTruncated: false,
         },
       );
       gEdges.push(
@@ -293,6 +352,9 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
           edgeType: 'IMPORTS',
           callSiteLine: null,
           callSiteSnippet: null,
+          callSiteSnippetStartLine: null,
+          callSiteSnippetEndLine: null,
+          callSiteSnippetTruncated: null,
         },
         {
           sourceQualifiedName: qn,
@@ -300,6 +362,9 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
           edgeType: 'CALLS',
           callSiteLine: 2,
           callSiteSnippet: 'hubFn()',
+          callSiteSnippetStartLine: 2,
+          callSiteSnippetEndLine: 2,
+          callSiteSnippetTruncated: true,
         },
       );
       if (i <= 30) {
@@ -309,6 +374,9 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
           edgeType: 'CALLS',
           callSiteLine: 3,
           callSiteSnippet: 'leafFn()',
+          callSiteSnippetStartLine: 3,
+          callSiteSnippetEndLine: 3,
+          callSiteSnippetTruncated: true,
         });
       }
     }
@@ -348,6 +416,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
       now: t0,
     });
     if (pub.outcome !== 'published') throw new Error('Expected published');
+    expect(pub.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     const repoId = pub.repository.id;
 
     const emptyRepo = await ingestionRepo.createOrGetVerifiedEmpty({
@@ -359,6 +428,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
       sizeKb: 1,
       now: t0,
     });
+    expect(emptyRepo.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     const legacyRepo = await ingestionRepo.createOrGetActive({
       githubUrl: 'https://github.com/api-int/legacy',
       owner: 'api-int',
@@ -369,6 +439,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
       initialStatus: 'ready',
       now: t0,
     });
+    expect(legacyRepo.repository.graphProvenanceVersion).toBeNull();
 
     const redisStoreCtor = createRedisRateLimitStore({
       client: redisClient,
@@ -408,6 +479,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(gRes.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(gRes.body);
       const gBody = parseBody(gRes, repositoryGraphViewResponseSchema);
       expect(gBody.nodes).toHaveLength(32);
       const coreFile = gBody.nodes.find((n) => n.qualifiedName === 'file:src/core.ts');
@@ -439,6 +511,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(dRes.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(dRes.body);
       const dBody = parseBody(dRes, nodeDetailResponseSchema);
       expect(dBody.node.snippet).toContain('export function hubFn');
       expect(dBody.children.totalCount).toBe(2);
@@ -450,6 +523,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(d2Res.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(d2Res.body);
       const d2Body = parseBody(d2Res, nodeDetailResponseSchema);
       const allChildren = [...dBody.children.items, ...d2Body.children.items];
       const hubFn = allChildren.find((c) => c.name === 'hubFn');
@@ -465,6 +539,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(eRes.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(eRes.body);
       const eBody = parseBody(eRes, nodeEdgesResponseSchema);
       expect(eBody.items).toHaveLength(5);
       expect(eBody.items[0]?.callSiteSnippet).toBe('hubFn()');
@@ -476,6 +551,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(brRes.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(brRes.body);
       const brBody = parseBody(brRes, blastRadiusResponseSchema);
       expect(brBody.summary.totalImpactedNodes).toBe(31);
       expect(brBody.summary.totalImpactedFiles).toBe(31);
@@ -487,6 +563,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(hubsRes.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(hubsRes.body);
       const hubsBody = parseBody(hubsRes, repositoryHubsResponseSchema);
       expect(hubsBody.totalHubs).toBe(1);
       expect(hubsBody.items[0]?.id).toBe(hubFn.id);
@@ -532,6 +609,7 @@ describe('Fastify Graph API HTTP integration (real PostgreSQL 17 + Redis 7)', ()
         remoteAddress: ipA,
       });
       expect(emptyRes.statusCode).toBe(200);
+      expectNoPublicProvenanceFields(emptyRes.body);
       expect(parseBody(emptyRes, repositoryGraphViewResponseSchema).repository.emptyJsTs).toBe(
         true,
       );

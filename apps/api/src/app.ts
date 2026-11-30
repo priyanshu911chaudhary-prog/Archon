@@ -5,24 +5,26 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod';
+import type { RiskReportAdmissionController } from './ai/risk-report-admission.js';
 import { registerErrorHandlers } from './errors.js';
 import type { GitHubPrecheckClient } from './github/precheck.js';
-import type { IngestionJobEnqueuer } from './queue/enqueuer.js';
-import {
-  buildRateLimitPluginOptions,
-  createInMemoryRateLimitStore,
-  type RateLimitStoreConfig,
-} from './rate-limit.js';
 import {
   DEFAULT_EMBEDDED_GRAPH_QUERY_CONCURRENCY,
   DEFAULT_STANDALONE_GRAPH_QUERY_CONCURRENCY,
   createGraphQueryAdmissionGate,
   type GraphQueryAdmissionGate,
 } from './graph-admission.js';
+import type { IngestionJobEnqueuer } from './queue/enqueuer.js';
+import {
+  buildRateLimitPluginOptions,
+  createInMemoryRateLimitStore,
+  type RateLimitStoreConfig,
+} from './rate-limit.js';
 import { registerGraphRoutes } from './routes/graph.js';
 import { registerHealthRoute } from './routes/health.js';
 import { registerJobsRoute } from './routes/jobs.js';
 import { registerReposRoute } from './routes/repos.js';
+import { registerRiskReportRoute, type RiskReportRouteService } from './routes/risk-report.js';
 import { createGraphQueryService } from './services/graph-query-service.js';
 import { createIngestionService } from './services/ingestion-service.js';
 
@@ -38,6 +40,10 @@ export interface BuildAppDependencies {
   readonly graphQueryMaxResponseBytes?: number;
   readonly graphRateLimitMax?: number;
   readonly graphRateLimitWindowMs?: number;
+  readonly riskReportService?: RiskReportRouteService;
+  readonly riskReportAdmission?: RiskReportAdmissionController;
+  readonly riskReportRateLimitMax?: number;
+  readonly riskReportRateLimitWindowMs?: number;
   readonly checkDbHealth: () => Promise<boolean>;
   readonly checkRedisHealth?: () => Promise<boolean>;
   readonly githubPrecheck: Pick<GitHubPrecheckClient, 'precheckRepository'>;
@@ -120,6 +126,38 @@ export async function buildApp(deps: BuildAppDependencies): Promise<FastifyInsta
     registerJobsRoute(app, {
       ingestionService,
     });
+
+    registerRiskReportRoute(app, {
+      ...(deps.riskReportService !== undefined
+        ? { riskReportService: deps.riskReportService }
+        : {}),
+      ...(deps.riskReportRateLimitMax !== undefined
+        ? { rateLimitMax: deps.riskReportRateLimitMax }
+        : {}),
+      ...(deps.riskReportRateLimitWindowMs !== undefined
+        ? { rateLimitWindowMs: deps.riskReportRateLimitWindowMs }
+        : {}),
+    });
+
+    if (deps.riskReportAdmission !== undefined) {
+      const riskReportAdmission = deps.riskReportAdmission;
+      // Stop admission and abort active AI inference in preClose BEFORE Fastify's server.close()
+      // waits for active HTTP requests, then confirm full admission idle in onClose (covering
+      // disconnected clients whose handlers are still awaiting non-cancellable DB queries).
+      app.addHook('preClose', () => {
+        riskReportAdmission.stop();
+        riskReportAdmission.abortActive();
+        return Promise.resolve();
+      });
+      app.addHook('onClose', async () => {
+        riskReportAdmission.stop();
+        riskReportAdmission.abortActive();
+        const idleResult = await riskReportAdmission.waitForIdle();
+        if (!idleResult.idle) {
+          throw new Error('Risk-report admission did not reach idle during HTTP shutdown.');
+        }
+      });
+    }
 
     if (deps.graphQueryRepository !== undefined) {
       const defaultMaxConcurrent = deps.env.RUN_EMBEDDED_WORKER

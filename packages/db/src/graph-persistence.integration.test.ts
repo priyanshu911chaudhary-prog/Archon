@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { loadEnv, type AnalysisOutput } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, loadEnv, type AnalysisOutput } from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -33,7 +33,18 @@ const SAMPLE_GRAPH_EXTRACTION_STATS: PublicationExtractionStats = {
 };
 
 function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
+  const indexLines = [
+    "import { helper } from './helper.js';",
+    'export function run() {',
+    snippetWithLoneSurrogate ? '  return "\uD800";' : '  return helper();',
+    '}',
+  ];
+  const indexSource = indexLines.join('\n');
+  const runSnippet = indexLines.slice(1, 4).join('\n');
+  const helperSource = 'export function helper() {\n  return 42;\n}';
+
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: [
       {
         nodeType: 'function',
@@ -45,9 +56,10 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
         startLine: 2,
         endLine: 4,
         contentHash: HASH_3,
-        snippet: snippetWithLoneSurrogate
-          ? 'export function run() { return "\uD800"; }'
-          : 'export function run() { return helper(); }',
+        snippet: runSnippet,
+        snippetStartLine: 2,
+        snippetEndLine: 4,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -59,7 +71,10 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
         startLine: 1,
         endLine: 3,
         contentHash: HASH_2,
-        snippet: 'export function helper() { return 42; }',
+        snippet: helperSource,
+        snippetStartLine: 1,
+        snippetEndLine: 3,
+        snippetTruncated: false,
       },
       {
         nodeType: 'file',
@@ -71,8 +86,10 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
         startLine: 1,
         endLine: 4,
         contentHash: HASH_1,
-        snippet:
-          "import { helper } from './helper.js';\nexport function run() { return helper(); }",
+        snippet: indexSource,
+        snippetStartLine: 1,
+        snippetEndLine: 4,
+        snippetTruncated: false,
       },
       {
         nodeType: 'file',
@@ -84,7 +101,10 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
         startLine: 1,
         endLine: 3,
         contentHash: HASH_2,
-        snippet: 'export function helper() { return 42; }',
+        snippet: helperSource,
+        snippetStartLine: 1,
+        snippetEndLine: 3,
+        snippetTruncated: false,
       },
       {
         nodeType: 'folder',
@@ -97,6 +117,9 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
         endLine: null,
         contentHash: null,
         snippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
       },
     ],
     edges: [
@@ -106,13 +129,19 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
         edgeType: 'IMPORTS',
         callSiteLine: null,
         callSiteSnippet: null,
+        callSiteSnippetStartLine: null,
+        callSiteSnippetEndLine: null,
+        callSiteSnippetTruncated: null,
       },
       {
         sourceQualifiedName: 'src/index.ts::fn:run',
         targetQualifiedName: 'src/helper.ts::fn:helper',
         edgeType: 'CALLS',
         callSiteLine: 3,
-        callSiteSnippet: 'helper()',
+        callSiteSnippet: indexSource,
+        callSiteSnippetStartLine: 1,
+        callSiteSnippetEndLine: 4,
+        callSiteSnippetTruncated: false,
       },
     ],
     warnings: [],
@@ -137,10 +166,42 @@ function makeSampleGraph(snippetWithLoneSurrogate = false): AnalysisOutput {
 
 /**
  * Full-parity graph covering all 5 node types (`folder`, `file`, `function`, `class`, `symbol`),
- * nested folder hierarchy, `IMPORTS`, multi-line `CALLS`, and legitimate recursive `CALLS`.
+ * nested folder hierarchy, complete and truncated node snippets, `IMPORTS`, complete multiline
+ * `CALLS`, asymmetric truncated `CALLS`, and legitimate recursive `CALLS`.
  */
 function makeFullParityGraph(): AnalysisOutput {
+  const serviceLines = [
+    "export const DEFAULT_MODE = 'fast';",
+    '',
+    'export class Engine {',
+    '  tick(n: number): number {',
+    '    if (n <= 0) return 0;',
+    '    return this.tick(n - 1);',
+    '  }',
+    '}',
+    '// trailing comment',
+  ];
+  const serviceTruncatedPrefix = `${serviceLines.slice(0, 4).join('\n')}\n`;
+  const engineCompleteSnippet = serviceLines.slice(2, 8).join('\n');
+  const serviceFullWindow = serviceLines.join('\n');
+
+  // 8 content lines + trailing LF -> 9 physical lines (line 9 is empty EOF slot)
+  const indexLines = [
+    "import { Engine } from './core/service.js';",
+    'function boot() {',
+    '  const e = new Engine();',
+    '  e.tick(1);',
+    '  return e.tick(2);',
+    '}',
+    '// post 1',
+    '// post 2',
+  ];
+  const indexCompleteSnippet = `${indexLines.join('\n')}\n`;
+  const bootTruncatedSnippet = indexLines.slice(1, 4).join('\n');
+  const asymCallLine5Snippet = indexLines.slice(3, 7).join('\n'); // lines 4..7 (1 above, 2 below)
+
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: [
       {
         nodeType: 'symbol',
@@ -152,7 +213,10 @@ function makeFullParityGraph(): AnalysisOutput {
         startLine: 1,
         endLine: 1,
         contentHash: HASH_5,
-        snippet: "export const DEFAULT_MODE = 'fast';",
+        snippet: serviceLines[0] ?? '',
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
       },
       {
         nodeType: 'class',
@@ -162,10 +226,12 @@ function makeFullParityGraph(): AnalysisOutput {
         parentQualifiedName: 'file:src/core/service.ts',
         isExported: true,
         startLine: 3,
-        endLine: 9,
+        endLine: 8,
         contentHash: HASH_4,
-        snippet:
-          'export class Engine { tick(n: number): number { return n > 0 ? this.tick(n - 1) : 0; } }',
+        snippet: engineCompleteSnippet,
+        snippetStartLine: 3,
+        snippetEndLine: 8,
+        snippetTruncated: false,
       },
       {
         nodeType: 'function',
@@ -177,7 +243,10 @@ function makeFullParityGraph(): AnalysisOutput {
         startLine: 2,
         endLine: 6,
         contentHash: HASH_3,
-        snippet: 'function boot() { const e = new Engine(); e.tick(1); return e.tick(2); }',
+        snippet: bootTruncatedSnippet,
+        snippetStartLine: 2,
+        snippetEndLine: 4,
+        snippetTruncated: true,
       },
       {
         nodeType: 'file',
@@ -189,7 +258,10 @@ function makeFullParityGraph(): AnalysisOutput {
         startLine: 1,
         endLine: 9,
         contentHash: HASH_2,
-        snippet: "export const DEFAULT_MODE = 'fast';\nexport class Engine {}",
+        snippet: serviceTruncatedPrefix,
+        snippetStartLine: 1,
+        snippetEndLine: 4,
+        snippetTruncated: true,
       },
       {
         nodeType: 'file',
@@ -199,9 +271,12 @@ function makeFullParityGraph(): AnalysisOutput {
         parentQualifiedName: 'folder:src',
         isExported: false,
         startLine: 1,
-        endLine: 6,
+        endLine: 9,
         contentHash: HASH_1,
-        snippet: "import { Engine } from './core/service.js';\nfunction boot() {}",
+        snippet: indexCompleteSnippet,
+        snippetStartLine: 1,
+        snippetEndLine: 8,
+        snippetTruncated: false,
       },
       {
         nodeType: 'folder',
@@ -214,6 +289,9 @@ function makeFullParityGraph(): AnalysisOutput {
         endLine: null,
         contentHash: null,
         snippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
       },
       {
         nodeType: 'folder',
@@ -226,6 +304,9 @@ function makeFullParityGraph(): AnalysisOutput {
         endLine: null,
         contentHash: null,
         snippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
       },
     ],
     edges: [
@@ -235,27 +316,39 @@ function makeFullParityGraph(): AnalysisOutput {
         edgeType: 'IMPORTS',
         callSiteLine: null,
         callSiteSnippet: null,
+        callSiteSnippetStartLine: null,
+        callSiteSnippetEndLine: null,
+        callSiteSnippetTruncated: null,
       },
       {
         sourceQualifiedName: 'src/index.ts::fn:boot',
         targetQualifiedName: 'src/core/service.ts::class:Engine',
         edgeType: 'CALLS',
         callSiteLine: 4,
-        callSiteSnippet: 'e.tick(1)',
+        callSiteSnippet: indexCompleteSnippet,
+        callSiteSnippetStartLine: 1,
+        callSiteSnippetEndLine: 9,
+        callSiteSnippetTruncated: false,
       },
       {
         sourceQualifiedName: 'src/index.ts::fn:boot',
         targetQualifiedName: 'src/core/service.ts::class:Engine',
         edgeType: 'CALLS',
         callSiteLine: 5,
-        callSiteSnippet: 'e.tick(2)',
+        callSiteSnippet: asymCallLine5Snippet,
+        callSiteSnippetStartLine: 4,
+        callSiteSnippetEndLine: 7,
+        callSiteSnippetTruncated: true,
       },
       {
         sourceQualifiedName: 'src/core/service.ts::class:Engine',
         targetQualifiedName: 'src/core/service.ts::class:Engine',
         edgeType: 'CALLS',
         callSiteLine: 6,
-        callSiteSnippet: 'this.tick(n - 1)',
+        callSiteSnippet: serviceFullWindow,
+        callSiteSnippetStartLine: 1,
+        callSiteSnippetEndLine: 9,
+        callSiteSnippetTruncated: false,
       },
     ],
     warnings: [],
@@ -280,6 +373,7 @@ function makeFullParityGraph(): AnalysisOutput {
 
 function makeEmptyGraph(statsOverrides: Partial<AnalysisOutput['stats']> = {}): AnalysisOutput {
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: [],
     edges: [],
     warnings: [],
@@ -409,7 +503,32 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
     await clientB?.close();
     if (adminPool !== undefined) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -499,6 +618,7 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
     expect(published.edgeBatches).toBe(2);
     expect(published.repository.status).toBe('ready');
     expect(published.repository.graphPersistedAt?.getTime()).toBe(t2.getTime());
+    expect(published.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     // Exact extraction + parser counts (2 extraction skips + 1 parser syntax skip = 3; never 99 + 1)
     expect(published.repository.fileCount).toBe(3);
     expect(published.repository.skippedFilesCount).toBe(3);
@@ -518,7 +638,7 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
     expect(persistedNodes).toHaveLength(inputGraph.nodes.length);
     expect(persistedEdges).toHaveLength(inputGraph.edges.length);
 
-    // Exact field-by-field parity for every node & parent relationship
+    // Exact field-by-field parity for every node, parent relationship & provenance triple
     const nodeByQn = new Map(persistedNodes.map((n) => [n.qualifiedName, n]));
     const qnById = new Map(persistedNodes.map((n) => [n.id, n.qualifiedName]));
     for (const expected of inputGraph.nodes) {
@@ -532,6 +652,9 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       expect(actual?.endLine).toBe(expected.endLine);
       expect(actual?.contentHash).toBe(expected.contentHash);
       expect(actual?.snippet).toBe(expected.snippet);
+      expect(actual?.snippetStartLine).toBe(expected.snippetStartLine);
+      expect(actual?.snippetEndLine).toBe(expected.snippetEndLine);
+      expect(actual?.snippetTruncated).toBe(expected.snippetTruncated);
       const actualParentQn =
         actual?.parentNodeId !== null && actual?.parentNodeId !== undefined
           ? (qnById.get(actual.parentNodeId) ?? null)
@@ -539,7 +662,38 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       expect(actualParentQn).toBe(expected.parentQualifiedName);
     }
 
-    // Exact field-by-field parity for every edge, callSiteLine & callSiteSnippet
+    // Independent explicit provenance oracle checks across folder, complete/truncated files & declarations
+    expect(nodeByQn.get('folder:src')).toMatchObject({
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
+    });
+    expect(nodeByQn.get('file:src/core/service.ts')).toMatchObject({
+      startLine: 1,
+      endLine: 9,
+      snippetStartLine: 1,
+      snippetEndLine: 4,
+      snippetTruncated: true,
+    });
+    expect(nodeByQn.get('file:src/index.ts')).toMatchObject({
+      startLine: 1,
+      endLine: 9,
+      snippetStartLine: 1,
+      snippetEndLine: 8,
+      snippetTruncated: false,
+    });
+    expect(nodeByQn.get('src/core/service.ts::class:Engine')).toMatchObject({
+      snippetStartLine: 3,
+      snippetEndLine: 8,
+      snippetTruncated: false,
+    });
+    expect(nodeByQn.get('src/index.ts::fn:boot')).toMatchObject({
+      snippetStartLine: 2,
+      snippetEndLine: 4,
+      snippetTruncated: true,
+    });
+
+    // Exact field-by-field parity for every edge, callSiteLine, snippet & provenance triple
     const actualEdgesNormalized = persistedEdges
       .map((e) => ({
         sourceQualifiedName: qnById.get(e.sourceNodeId),
@@ -547,12 +701,31 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
         edgeType: e.edgeType,
         callSiteLine: e.callSiteLine,
         callSiteSnippet: e.callSiteSnippet,
+        callSiteSnippetStartLine: e.callSiteSnippetStartLine,
+        callSiteSnippetEndLine: e.callSiteSnippetEndLine,
+        callSiteSnippetTruncated: e.callSiteSnippetTruncated,
       }))
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     const expectedEdgesNormalized = [...inputGraph.edges].sort((a, b) =>
       JSON.stringify(a).localeCompare(JSON.stringify(b)),
     );
     expect(actualEdgesNormalized).toEqual(expectedEdgesNormalized);
+
+    expect(actualEdgesNormalized.find((e) => e.edgeType === 'IMPORTS')).toMatchObject({
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
+    });
+    expect(actualEdgesNormalized.find((e) => e.callSiteLine === 4)).toMatchObject({
+      callSiteSnippetStartLine: 1,
+      callSiteSnippetEndLine: 9,
+      callSiteSnippetTruncated: false,
+    });
+    expect(actualEdgesNormalized.find((e) => e.callSiteLine === 5)).toMatchObject({
+      callSiteSnippetStartLine: 4,
+      callSiteSnippetEndLine: 7,
+      callSiteSnippetTruncated: true,
+    });
 
     // Verify lone-surrogate normalization + genuinely-empty vs all-oversized vs all-syntax-invalid vs mixed-source
     const cases: readonly {
@@ -683,13 +856,27 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
         expect(pub.repository.fileCount).toBe(tc.expectedFileCount);
         expect(pub.repository.skippedFilesCount).toBe(tc.expectedSkipped);
         expect(isEmptyJsTsRepository(pub.repository)).toBe(tc.expectedEmptyJsTs);
+        expect(pub.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
         if (tc.name === 'surrogate-norm') {
           const runRows = await clientA.db
             .select()
             .from(nodes)
             .where(eq(nodes.repoId, c.repository.id));
           const runRow = runRows.find((r) => r.qualifiedName === 'src/index.ts::fn:run');
-          expect(runRow?.snippet).toBe('export function run() { return "\uFFFD"; }');
+          expect(runRow?.snippet).toBe('export function run() {\n  return "\uFFFD";\n}');
+          expect(runRow?.snippetStartLine).toBe(2);
+          expect(runRow?.snippetEndLine).toBe(4);
+          expect(runRow?.snippetTruncated).toBe(false);
+
+          const callRows = await clientA.db
+            .select()
+            .from(edges)
+            .where(eq(edges.repoId, c.repository.id));
+          const callRow = callRows.find((e) => e.edgeType === 'CALLS');
+          expect(callRow?.callSiteSnippet).toContain('return "\uFFFD";');
+          expect(callRow?.callSiteSnippetStartLine).toBe(1);
+          expect(callRow?.callSiteSnippetEndLine).toBe(4);
+          expect(callRow?.callSiteSnippetTruncated).toBe(false);
         }
       }
     }
@@ -739,6 +926,7 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       const loaded = await repoA.findJobWithRepository(created.job.id);
       expect(loaded?.repository.status).toBe('building_graph');
       expect(loaded?.repository.graphPersistedAt).toBeNull();
+      expect(loaded?.repository.graphProvenanceVersion).toBeNull();
       expect(loaded?.job.stage).toBe('building_graph');
     };
 
@@ -833,13 +1021,47 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       `);
     }
 
-    // 4. Subsequent retry succeeds cleanly with exact node/edge counts and zero duplicates
+    // 3b. Failure AFTER repositories.status='ready' & graph_provenance_version=1 succeeded (during job finalization)
+    await clientA.pool.query(`
+      CREATE OR REPLACE FUNCTION fail_job_ready_update() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.repo_id = '${created.repository.id}'::uuid AND NEW.stage = 'ready' THEN
+          RAISE EXCEPTION 'Simulated post-repo-ready job update failure' USING ERRCODE = 'P0001';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER trg_fail_job_ready_update
+      BEFORE UPDATE ON ingestion_jobs
+      FOR EACH ROW EXECUTE FUNCTION fail_job_ready_update();
+    `);
+    try {
+      await expect(
+        repoA.publishRepositoryGraph(claimed.ownership, {
+          output: makeSampleGraph(),
+          extractionStats: SAMPLE_GRAPH_EXTRACTION_STATS,
+          batchOptions: { maxNodesPerBatch: 2, maxEdgesPerBatch: 1 },
+        }),
+      ).rejects.toThrow();
+      // Proves the already-executed repository ready marker & graph_provenance_version=1 rolled back atomically
+      await assertZeroPartialGraph();
+    } finally {
+      await clientA.pool.query(`
+        DROP TRIGGER IF EXISTS trg_fail_job_ready_update ON ingestion_jobs;
+        DROP FUNCTION IF EXISTS fail_job_ready_update();
+      `);
+    }
+
+    // 4. Subsequent retry succeeds cleanly with exact node/edge counts, marker=1, and zero duplicates
     const retryPub = await repoA.publishRepositoryGraph(claimed.ownership, {
       output: makeSampleGraph(),
       extractionStats: SAMPLE_GRAPH_EXTRACTION_STATS,
       batchOptions: { maxNodesPerBatch: 2, maxEdgesPerBatch: 1 },
     });
     expect(retryPub.outcome).toBe('published');
+    if (retryPub.outcome === 'published') {
+      expect(retryPub.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    }
     expect(
       await clientA.db.select().from(nodes).where(eq(nodes.repoId, created.repository.id)),
     ).toHaveLength(5);
@@ -960,6 +1182,7 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
         const afterAbort = await repoA.findJobWithRepository(created.job.id);
         expect(afterAbort?.repository.status).toBe('building_graph');
         expect(afterAbort?.repository.graphPersistedAt).toBeNull();
+        expect(afterAbort?.repository.graphProvenanceVersion).toBeNull();
       } finally {
         await safeRollbackAndRelease(holdClient1);
         await Promise.allSettled(
@@ -1009,6 +1232,10 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
         expect(
           await clientA.db.select().from(edges).where(eq(edges.repoId, created.repository.id)),
         ).toEqual([]);
+        const afterTimeout = await repoA.findJobWithRepository(created.job.id);
+        expect(afterTimeout?.repository.status).toBe('building_graph');
+        expect(afterTimeout?.repository.graphPersistedAt).toBeNull();
+        expect(afterTimeout?.repository.graphProvenanceVersion).toBeNull();
         expect((await repoB.reconcilePublishedAttempt(claimed.ownership)).outcome).toBe(
           'still_owned_unpublished',
         );
@@ -1092,6 +1319,8 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       expect(
         await clientA.db.select().from(edges).where(eq(edges.repoId, dupCreated.repository.id)),
       ).toHaveLength(2);
+      const dupLoaded = await repoA.findJobWithRepository(dupCreated.job.id);
+      expect(dupLoaded?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     } finally {
       await safeRollbackAndRelease(dupBlocker);
       await Promise.allSettled([dupPubA, dupPubB].filter((p) => p !== undefined));
@@ -1122,9 +1351,9 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       progressPct: 85,
     });
 
-    // Invalid cyclic graph fails BEFORE opening SQL transaction
+    // Invalid cyclic graph carries valid provenance v1 so it hits PARENT_CYCLE_DETECTED before SQL tx
     const cyclicGraph: AnalysisOutput = {
-      ...makeEmptyGraph(),
+      ...makeEmptyGraph({ folderNodeCount: 2 }),
       nodes: [
         {
           nodeType: 'folder',
@@ -1137,6 +1366,9 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
           endLine: null,
           contentHash: null,
           snippet: null,
+          snippetStartLine: null,
+          snippetEndLine: null,
+          snippetTruncated: null,
         },
         {
           nodeType: 'folder',
@@ -1149,6 +1381,9 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
           endLine: null,
           contentHash: null,
           snippet: null,
+          snippetStartLine: null,
+          snippetEndLine: null,
+          snippetTruncated: null,
         },
       ],
     };
@@ -1161,7 +1396,25 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
           oversizedSupportedFilesCount: 0,
         },
       }),
-    ).rejects.toBeInstanceOf(GraphPersistenceValidationError);
+    ).rejects.toMatchObject({
+      name: 'GraphPersistenceValidationError',
+      reasonCode: 'PARENT_CYCLE_DETECTED',
+    });
+
+    // Missing top-level snippetProvenanceVersion rejected before opening SQL transaction
+    const { snippetProvenanceVersion: _omitProvVer, ...legacySampleGraph } = makeSampleGraph();
+    await expect(
+      repoA.publishRepositoryGraph(claim1.ownership, {
+        output: legacySampleGraph,
+        extractionStats: SAMPLE_GRAPH_EXTRACTION_STATS,
+      }),
+    ).rejects.toMatchObject({
+      name: 'GraphPersistenceValidationError',
+      reasonCode: 'INVALID_SNIPPET_PROVENANCE',
+    });
+    const afterMissingVer = await repoA.findJobWithRepository(created.job.id);
+    expect(afterMissingVer?.repository.status).toBe('building_graph');
+    expect(afterMissingVer?.repository.graphProvenanceVersion).toBeNull();
 
     // Mismatched parser counts vs extraction inventory also fail BEFORE opening SQL tx
     await expect(
@@ -1235,19 +1488,21 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
       expect(['ownership_lost', 'terminal']).toContain(r1.outcome);
       expect(r1.applied).toBe(false);
 
-      // Persisted graph is EXCLUSIVELY gen 2's 7-node full-parity graph (zero rows from gen 1)
+      // Persisted graph is EXCLUSIVELY gen 2's 7-node full-parity graph with provenance v1 (zero rows from gen 1)
       expect(
         await clientA.db.select().from(nodes).where(eq(nodes.repoId, created.repository.id)),
       ).toHaveLength(7);
       expect(
         await clientA.db.select().from(edges).where(eq(edges.repoId, created.repository.id)),
       ).toHaveLength(4);
+      const gen2Loaded = await repoA.findJobWithRepository(created.job.id);
+      expect(gen2Loaded?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     } finally {
       await safeRollbackAndRelease(raceBlocker);
       await Promise.allSettled([gen1Pub, gen2Pub].filter((p) => p !== undefined));
     }
 
-    // Real row-lock serialization: reconcilePublishedAttempt waits on FOR UPDATE while publication commits
+    // Real row-lock serialization: reconcilePublishedAttempt waits on FOR UPDATE while versioned publication commits
     const shaRec = 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3';
     const recCreated = await repoA.createOrGetActive({
       githubUrl: 'https://github.com/gp-c/locked-reconcile',
@@ -1282,7 +1537,7 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
 
       const nowIso = new Date('2026-11-27T16:00:00.000Z').toISOString();
       await txClient.query(
-        `UPDATE repositories SET status = 'ready', graph_persisted_at = $2, updated_at = $2 WHERE id = $1`,
+        `UPDATE repositories SET status = 'ready', graph_persisted_at = $2, graph_provenance_version = 1, updated_at = $2 WHERE id = $1`,
         [recCreated.repository.id, nowIso],
       );
       await txClient.query(
@@ -1300,12 +1555,51 @@ describe('Atomic graph publication (PostgreSQL integration)', () => {
         .from(repositories)
         .where(eq(repositories.id, recCreated.repository.id));
       expect(repoRow[0]?.graphPersistedAt).not.toBeNull();
+      expect(repoRow[0]?.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     } finally {
       await safeRollbackAndRelease(txClient);
       if (reconcilePromise !== undefined) {
         await Promise.allSettled([reconcilePromise]);
       }
     }
+
+    // Historical persisted-ready row with NULL provenance marker MUST reconcile as terminal (never published_by_owner or still_owned_unpublished)
+    const shaHist = 'c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4';
+    const histCreated = await repoA.createOrGetActive({
+      githubUrl: 'https://github.com/gp-c/historical-null-marker',
+      owner: 'gp-c',
+      name: 'historical-null-marker',
+      defaultBranch: 'main',
+      commitSha: shaHist,
+      sizeKb: 10,
+    });
+    const histClaim = await repoA.claimIngestionAttempt({
+      repoId: histCreated.repository.id,
+      jobId: histCreated.job.id,
+      bullmqJobId: histCreated.job.id,
+      commitSha: shaHist,
+      attemptGeneration: 1,
+    });
+    if (histClaim.outcome !== 'claimed') {
+      throw new Error('Expected histClaim');
+    }
+    const histIso = new Date('2026-11-27T16:05:00.000Z').toISOString();
+    await clientA.pool.query(
+      `UPDATE repositories SET status = 'ready', graph_persisted_at = $2, graph_provenance_version = NULL, updated_at = $2 WHERE id = $1`,
+      [histCreated.repository.id, histIso],
+    );
+    await clientA.pool.query(
+      `UPDATE ingestion_jobs SET stage = 'ready', progress_pct = 100, finished_at = $2 WHERE id = $1`,
+      [histCreated.job.id, histIso],
+    );
+    expect(await repoB.reconcilePublishedAttempt(histClaim.ownership)).toEqual({
+      outcome: 'terminal',
+      status: 'ready',
+    });
+    const histAfter = await repoA.findJobWithRepository(histCreated.job.id);
+    expect(histAfter?.repository.status).toBe('ready');
+    expect(histAfter?.repository.graphPersistedAt?.toISOString()).toBe(histIso);
+    expect(histAfter?.repository.graphProvenanceVersion).toBeNull();
 
     // Stale generation 1 reconciling after gen 2 published sees terminal, never published_by_owner
     expect(await repoA.reconcilePublishedAttempt(claim1.ownership)).toEqual({

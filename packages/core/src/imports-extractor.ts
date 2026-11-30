@@ -194,6 +194,9 @@ export function extractImportEdges(options: ExtractImportsOptions): readonly Ext
           edgeType: 'IMPORTS',
           callSiteLine: null,
           callSiteSnippet: null,
+          callSiteSnippetStartLine: null,
+          callSiteSnippetEndLine: null,
+          callSiteSnippetTruncated: null,
         });
       }
     }

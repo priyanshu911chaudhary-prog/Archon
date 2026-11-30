@@ -955,11 +955,49 @@ describe('CALLS extended regression matrix (Batch 4.2b.3 Part B)', () => {
         skipLoadingLibFiles: true,
         maxCallSiteSnippetChars: 0,
       });
+      expect(lfOut.snippetProvenanceVersion).toBe(1);
+      expect(crlfOut.snippetProvenanceVersion).toBe(1);
+      expect(line8Edge?.callSiteSnippetStartLine).toBe(8);
+      expect(line8Edge?.callSiteSnippetEndLine).toBe(8);
+      expect(line8Edge?.callSiteSnippetTruncated).toBe(true);
+      expect(smallLine8?.callSiteSnippetStartLine).toBe(8);
+      expect(smallLine8?.callSiteSnippetEndLine).toBe(8);
+      expect(smallLine8?.callSiteSnippetTruncated).toBe(true);
+
       const zeroCalls = zeroCapOut.edges.filter((e) => e.edgeType === 'CALLS');
       expect(zeroCalls).toHaveLength(4);
       for (const edge of zeroCalls) {
         expect(edge.callSiteSnippet).toBe('');
+        expect(edge.callSiteSnippetStartLine).toBeNull();
+        expect(edge.callSiteSnippetEndLine).toBeNull();
+        expect(edge.callSiteSnippetTruncated).toBe(true);
       }
+
+      // Independent bare-CR and mixed-ending fixtures produce matching physical coordinates & provenance
+      const bareCrDir = await createTempWorkspace({
+        'src/leaf.ts': 'export function leaf(x: number): number { return x; }\r',
+        'src/caller.ts': `${lines.join('\r')}\r`,
+      });
+      const mixedCaller = lines
+        .map((line, i) => `${line}${i % 3 === 0 ? '\r\n' : i % 3 === 1 ? '\r' : '\n'}`)
+        .join('');
+      const mixedDir = await createTempWorkspace({
+        'src/leaf.ts': 'export function leaf(x: number): number { return x; }\n',
+        'src/caller.ts': mixedCaller,
+      });
+      const bareCrOut = await analyzeRepository({ rootDir: bareCrDir, skipLoadingLibFiles: true });
+      const mixedOut = await analyzeRepository({ rootDir: mixedDir, skipLoadingLibFiles: true });
+      expect(bareCrOut.nodes).toEqual(lfOut.nodes);
+      expect(bareCrOut.edges).toEqual(lfOut.edges);
+      expect(mixedOut.nodes).toEqual(lfOut.nodes);
+      expect(mixedOut.edges).toEqual(lfOut.edges);
+
+      // Empty workspace still emits snippetProvenanceVersion: 1
+      const emptyDir = await createTempWorkspace({});
+      const emptyOut = await analyzeRepository({ rootDir: emptyDir, skipLoadingLibFiles: true });
+      expect(emptyOut.snippetProvenanceVersion).toBe(1);
+      expect(emptyOut.nodes).toEqual([]);
+      expect(emptyOut.edges).toEqual([]);
     });
 
     it('rejects negative, fractional, NaN, Infinity, and unsafe-integer maxCallSiteSnippetChars in both analyzeRepository and direct extractCallEdges', async () => {

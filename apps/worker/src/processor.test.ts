@@ -18,7 +18,7 @@ import {
   type TransitionJobStageInput,
   type TransitionJobStageResult,
 } from '@archon/db';
-import type { AnalysisOutput } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, type AnalysisOutput } from '@archon/shared';
 import { UnrecoverableError } from 'bullmq';
 import { describe, expect, it } from 'vitest';
 import { TarballExtractionError } from './extractor/errors.js';
@@ -69,6 +69,7 @@ const SAMPLE_WORKSPACE: ExtractedRepoWorkspace = {
 
 function makeFakeValidatedResult(): ValidatedAnalysisResult {
   const output: AnalysisOutput = {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes: [],
     edges: [],
     warnings: [],
@@ -161,6 +162,7 @@ function makeFakeRepoAndJob(
   return {
     repository: {
       graphPersistedAt: null,
+      graphProvenanceVersion: null,
       id: SAMPLE_JOB_DATA.repoId,
       githubUrl: 'https://github.com/pmndrs/zustand',
       owner: SAMPLE_JOB_DATA.owner,
@@ -307,7 +309,11 @@ function makeFakeRepository(
       return Promise.resolve({
         outcome: 'published',
         applied: true,
-        repository: { ...pair.repository, graphPersistedAt: now },
+        repository: {
+          ...pair.repository,
+          graphPersistedAt: now,
+          graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+        },
         job: { ...pair.job, progressPct: 100 },
         persistedNodeCount: input.output.nodes.length,
         persistedEdgeCount: input.output.edges.length,
@@ -424,10 +430,26 @@ describe('isFinalJobAttempt and classifyIngestionError', () => {
       makeParserIntegrationError('INVALID_RESPONSE', { retryable: false }),
       makeParserIntegrationError('CHILD_INTERNAL_ERROR', { retryable: false }),
       new DbError('DB_VALIDATION_ERROR', 'bad input'),
+      new GraphPersistenceValidationError(
+        'INVALID_SNIPPET_PROVENANCE',
+        'Analysis graph requires snippetProvenanceVersion 1.',
+      ),
     ];
     for (const err of nonRetryable) {
       expect(classifyIngestionError(err).retryable).toBe(false);
     }
+    expect(
+      classifyIngestionError(
+        new GraphPersistenceValidationError(
+          'INVALID_SNIPPET_PROVENANCE',
+          'Analysis graph requires snippetProvenanceVersion 1.',
+        ),
+      ),
+    ).toMatchObject({
+      retryable: false,
+      errorCode: 'GRAPH_VALIDATION_ERROR',
+      errorDetail: 'INVALID_SNIPPET_PROVENANCE',
+    });
 
     const retryable = [
       new TarballExtractionError({ code: 'TARBALL_TIMEOUT', message: 'timed out' }),
@@ -553,6 +575,7 @@ describe('createIngestionJobProcessor', () => {
     ]);
     expect(publications).toHaveLength(1);
     expect(publications[0]?.ownership.attemptGeneration).toBe(2);
+    expect(publications[0]?.input.output.snippetProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
     expect(publications[0]?.input.extractionStats).toEqual({
       supportedFilesCount: SAMPLE_WORKSPACE.stats.supportedFilesCount,
       skippedFilesCount: SAMPLE_WORKSPACE.stats.skippedFilesCount,
@@ -1349,7 +1372,11 @@ describe('createIngestionJobProcessor', () => {
         const pair = makeFakeRepoAndJob('ready', ownership.attemptGeneration);
         return Promise.resolve({
           outcome: 'published_by_owner',
-          repository: { ...pair.repository, graphPersistedAt: new Date() },
+          repository: {
+            ...pair.repository,
+            graphPersistedAt: new Date(),
+            graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+          },
           job: { ...pair.job, progressPct: 100 },
         });
       },
@@ -1421,6 +1448,26 @@ describe('createIngestionJobProcessor', () => {
     });
     await expect(p3b(makeJob({ attemptsMade: 1, opts: { attempts: 2 } }))).resolves.toBeUndefined();
     expect(newerOwnerReconcileRepo.transitions.map((t) => t.input.toStatus)).toEqual([
+      'parsing',
+      'building_graph',
+    ]);
+
+    // 3c. Uncertain publish error reconciled as terminal (e.g. historical marker-NULL ready row) -> exits cleanly without failing DB
+    const terminalReconcileRepo = makeFakeRepository({
+      onPublish: () => Promise.reject(uncertainErr),
+      onReconcile: () => Promise.resolve({ outcome: 'terminal', status: 'ready' }),
+    });
+    const p3c = createIngestionJobProcessor({
+      repository: terminalReconcileRepo.repository,
+      logger: makeFakeLogger().logger,
+      maxSupportedFiles: 500,
+      maxRepoSizeMb: 50,
+      heartbeatIntervalMs: 0,
+      extractRepo: async (_opts, callback) => callback(SAMPLE_WORKSPACE),
+      parserAdapter: makeFakeParserAdapter(),
+    });
+    await expect(p3c(makeJob({ attemptsMade: 1, opts: { attempts: 2 } }))).resolves.toBeUndefined();
+    expect(terminalReconcileRepo.transitions.map((t) => t.input.toStatus)).toEqual([
       'parsing',
       'building_graph',
     ]);

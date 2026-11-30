@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_SYMBOL_SNIPPET_CHARS,
   DEFAULT_MAX_TOTAL_BYTES,
   DEFAULT_MAX_WARNINGS,
+  SNIPPET_PROVENANCE_VERSION,
 } from '@archon/shared';
 import type {
   ParserRunMetrics,
@@ -29,6 +30,7 @@ import type {
 import {
   BENCHMARK_EVENT_PREFIX,
   BENCHMARK_SCHEMA_VERSION,
+  PARENT_BENCHMARK_RECORD_SCHEMA_VERSION,
   BenchmarkError,
   isPlainObject,
   parseBenchmarkJson,
@@ -318,6 +320,12 @@ export async function runMeasuredBenchmarkParent(
         skipLoadingLibFiles: runnerConfig.skipLoadingLibFiles,
       });
 
+      if (runResult.output.snippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION) {
+        throw new BenchmarkError(
+          'Parser returned unexpected snippetProvenanceVersion; expected 1.',
+        );
+      }
+
       const runMetrics: ParserRunMetrics = runResult.metrics;
 
       if (emitEvents) {
@@ -425,7 +433,8 @@ export async function runMeasuredBenchmarkParent(
   const preFinalWriteMaxRssKiB = process.resourceUsage().maxRSS;
 
   const record: ParentBenchmarkRunRecord = {
-    schemaVersion: BENCHMARK_SCHEMA_VERSION,
+    schemaVersion: PARENT_BENCHMARK_RECORD_SCHEMA_VERSION,
+    expectedSnippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     runStatus: overallStatus,
     parentTopology: 'lightweight-parser-only-parent',
     parentRunnerMode,

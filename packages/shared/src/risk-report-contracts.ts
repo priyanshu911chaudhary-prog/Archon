@@ -3,6 +3,9 @@ import {
   DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS,
   DEFAULT_MAX_FILE_SNIPPET_CHARS,
   DEFAULT_MAX_SYMBOL_SNIPPET_CHARS,
+  SNIPPET_PROVENANCE_VERSION,
+  countCallSiteSnippetLineSlots,
+  countNodeSnippetRepresentedLines,
   nodeTypeSchema,
   type NodeType,
 } from './analysis-contracts.js';
@@ -74,6 +77,7 @@ export type RiskReportRiskLevel = (typeof RISK_REPORT_RISK_LEVELS)[number];
 export const RISK_REPORT_INSUFFICIENT_EVIDENCE_REASONS = [
   'NO_IMPACTED_NODES',
   'NO_ELIGIBLE_EVIDENCE',
+  'NO_DEPENDENT_EVIDENCE',
 ] as const;
 export type RiskReportInsufficientEvidenceReason =
   (typeof RISK_REPORT_INSUFFICIENT_EVIDENCE_REASONS)[number];
@@ -114,12 +118,260 @@ const nonNegIntSchema = z
   .int()
   .min(0)
   .refine(Number.isSafeInteger, 'Must be a safe integer.');
+const MAX_PG_INT32 = 2_147_483_647 as const;
+const MAX_CALL_SITE_CONTEXT_RADIUS_LINES = 5 as const;
+
 const posIntSchema = z
   .number()
   .int()
   .min(1)
   .refine(Number.isSafeInteger, 'Must be a safe integer.');
+const pgPosIntSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_PG_INT32)
+  .refine(Number.isSafeInteger, 'Must be a positive 32-bit PostgreSQL integer.');
 const hopSchema = z.number().int().min(MIN_BLAST_RADIUS_MAX_DEPTH).max(MAX_BLAST_RADIUS_MAX_DEPTH);
+
+function hasDisallowedVersionedSnippetChars(snippet: string): boolean {
+  return snippet.includes('\u0000') || snippet.includes('\r');
+}
+
+function validateVersionedNodeCandidateProvenance(
+  c: {
+    readonly nodeType: NodeType;
+    readonly persistedStartLine: number | null;
+    readonly persistedEndLine: number | null;
+    readonly persistedSnippet: string | null;
+    readonly snippetStartLine: number | null;
+    readonly snippetEndLine: number | null;
+    readonly snippetTruncated: boolean | null;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (c.persistedSnippet === null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['persistedSnippet'],
+      message: 'Versioned non-folder node candidate requires a non-null persistedSnippet.',
+    });
+    return;
+  }
+  if (hasDisallowedVersionedSnippetChars(c.persistedSnippet)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['persistedSnippet'],
+      message:
+        'Versioned node persistedSnippet must be LF-normalized without NUL or CR characters.',
+    });
+  }
+  if (c.persistedStartLine === null || c.persistedEndLine === null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['persistedStartLine'],
+      message:
+        'Versioned non-folder node candidate requires non-null persistedStartLine and persistedEndLine.',
+    });
+    return;
+  }
+  if (c.nodeType === 'file' && c.persistedStartLine !== 1) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['persistedStartLine'],
+      message: 'Versioned file node candidate must have persistedStartLine equal to 1.',
+    });
+  }
+  if (c.persistedEndLine < c.persistedStartLine) {
+    return;
+  }
+  if (c.snippetTruncated === null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['snippetTruncated'],
+      message: 'Versioned non-folder node candidate requires explicit boolean snippetTruncated.',
+    });
+    return;
+  }
+
+  if (c.persistedSnippet.length === 0) {
+    if (c.snippetStartLine !== null || c.snippetEndLine !== null) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['snippetStartLine'],
+        message: 'Empty versioned node snippet must have null snippetStartLine and snippetEndLine.',
+      });
+    }
+    if (c.nodeType === 'file' && !c.snippetTruncated && c.persistedEndLine !== 1) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['snippetTruncated'],
+        message: 'Empty untruncated file node candidate must have persistedEndLine equal to 1.',
+      });
+    }
+    return;
+  }
+
+  if (c.snippetStartLine === null || c.snippetEndLine === null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['snippetStartLine'],
+      message:
+        'Non-empty versioned node snippet requires non-null snippetStartLine and snippetEndLine.',
+    });
+    return;
+  }
+  if (c.snippetStartLine !== c.persistedStartLine) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['snippetStartLine'],
+      message: 'Node snippetStartLine must equal persistedStartLine.',
+    });
+  }
+  if (c.snippetEndLine < c.snippetStartLine || c.snippetEndLine > c.persistedEndLine) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['snippetEndLine'],
+      message: 'Node snippetEndLine must fall within [snippetStartLine, persistedEndLine].',
+    });
+    return;
+  }
+
+  const representedLines = countNodeSnippetRepresentedLines(c.persistedSnippet);
+  const rangeLines = c.snippetEndLine - c.snippetStartLine + 1;
+  if (representedLines !== rangeLines) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['snippetEndLine'],
+      message: 'Node snippet represented line count must match [snippetStartLine, snippetEndLine].',
+    });
+  }
+
+  if (c.nodeType === 'file') {
+    const hasTrailingLf = c.persistedSnippet.endsWith('\n');
+    if (!c.snippetTruncated) {
+      const expectedEndLine = hasTrailingLf ? c.snippetEndLine + 1 : c.snippetEndLine;
+      if (c.persistedEndLine !== expectedEndLine) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['snippetEndLine'],
+          message:
+            'Complete file node snippet range does not match persistedEndLine under EOF-slot semantics.',
+        });
+      }
+    } else if (hasTrailingLf && c.snippetEndLine >= c.persistedEndLine) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['snippetEndLine'],
+        message: 'Truncated file node snippet ending with LF must end before persistedEndLine.',
+      });
+    }
+  } else if (!c.snippetTruncated && c.snippetEndLine !== c.persistedEndLine) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['snippetEndLine'],
+      message: 'Complete declaration node snippetEndLine must equal persistedEndLine.',
+    });
+  }
+}
+
+function validateVersionedCallSiteCandidateProvenance(
+  c: {
+    readonly callSiteLine: number;
+    readonly persistedCallSiteSnippet: string;
+    readonly callSiteSnippetStartLine: number | null;
+    readonly callSiteSnippetEndLine: number | null;
+    readonly callSiteSnippetTruncated: boolean | null;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (hasDisallowedVersionedSnippetChars(c.persistedCallSiteSnippet)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['persistedCallSiteSnippet'],
+      message:
+        'Versioned call-site persistedCallSiteSnippet must be LF-normalized without NUL or CR characters.',
+    });
+  }
+  if (c.callSiteSnippetTruncated === null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetTruncated'],
+      message: 'Versioned call-site candidate requires explicit boolean callSiteSnippetTruncated.',
+    });
+    return;
+  }
+
+  if (c.persistedCallSiteSnippet.length === 0) {
+    if (c.callSiteSnippetStartLine !== null || c.callSiteSnippetEndLine !== null) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['callSiteSnippetStartLine'],
+        message:
+          'Empty versioned call-site snippet must have null callSiteSnippetStartLine and callSiteSnippetEndLine.',
+      });
+    }
+    return;
+  }
+
+  if (c.callSiteSnippetStartLine === null || c.callSiteSnippetEndLine === null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetStartLine'],
+      message:
+        'Non-empty versioned call-site snippet requires non-null callSiteSnippetStartLine and callSiteSnippetEndLine.',
+    });
+    return;
+  }
+  if (c.callSiteSnippetEndLine < c.callSiteSnippetStartLine) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetEndLine'],
+      message: 'callSiteSnippetEndLine must be >= callSiteSnippetStartLine.',
+    });
+    return;
+  }
+  if (c.callSiteLine < c.callSiteSnippetStartLine || c.callSiteLine > c.callSiteSnippetEndLine) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteLine'],
+      message: 'callSiteLine must fall within [callSiteSnippetStartLine, callSiteSnippetEndLine].',
+    });
+  }
+  if (c.callSiteLine - c.callSiteSnippetStartLine > MAX_CALL_SITE_CONTEXT_RADIUS_LINES) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetStartLine'],
+      message: `callSiteSnippetStartLine must be within ${String(MAX_CALL_SITE_CONTEXT_RADIUS_LINES)} lines before callSiteLine.`,
+    });
+  }
+  if (c.callSiteSnippetEndLine - c.callSiteLine > MAX_CALL_SITE_CONTEXT_RADIUS_LINES) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetEndLine'],
+      message: `callSiteSnippetEndLine must be within ${String(MAX_CALL_SITE_CONTEXT_RADIUS_LINES)} lines after callSiteLine.`,
+    });
+  }
+  const expectedMinCompleteStart = Math.max(1, c.callSiteLine - MAX_CALL_SITE_CONTEXT_RADIUS_LINES);
+  if (!c.callSiteSnippetTruncated && c.callSiteSnippetStartLine !== expectedMinCompleteStart) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetStartLine'],
+      message: 'Untruncated call-site context window must start at Math.max(1, callSiteLine - 5).',
+    });
+  }
+
+  const slotCount = countCallSiteSnippetLineSlots(c.persistedCallSiteSnippet);
+  const rangeLines = c.callSiteSnippetEndLine - c.callSiteSnippetStartLine + 1;
+  if (slotCount !== rangeLines) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['callSiteSnippetEndLine'],
+      message:
+        'Call-site snippet line slot count must match [callSiteSnippetStartLine, callSiteSnippetEndLine].',
+    });
+  }
+}
 const nonFolderNodeTypeSchema = z.enum(['file', 'function', 'class', 'symbol']);
 
 const qualifiedNameSchema = z
@@ -361,9 +613,12 @@ export const riskReportInternalNodeCandidateSchema = z
     hop: z.number().int().min(0).max(MAX_BLAST_RADIUS_MAX_DEPTH),
     isHub: z.boolean(),
     inDegreeDistinct: nonNegIntSchema,
-    persistedStartLine: posIntSchema.nullable(),
-    persistedEndLine: posIntSchema.nullable(),
+    persistedStartLine: pgPosIntSchema.nullable(),
+    persistedEndLine: pgPosIntSchema.nullable(),
     persistedSnippet: z.string().max(RISK_REPORT_MAX_INTERNAL_NODE_SNIPPET_CHARS).nullable(),
+    snippetStartLine: pgPosIntSchema.nullable(),
+    snippetEndLine: pgPosIntSchema.nullable(),
+    snippetTruncated: z.boolean().nullable(),
   })
   .strict()
   .superRefine((c, ctx) => {
@@ -389,7 +644,28 @@ export const riskReportInternalNodeCandidateSchema = z
           message: 'Folder candidate must have null line range and snippet.',
         });
       }
-    } else if (
+      if (c.snippetStartLine !== null || c.snippetEndLine !== null || c.snippetTruncated !== null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['snippetTruncated'],
+          message: 'Folder candidate must have null snippet provenance fields.',
+        });
+      }
+      return;
+    }
+
+    if (
+      c.nodeType !== 'file' &&
+      c.persistedSnippet !== null &&
+      c.persistedSnippet.length > DEFAULT_MAX_SYMBOL_SNIPPET_CHARS
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['persistedSnippet'],
+        message: `Declaration node persistedSnippet must not exceed ${String(DEFAULT_MAX_SYMBOL_SNIPPET_CHARS)} UTF-16 code units.`,
+      });
+    }
+    if (
       c.persistedStartLine !== null &&
       c.persistedEndLine !== null &&
       c.persistedEndLine < c.persistedStartLine
@@ -400,11 +676,20 @@ export const riskReportInternalNodeCandidateSchema = z
         message: 'persistedEndLine must be >= persistedStartLine.',
       });
     }
+
+    const hasAnyProvenance =
+      c.snippetStartLine !== null || c.snippetEndLine !== null || c.snippetTruncated !== null;
+    if (hasAnyProvenance) {
+      validateVersionedNodeCandidateProvenance(c, ctx);
+    }
   });
 
 /**
- * Call-site candidate preserves the persisted `callSiteLine` anchor and bounded snippet
- * WITHOUT fabricating a snippet window start/end line range before provenance verification.
+ * Call-site candidate preserves the persisted `callSiteLine` anchor, raw persisted snippet,
+ * and persisted extraction-time provenance window (`callSiteSnippetStartLine`,
+ * `callSiteSnippetEndLine`, `callSiteSnippetTruncated`). Complete authoritative source-file
+ * upper bounds are not present in this internal bundle and remain enforced during atomic
+ * graph publication.
  */
 export const riskReportInternalCallSiteCandidateSchema = z
   .object({
@@ -415,10 +700,22 @@ export const riskReportInternalCallSiteCandidateSchema = z
     sourceQualifiedName: qualifiedNameSchema,
     targetQualifiedName: qualifiedNameSchema,
     filePath: z.string().min(1).max(RISK_REPORT_MAX_FILE_PATH_CHARS),
-    callSiteLine: posIntSchema,
+    callSiteLine: pgPosIntSchema,
     persistedCallSiteSnippet: z.string().max(RISK_REPORT_MAX_INTERNAL_CALL_SITE_SNIPPET_CHARS),
+    callSiteSnippetStartLine: pgPosIntSchema.nullable(),
+    callSiteSnippetEndLine: pgPosIntSchema.nullable(),
+    callSiteSnippetTruncated: z.boolean().nullable(),
   })
-  .strict();
+  .strict()
+  .superRefine((c, ctx) => {
+    const hasAnyProvenance =
+      c.callSiteSnippetStartLine !== null ||
+      c.callSiteSnippetEndLine !== null ||
+      c.callSiteSnippetTruncated !== null;
+    if (hasAnyProvenance) {
+      validateVersionedCallSiteCandidateProvenance(c, ctx);
+    }
+  });
 
 export const riskReportInternalCandidateEvidenceSchema = z.discriminatedUnion('kind', [
   riskReportInternalNodeCandidateSchema,
@@ -427,6 +724,7 @@ export const riskReportInternalCandidateEvidenceSchema = z.discriminatedUnion('k
 
 export const riskReportInternalEvidenceBundleSchema = z
   .object({
+    graphProvenanceVersion: z.union([z.literal(SNIPPET_PROVENANCE_VERSION), z.null()]),
     repository: riskReportRepositoryFactSchema,
     target: riskReportTargetFactSchema,
     blastRadius: riskReportBlastRadiusFactSchema,
@@ -450,6 +748,45 @@ export const riskReportInternalEvidenceBundleSchema = z
       });
     }
 
+    const isVersionedBundle = bundle.graphProvenanceVersion === SNIPPET_PROVENANCE_VERSION;
+
+    const checkNodeBundleProvenance = (
+      node: z.infer<typeof riskReportInternalNodeCandidateSchema>,
+      pathPrefix: readonly (string | number)[],
+    ): void => {
+      const hasAnyProv =
+        node.snippetStartLine !== null ||
+        node.snippetEndLine !== null ||
+        node.snippetTruncated !== null;
+      if (!isVersionedBundle) {
+        if (hasAnyProv) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [...pathPrefix, 'snippetTruncated'],
+            message:
+              'Historical graphProvenanceVersion=null bundle must not carry non-null node snippet provenance.',
+          });
+        }
+      } else if (node.nodeType !== 'folder') {
+        if (node.persistedSnippet === null) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [...pathPrefix, 'persistedSnippet'],
+            message:
+              'Versioned graphProvenanceVersion=1 bundle requires non-null persistedSnippet on every non-folder node candidate.',
+          });
+        }
+        if (node.snippetTruncated === null) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [...pathPrefix, 'snippetTruncated'],
+            message:
+              'Versioned graphProvenanceVersion=1 bundle requires explicit snippet provenance on every non-folder node candidate.',
+          });
+        }
+      }
+    };
+
     if (bundle.targetCandidate !== null) {
       const tc = bundle.targetCandidate;
       if (tc.role !== 'target') {
@@ -472,6 +809,7 @@ export const riskReportInternalEvidenceBundleSchema = z
           message: 'targetCandidate identity metadata must match authoritative target.',
         });
       }
+      checkNodeBundleProvenance(tc, ['targetCandidate']);
     }
 
     const seenImpactedIds = new Set<string>();
@@ -500,6 +838,7 @@ export const riskReportInternalEvidenceBundleSchema = z
         });
       }
       seenImpactedIds.add(item.nodeId);
+      checkNodeBundleProvenance(item, ['impactedNodeCandidates', i]);
     }
 
     const seenEdgeIds = new Set<string>();
@@ -514,6 +853,28 @@ export const riskReportInternalEvidenceBundleSchema = z
         });
       }
       seenEdgeIds.add(item.edgeId);
+
+      const hasAnyCallProv =
+        item.callSiteSnippetStartLine !== null ||
+        item.callSiteSnippetEndLine !== null ||
+        item.callSiteSnippetTruncated !== null;
+      if (!isVersionedBundle) {
+        if (hasAnyCallProv) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['callSiteCandidates', i, 'callSiteSnippetTruncated'],
+            message:
+              'Historical graphProvenanceVersion=null bundle must not carry non-null call-site provenance.',
+          });
+        }
+      } else if (item.callSiteSnippetTruncated === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['callSiteCandidates', i, 'callSiteSnippetTruncated'],
+          message:
+            'Versioned graphProvenanceVersion=1 bundle requires explicit call-site provenance on every call-site candidate.',
+        });
+      }
     }
 
     const expectedSelected = Math.min(
@@ -1187,9 +1548,11 @@ export const riskReportAnalysisSchema = z.discriminatedUnion('status', [
 
 /**
  * Validated public risk-report response.
- * Insufficient-evidence reason precedence:
- * 1. `NO_IMPACTED_NODES`: `totalImpactedNodes === 0` (takes precedence even if catalog is empty).
+ * Status & insufficient-evidence reason precedence:
+ * 1. `NO_IMPACTED_NODES`: `totalImpactedNodes === 0` (takes precedence even if catalog is empty or target-only).
  * 2. `NO_ELIGIBLE_EVIDENCE`: `totalImpactedNodes > 0 && evidenceCatalog.length === 0`.
+ * 3. `NO_DEPENDENT_EVIDENCE`: `totalImpactedNodes > 0 && evidenceCatalog` contains target evidence only (no `impacted_node` or `call_site`).
+ * 4. `generated` / `degraded`: `totalImpactedNodes > 0` and at least one dependent (`impacted_node` or `call_site`) catalog item.
  */
 export const riskReportResponseSchema = z
   .object({
@@ -1215,6 +1578,9 @@ export const riskReportResponseSchema = z
 
     const totalImpacted = resp.deterministic.blastRadius.summary.totalImpactedNodes;
     const catalogLen = resp.deterministic.evidenceCatalog.length;
+    const hasDependentEvidence = resp.deterministic.evidenceCatalog.some(
+      (entry) => entry.kind === 'call_site' || entry.role === 'impacted_node',
+    );
 
     if (resp.analysis.status === 'generated') {
       if (totalImpacted === 0) {
@@ -1229,6 +1595,13 @@ export const riskReportResponseSchema = z
           code: 'custom',
           path: ['deterministic', 'evidenceCatalog'],
           message: 'Generated risk report requires non-empty evidenceCatalog.',
+        });
+      } else if (!hasDependentEvidence) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['deterministic', 'evidenceCatalog'],
+          message:
+            'Generated risk report requires at least one dependent evidence item (impacted_node or call_site).',
         });
       }
       if (resp.citations.length === 0) {
@@ -1270,6 +1643,31 @@ export const riskReportResponseSchema = z
           });
         }
       }
+      if (resp.analysis.reasonCode === 'NO_DEPENDENT_EVIDENCE') {
+        if (totalImpacted === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['analysis', 'reasonCode'],
+            message:
+              'NO_IMPACTED_NODES takes precedence over NO_DEPENDENT_EVIDENCE when totalImpactedNodes is 0.',
+          });
+        }
+        if (catalogLen === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['analysis', 'reasonCode'],
+            message:
+              'NO_ELIGIBLE_EVIDENCE takes precedence over NO_DEPENDENT_EVIDENCE when evidenceCatalog is empty.',
+          });
+        } else if (hasDependentEvidence) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['analysis', 'reasonCode'],
+            message:
+              'NO_DEPENDENT_EVIDENCE is only permitted when evidenceCatalog contains target evidence only (no impacted_node or call_site items).',
+          });
+        }
+      }
     } else {
       if (resp.citations.length > 0) {
         ctx.addIssue({
@@ -1290,6 +1688,13 @@ export const riskReportResponseSchema = z
           code: 'custom',
           path: ['analysis', 'status'],
           message: 'Degraded analysis is not permitted when evidenceCatalog is empty.',
+        });
+      } else if (!hasDependentEvidence) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['analysis', 'status'],
+          message:
+            'Degraded analysis requires at least one dependent evidence item (impacted_node or call_site).',
         });
       }
     }

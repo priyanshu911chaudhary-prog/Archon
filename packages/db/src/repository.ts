@@ -1,4 +1,4 @@
-import type { AnalysisOutput } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, type AnalysisOutput } from '@archon/shared';
 import {
   and,
   asc,
@@ -1004,6 +1004,9 @@ export function createIngestionRepository(db: ArchonDatabase): IngestionReposito
       const effectiveExpiresAt = computeExpiresAt(recoveryTime, params.ttlDays, effectiveIsSample);
       const nextStatus: 'queued' | 'ready' = params.verifiedEmptyGraph ? 'ready' : 'queued';
       const nextGraphPersistedAt = params.verifiedEmptyGraph ? recoveryTime : null;
+      const nextGraphProvenanceVersion = params.verifiedEmptyGraph
+        ? SNIPPET_PROVENANCE_VERSION
+        : null;
 
       const insertedRepos = await tx
         .insert(repositories)
@@ -1019,6 +1022,7 @@ export function createIngestionRepository(db: ArchonDatabase): IngestionReposito
           skippedFilesCount: 0,
           sizeKb: params.sizeKb,
           graphPersistedAt: nextGraphPersistedAt,
+          graphProvenanceVersion: nextGraphProvenanceVersion,
           expiresAt: effectiveExpiresAt,
           createdAt: recoveryTime,
           updatedAt: recoveryTime,
@@ -1126,6 +1130,9 @@ export function createIngestionRepository(db: ArchonDatabase): IngestionReposito
           const expiresAt = computeExpiresAt(createTime, params.ttlDays, effectiveIsSample);
           const isImmediateReady = params.verifiedEmptyGraph || params.initialStatus === 'ready';
           const graphPersistedAt = params.verifiedEmptyGraph ? createTime : null;
+          const graphProvenanceVersion = params.verifiedEmptyGraph
+            ? SNIPPET_PROVENANCE_VERSION
+            : null;
 
           const insertedRepos = await tx
             .insert(repositories)
@@ -1141,6 +1148,7 @@ export function createIngestionRepository(db: ArchonDatabase): IngestionReposito
               skippedFilesCount: 0,
               sizeKb: params.sizeKb,
               graphPersistedAt,
+              graphProvenanceVersion,
               expiresAt,
               createdAt: createTime,
               updatedAt: createTime,
@@ -1535,6 +1543,7 @@ export function createIngestionRepository(db: ArchonDatabase): IngestionReposito
           .set({
             status: 'ready',
             graphPersistedAt: publishTime,
+            graphProvenanceVersion: plan.graphProvenanceVersion,
             fileCount: nextFileCount,
             skippedFilesCount: nextSkippedFilesCount,
             updatedAt: publishTime,
@@ -1630,6 +1639,7 @@ export function createIngestionRepository(db: ArchonDatabase): IngestionReposito
       }
       if (
         isPersistedReadyRepository(repository) &&
+        repository.graphProvenanceVersion === SNIPPET_PROVENANCE_VERSION &&
         job.stage === 'ready' &&
         job.progressPct === 100 &&
         job.attemptGeneration === ownership.attemptGeneration

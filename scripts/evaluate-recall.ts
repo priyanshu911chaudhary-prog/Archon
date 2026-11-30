@@ -11,6 +11,7 @@ import {
   type AnalysisInput,
   type AnalysisStats,
 } from '@archon/core';
+import { SNIPPET_PROVENANCE_VERSION, type SnippetProvenanceVersion } from '@archon/shared';
 import {
   EvaluationError,
   FROZEN_EVAL_REPOS,
@@ -85,8 +86,11 @@ export interface RecordedAnalysisOptions {
   readonly maxCallSiteSnippetChars: number;
 }
 
+export const LEGACY_EVAL_RUN_RECORD_SCHEMA_VERSION = 1 as const;
+export const EVAL_RUN_RECORD_SCHEMA_VERSION = 2 as const;
+
 export interface SingleRepoRunRecord {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly repoId: FrozenRepoId;
   readonly manifestRelativePath: string;
   readonly manifestSha256: string;
@@ -111,16 +115,21 @@ export interface MultiRunRepositorySummary {
   readonly commitSha: string;
   readonly runCount: number;
   readonly deterministicAcrossRuns: boolean;
+  readonly snippetProvenanceVersion: SnippetProvenanceVersion | null;
+  readonly fullGraphDeterministicAcrossRuns: boolean | null;
   readonly graphDigest: string;
+  readonly fullGraphDigest: string | null;
   readonly durationsMs: readonly number[];
   readonly medianDurationMs: number;
   readonly representativeRun: SingleRepoRunRecord;
 }
 
 export interface AggregatedEvaluationReport {
+  readonly schemaVersion: 1 | 2;
   readonly reportMode: EvaluationReportMode;
   readonly generatedAtIso: string;
   readonly recallTargetThreshold: number;
+  readonly snippetProvenanceVersion: SnippetProvenanceVersion | null;
   readonly analysisOptions: RecordedAnalysisOptions;
   readonly environment: RuntimeEnvironmentMetadata;
   readonly repositories: readonly MultiRunRepositorySummary[];
@@ -217,16 +226,17 @@ export async function runSingleRepositoryEvaluation(options: {
   const postMem = process.memoryUsage();
   const maxRssKiB = process.resourceUsage().maxRSS;
 
-  // Step 4: Validate graph integrity and compute exact metrics
+  // Step 4: Validate current provenance-v1 graph integrity and compute exact metrics
   const score = scoreRepositoryAnalysis({
     manifest,
     output,
     wrapperExtensionCalls: spec.wrapperExtensionCalls,
     maxCallSiteSnippetChars,
+    provenanceMode: 'require-v1',
   });
 
   return {
-    schemaVersion: 1,
+    schemaVersion: EVAL_RUN_RECORD_SCHEMA_VERSION,
     repoId: spec.id,
     manifestRelativePath: spec.manifestRelativePath,
     manifestSha256: actualSha256,
@@ -497,9 +507,13 @@ export function parseAndValidateRunRecord(raw: unknown, label: string): SingleRe
   if (!isRecord(raw)) {
     throw new EvaluationError(`${label} must be a JSON object.`);
   }
-  if (raw.schemaVersion !== 1) {
-    throw new EvaluationError(`${label}.schemaVersion must be 1.`);
+  if (
+    raw.schemaVersion !== LEGACY_EVAL_RUN_RECORD_SCHEMA_VERSION &&
+    raw.schemaVersion !== EVAL_RUN_RECORD_SCHEMA_VERSION
+  ) {
+    throw new EvaluationError(`${label}.schemaVersion must be 1 or 2.`);
   }
+  const schemaVersion: 1 | 2 = raw.schemaVersion;
 
   const repoIdRaw = readNonEmptyStr(raw, 'repoId', label);
   if (!isFrozenRepoId(repoIdRaw)) {
@@ -811,8 +825,38 @@ export function parseAndValidateRunRecord(raw: unknown, label: string): SingleRe
     throw new EvaluationError(`${scoreCtx}.graphDigest must be a 64-char lowercase hex SHA-256.`);
   }
 
+  let snippetProvenanceVersion: SnippetProvenanceVersion | null;
+  let fullGraphDigest: string | null;
+  if (schemaVersion === LEGACY_EVAL_RUN_RECORD_SCHEMA_VERSION) {
+    const rawProv = raw.score.snippetProvenanceVersion;
+    const rawFull = raw.score.fullGraphDigest;
+    const bothAbsent = rawProv === undefined && rawFull === undefined;
+    const bothNull = rawProv === null && rawFull === null;
+    if (!bothAbsent && !bothNull) {
+      throw new EvaluationError(
+        `${scoreCtx} legacy schemaVersion=1 record cannot carry non-null or partial provenance metadata.`,
+      );
+    }
+    snippetProvenanceVersion = null;
+    fullGraphDigest = null;
+  } else {
+    if (raw.score.snippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION) {
+      throw new EvaluationError(
+        `${scoreCtx}.snippetProvenanceVersion must be ${String(SNIPPET_PROVENANCE_VERSION)} for schemaVersion=2.`,
+      );
+    }
+    const parsedFullDigest = readNonEmptyStr(raw.score, 'fullGraphDigest', scoreCtx);
+    if (!HEX_64_RE.test(parsedFullDigest)) {
+      throw new EvaluationError(
+        `${scoreCtx}.fullGraphDigest must be a 64-char lowercase hex SHA-256.`,
+      );
+    }
+    snippetProvenanceVersion = SNIPPET_PROVENANCE_VERSION;
+    fullGraphDigest = parsedFullDigest;
+  }
+
   return {
-    schemaVersion: 1,
+    schemaVersion,
     repoId: repoIdRaw,
     manifestRelativePath,
     manifestSha256,
@@ -848,6 +892,8 @@ export function parseAndValidateRunRecord(raw: unknown, label: string): SingleRe
         violations: [],
       },
       graphDigest,
+      snippetProvenanceVersion,
+      fullGraphDigest,
     },
   };
 }
@@ -883,11 +929,21 @@ export function buildAggregatedReport(
 
   const referenceOptions = referenceRun.analysisOptions;
   const referenceEnv = referenceRun.environment;
+  const referenceSchemaVersion = referenceRun.schemaVersion;
+  const referenceProvenanceVersion = referenceRun.score.snippetProvenanceVersion;
 
   for (let i = 0; i < validatedRuns.length; i += 1) {
     const run = validatedRuns[i];
     if (run === undefined) {
       continue;
+    }
+    if (
+      run.schemaVersion !== referenceSchemaVersion ||
+      run.score.snippetProvenanceVersion !== referenceProvenanceVersion
+    ) {
+      throw new EvaluationError(
+        `Cannot mix incompatible run artifact versions or provenance versions across runs (runs[${String(i)}] has schemaVersion=${String(run.schemaVersion)}, snippetProvenanceVersion=${String(run.score.snippetProvenanceVersion)}; runs[0] has schemaVersion=${String(referenceSchemaVersion)}, snippetProvenanceVersion=${String(referenceProvenanceVersion)}).`,
+      );
     }
     if (mode === 'baseline' && run.analysisOptions.skipLoadingLibFiles) {
       throw new EvaluationError(
@@ -950,6 +1006,8 @@ export function buildAggregatedReport(
     }
 
     const firstDigest = firstRun.score.graphDigest;
+    const firstFullDigest = firstRun.score.fullGraphDigest;
+    const firstProvenanceVersion = firstRun.score.snippetProvenanceVersion;
     const firstScoreSerialized = JSON.stringify(firstRun.score);
     for (let i = 1; i < repoRuns.length; i += 1) {
       const nextRun = repoRuns[i];
@@ -959,6 +1017,16 @@ export function buildAggregatedReport(
       if (nextRun.score.graphDigest !== firstDigest) {
         throw new EvaluationError(
           `Non-deterministic graphDigest detected across fresh-process runs for "${repoId}".`,
+        );
+      }
+      if (nextRun.score.snippetProvenanceVersion !== firstProvenanceVersion) {
+        throw new EvaluationError(
+          `Mixed snippetProvenanceVersion detected across fresh-process runs for "${repoId}".`,
+        );
+      }
+      if (firstFullDigest !== null && nextRun.score.fullGraphDigest !== firstFullDigest) {
+        throw new EvaluationError(
+          `Non-deterministic fullGraphDigest detected across fresh-process runs for "${repoId}".`,
         );
       }
       if (JSON.stringify(nextRun.score) !== firstScoreSerialized) {
@@ -975,7 +1043,10 @@ export function buildAggregatedReport(
       commitSha: firstRun.score.commitSha,
       runCount: repoRuns.length,
       deterministicAcrossRuns: true,
+      snippetProvenanceVersion: firstProvenanceVersion,
+      fullGraphDeterministicAcrossRuns: firstFullDigest !== null ? true : null,
       graphDigest: firstDigest,
+      fullGraphDigest: firstFullDigest,
       durationsMs,
       medianDurationMs: Number(computeMedian(durationsMs).toFixed(2)),
       representativeRun: firstRun,
@@ -986,9 +1057,11 @@ export function buildAggregatedReport(
   const aggregate = aggregateRepositoryScores(summaries.map((s) => s.representativeRun.score));
 
   return {
+    schemaVersion: referenceSchemaVersion,
     reportMode: mode,
     generatedAtIso: new Date().toISOString(),
     recallTargetThreshold: RECALL_TARGET_THRESHOLD,
+    snippetProvenanceVersion: referenceProvenanceVersion,
     analysisOptions: referenceOptions,
     environment: referenceEnv,
     repositories: summaries,
@@ -1094,7 +1167,10 @@ export function formatMarkdownReport(report: AggregatedEvaluationReport): string
     const r = repo.representativeRun;
     lines.push(`### ${repo.repository} (\`${repo.commitSha}\`)`);
     lines.push(
-      `- Runs: ${String(repo.runCount)} fresh processes | Deterministic digest: \`${repo.graphDigest}\` (${repo.deterministicAcrossRuns ? 'MATCH' : 'MISMATCH'})`,
+      `- Runs: ${String(repo.runCount)} fresh processes | Deterministic historical digest: \`${repo.graphDigest}\` (${repo.deterministicAcrossRuns ? 'MATCH' : 'MISMATCH'})`,
+    );
+    lines.push(
+      `- Provenance: \`${repo.snippetProvenanceVersion === null ? 'legacy (unversioned)' : `v${String(repo.snippetProvenanceVersion)}`}\` | Full graph digest: ${repo.fullGraphDigest === null ? '`N/A` (legacy)' : `\`${repo.fullGraphDigest}\` (${repo.fullGraphDeterministicAcrossRuns === true ? 'MATCH' : 'MISMATCH'})`}`,
     );
     lines.push(
       `- Timing: median ${String(repo.medianDurationMs)} ms (runs: ${repo.durationsMs.map((d) => `${String(d)} ms`).join(', ')})`,
@@ -1233,7 +1309,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     process.stdout.write(
-      `[eval] ${record.score.repository} (${record.analysisOptions.skipLoadingLibFiles ? 'no-lib' : 'with-lib'}) | IMPORTS R=${formatPercent(record.score.imports.recall)} P=${formatPercent(record.score.imports.precision)} | Primary CALLS R=${formatPercent(record.score.primaryCalls.recall)} P=${formatPercent(record.score.primaryCalls.precision)} | Broader CALLS R=${formatPercent(record.score.broaderCalls.recall)} | ${String(record.analysisDurationMs)} ms | digest=${record.score.graphDigest.slice(0, 12)}\n`,
+      `[eval] ${record.score.repository} (${record.analysisOptions.skipLoadingLibFiles ? 'no-lib' : 'with-lib'}) | IMPORTS R=${formatPercent(record.score.imports.recall)} P=${formatPercent(record.score.imports.precision)} | Primary CALLS R=${formatPercent(record.score.primaryCalls.recall)} P=${formatPercent(record.score.primaryCalls.precision)} | Broader CALLS R=${formatPercent(record.score.broaderCalls.recall)} | ${String(record.analysisDurationMs)} ms | hist=${record.score.graphDigest.slice(0, 12)} | full=${record.score.fullGraphDigest?.slice(0, 12) ?? 'NONE'}\n`,
     );
     return;
   }

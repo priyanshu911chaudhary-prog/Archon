@@ -15,6 +15,13 @@
       "when": 1795776362313,
       "tag": "0001_faithful_molly_hayes",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795876405757,
+      "tag": "0002_lyrical_weapon_omega",
+      "breakpoints": true
     }
   ]
 }
