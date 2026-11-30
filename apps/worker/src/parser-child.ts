@@ -13,9 +13,9 @@ import {
   parseParserIpcRequest,
   validateAnalysisGraph,
   type CoreAnalysisErrorCode,
-  type ParserIpcErrorResponseV1,
-  type ParserIpcRequestV1,
-  type ParserIpcResponseV1,
+  type ParserIpcErrorResponseV2,
+  type ParserIpcRequestV2,
+  type ParserIpcResponseV2,
 } from '@archon/shared';
 
 export interface ParserChildIpcChannel {
@@ -24,12 +24,12 @@ export interface ParserChildIpcChannel {
    * Sends one JSON IPC payload. Returning `false` signals kernel buffer backpressure,
    * NOT failure; transmission completion is determined exclusively by `callback`.
    */
-  readonly send: (message: ParserIpcResponseV1, callback: (error: Error | null) => void) => boolean;
+  readonly send: (message: ParserIpcResponseV2, callback: (error: Error | null) => void) => boolean;
 }
 
 export interface ParserChildControllerOptions {
   readonly ipc: ParserChildIpcChannel;
-  readonly analyze: (request: ParserIpcRequestV1) => Promise<ParserIpcResponseV1>;
+  readonly analyze: (request: ParserIpcRequestV2) => Promise<ParserIpcResponseV2>;
   readonly exit: (code: number) => void;
 }
 
@@ -42,8 +42,8 @@ type ChildLifecyclePhase = 'IDLE' | 'RUNNING' | 'COMMITTING' | 'DONE';
 
 function buildSafeErrorResponse(
   requestId: string | null,
-  error: ParserIpcErrorResponseV1['error'],
-): ParserIpcErrorResponseV1 {
+  error: ParserIpcErrorResponseV2['error'],
+): ParserIpcErrorResponseV2 {
   return {
     protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
     type: 'ANALYZE_ERROR',
@@ -60,8 +60,8 @@ function buildSafeErrorResponse(
  * - Subprocess isolation provides fault/resource isolation, not a complete OS security sandbox.
  */
 export async function executeValidatedRequest(
-  request: ParserIpcRequestV1,
-): Promise<ParserIpcResponseV1> {
+  request: ParserIpcRequestV2,
+): Promise<ParserIpcResponseV2> {
   const baselineMem = process.memoryUsage();
   const startTime = performance.now();
 
@@ -91,6 +91,7 @@ export async function executeValidatedRequest(
       maxSymbolSnippetChars: request.input.maxSymbolSnippetChars,
       maxCallSiteSnippetChars: request.input.maxCallSiteSnippetChars,
       maxWarnings: request.input.maxWarnings,
+      requireSnippetProvenance: true,
     });
 
     if (!graphCheck.valid) {
@@ -162,7 +163,7 @@ export function createParserChildController(
   };
 
   const commitTerminalResponse = (
-    response: ParserIpcResponseV1,
+    response: ParserIpcResponseV2,
     cleanFlushExitCode: number,
   ): void => {
     phase = 'COMMITTING';

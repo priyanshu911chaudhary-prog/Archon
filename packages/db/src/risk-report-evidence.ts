@@ -4,11 +4,13 @@ import {
   DEFAULT_MAX_SYMBOL_SNIPPET_CHARS,
   RISK_REPORT_MAX_CALL_SITE_CANDIDATES,
   RISK_REPORT_MAX_IMPACTED_NODE_CANDIDATES,
+  SNIPPET_PROVENANCE_VERSION,
   riskReportInternalEvidenceBundleSchema,
   type BlastRadiusResponse,
   type RiskReportInternalCallSiteCandidate,
   type RiskReportInternalEvidenceBundle,
   type RiskReportInternalNodeCandidate,
+  type SnippetProvenanceVersion,
 } from '@archon/shared';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import {
@@ -58,6 +60,8 @@ const MAX_FILE_SNIPPET_UTF8_BYTES = DEFAULT_MAX_FILE_SNIPPET_CHARS * 3;
 const MAX_SYMBOL_SNIPPET_UTF8_BYTES = DEFAULT_MAX_SYMBOL_SNIPPET_CHARS * 3;
 const MAX_CALL_SITE_SNIPPET_UTF8_BYTES = DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS * 3;
 const CALL_SITE_PROBE_LIMIT = RISK_REPORT_MAX_CALL_SITE_CANDIDATES + 1;
+const MIN_PG_INT32 = -2_147_483_648 as const;
+const MAX_PG_INT32 = 2_147_483_647 as const;
 
 interface SelectedCallSiteTuple {
   readonly ordinal: number;
@@ -121,6 +125,66 @@ function readNullableString(row: Record<string, unknown>, col: string): string |
   throw new GraphQueryError(
     'GRAPH_CONTAINMENT_INVALID',
     'Persisted call-site evidence row has invalid snippet metadata.',
+  );
+}
+
+function readNullablePgInt32(row: Record<string, unknown>, col: string): number | null {
+  if (!(col in row)) {
+    throw new GraphQueryError(
+      'GRAPH_CONTAINMENT_INVALID',
+      'Persisted call-site evidence row is missing expected integer provenance metadata.',
+    );
+  }
+  const val = row[col];
+  if (val === null) {
+    return null;
+  }
+  if (
+    typeof val === 'number' &&
+    Number.isSafeInteger(val) &&
+    val >= MIN_PG_INT32 &&
+    val <= MAX_PG_INT32
+  ) {
+    return val;
+  }
+  throw new GraphQueryError(
+    'GRAPH_CONTAINMENT_INVALID',
+    'Persisted call-site evidence row has invalid integer provenance metadata.',
+  );
+}
+
+function readNullableBool(row: Record<string, unknown>, col: string): boolean | null {
+  if (!(col in row)) {
+    throw new GraphQueryError(
+      'GRAPH_CONTAINMENT_INVALID',
+      'Persisted call-site evidence row is missing expected boolean provenance metadata.',
+    );
+  }
+  const val = row[col];
+  if (val === null) {
+    return null;
+  }
+  if (typeof val === 'boolean') {
+    return val;
+  }
+  throw new GraphQueryError(
+    'GRAPH_CONTAINMENT_INVALID',
+    'Persisted call-site evidence row has invalid boolean provenance metadata.',
+  );
+}
+
+function readRepositoryProvenanceVersion(
+  rawVersion: number | null,
+): SnippetProvenanceVersion | null {
+  if (rawVersion === null) {
+    return null;
+  }
+  if (rawVersion === SNIPPET_PROVENANCE_VERSION) {
+    return SNIPPET_PROVENANCE_VERSION;
+  }
+  throw new GraphQueryError(
+    'GRAPH_CONTAINMENT_INVALID',
+    'Persisted repository carries an unsupported graph provenance version.',
   );
 }
 
@@ -239,6 +303,9 @@ async function loadCallSiteCandidatesByTuples(
           THEN e.call_site_snippet
         ELSE NULL
       END AS call_site_snippet,
+      e.call_site_snippet_start_line AS call_site_snippet_start_line,
+      e.call_site_snippet_end_line AS call_site_snippet_end_line,
+      e.call_site_snippet_truncated AS call_site_snippet_truncated,
       src.qualified_name AS source_qualified_name,
       src.file_path AS source_file_path,
       tgt.qualified_name AS target_qualified_name
@@ -284,6 +351,9 @@ async function loadCallSiteCandidatesByTuples(
     const callSiteLine = readRequiredInt(row, 'call_site_line');
     const snippetOversized = readRequiredBool(row, 'snippet_oversized');
     const callSiteSnippet = readNullableString(row, 'call_site_snippet');
+    const callSiteSnippetStartLine = readNullablePgInt32(row, 'call_site_snippet_start_line');
+    const callSiteSnippetEndLine = readNullablePgInt32(row, 'call_site_snippet_end_line');
+    const callSiteSnippetTruncated = readNullableBool(row, 'call_site_snippet_truncated');
     const sourceQualifiedName = readRequiredString(row, 'source_qualified_name');
     const sourceFilePath = readRequiredString(row, 'source_file_path');
     const targetQualifiedName = readRequiredString(row, 'target_qualified_name');
@@ -322,9 +392,15 @@ async function loadCallSiteCandidatesByTuples(
       filePath: sourceFilePath,
       callSiteLine,
       persistedCallSiteSnippet: callSiteSnippet,
+      callSiteSnippetStartLine,
+      callSiteSnippetEndLine,
+      callSiteSnippetTruncated,
     });
   }
 
+  // Note: the 21st probe row (if present) has undergone tuple identity, ordinal, wire byte-cap,
+  // UTF-16 length, and strict scalar provenance decoding above; full bundle-level semantic
+  // provenance validation applies to the <= 20 returned candidates.
   const additionalCallSitesBeyondCap = allVerified.length > RISK_REPORT_MAX_CALL_SITE_CANDIDATES;
   const candidates = additionalCallSitesBeyondCap
     ? allVerified.slice(0, RISK_REPORT_MAX_CALL_SITE_CANDIDATES)
@@ -365,6 +441,7 @@ export async function executeRiskReportEvidenceInTransaction(
       'Persisted ready repository is missing graphPersistedAt timestamp.',
     );
   }
+  const graphProvenanceVersion = readRepositoryProvenanceVersion(repository.graphProvenanceVersion);
 
   const isFolderTarget = target.nodeType === 'folder';
   const selectedImpactedNodes = blastResponse.impactedNodes.slice(
@@ -404,6 +481,9 @@ export async function executeRiskReportEvidenceInTransaction(
       readonly endLine: number | null;
       readonly snippetOversized: boolean;
       readonly snippet: string | null;
+      readonly snippetStartLine: number | null;
+      readonly snippetEndLine: number | null;
+      readonly snippetTruncated: boolean | null;
     }
   >();
 
@@ -421,6 +501,9 @@ export async function executeRiskReportEvidenceInTransaction(
         snippet: sql<
           string | null
         >`CASE WHEN ${nodes.snippet} IS NOT NULL AND octet_length(${nodes.snippet}) <= CASE WHEN ${nodes.nodeType} = 'file' THEN ${MAX_FILE_SNIPPET_UTF8_BYTES}::integer ELSE ${MAX_SYMBOL_SNIPPET_UTF8_BYTES}::integer END THEN ${nodes.snippet} ELSE NULL END`,
+        snippetStartLine: nodes.snippetStartLine,
+        snippetEndLine: nodes.snippetEndLine,
+        snippetTruncated: nodes.snippetTruncated,
       })
       .from(nodes)
       .where(and(eq(nodes.repoId, repository.id), inArray(nodes.id, nodeIdsToFetch)))
@@ -476,6 +559,9 @@ export async function executeRiskReportEvidenceInTransaction(
       persistedStartLine: fetchedTarget.startLine,
       persistedEndLine: fetchedTarget.endLine,
       persistedSnippet: fetchedTarget.snippet,
+      snippetStartLine: fetchedTarget.snippetStartLine,
+      snippetEndLine: fetchedTarget.snippetEndLine,
+      snippetTruncated: fetchedTarget.snippetTruncated,
     };
   }
 
@@ -515,6 +601,9 @@ export async function executeRiskReportEvidenceInTransaction(
       persistedStartLine: fetched.startLine,
       persistedEndLine: fetched.endLine,
       persistedSnippet: fetched.snippet,
+      snippetStartLine: fetched.snippetStartLine,
+      snippetEndLine: fetched.snippetEndLine,
+      snippetTruncated: fetched.snippetTruncated,
     });
   }
 
@@ -524,6 +613,7 @@ export async function executeRiskReportEvidenceInTransaction(
     await loadCallSiteCandidatesByTuples(tx, repository.id, selectedTuples);
 
   const rawBundle: RiskReportInternalEvidenceBundle = {
+    graphProvenanceVersion,
     repository: {
       repoId: repository.id.toLowerCase(),
       owner: repository.owner,

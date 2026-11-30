@@ -1,3 +1,4 @@
+import { SNIPPET_PROVENANCE_VERSION } from '@archon/shared';
 import {
   compareExtractedEdges,
   extractCallEdges,
@@ -106,6 +107,7 @@ export async function analyzeRepository(input: AnalysisInput): Promise<AnalysisO
   }
 
   return {
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
     nodes,
     edges,
     warnings: combinedWarnings,

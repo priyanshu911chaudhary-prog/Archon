@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { loadEnv, type AnalysisOutput } from '@archon/shared';
+import { SNIPPET_PROVENANCE_VERSION, loadEnv, type AnalysisOutput } from '@archon/shared';
 import { eq } from 'drizzle-orm';
 import { Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -12,9 +12,10 @@ import {
 import { DbError } from './errors.js';
 import { runMigrations } from './migrate.js';
 import { MAX_PG_INT32, createIngestionRepository, type IngestionRepository } from './repository.js';
-import { ingestionJobs, repositories } from './schema.js';
+import { edges, ingestionJobs, nodes, repositories } from './schema.js';
 
 const EMPTY_ANALYSIS_OUTPUT: AnalysisOutput = {
+  snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
   nodes: [],
   edges: [],
   warnings: [],
@@ -148,7 +149,32 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
     await clientB?.close();
     if (adminPool !== undefined) {
       try {
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);
+        // pg-pool.end() can resolve before all underlying sockets close.
+        // Wait for server-confirmed disconnection instead of terminating
+        // connections that may still be completing a graceful shutdown.
+        const disconnectDeadline = Date.now() + 5_000;
+
+        for (;;) {
+          const result = await adminPool.query<{ remaining: number }>(
+            'SELECT COUNT(*)::int AS remaining FROM pg_stat_activity WHERE datname = $1',
+            [testDbName],
+          );
+
+          const remaining = result.rows[0]?.remaining;
+          if (remaining === 0) {
+            break;
+          }
+
+          if (remaining === undefined || Date.now() >= disconnectDeadline) {
+            throw new Error('Test database connections did not drain before cleanup.');
+          }
+
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25);
+          });
+        }
+
+        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
       } finally {
         await adminPool.end();
       }
@@ -177,6 +203,7 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
       sizeKb: 100,
       now: t0,
     });
+    expect(created.repository.graphProvenanceVersion).toBeNull();
     expect(created.job.attemptGeneration).toBe(0);
     expect(created.job.bullmqJobId).toBeNull();
 
@@ -289,6 +316,7 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
       throw new Error('Expected generation 1 claim to succeed');
     }
     expect(claim1.repository.status).toBe('cloning');
+    expect(claim1.repository.graphProvenanceVersion).toBeNull();
     expect(claim1.repository.updatedAt.getTime()).toBe(t1.getTime());
     expect(claim1.job.stage).toBe('cloning');
     expect(claim1.job.attemptGeneration).toBe(1);
@@ -362,11 +390,16 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
     }
 
     // 6. Terminal repository & terminal job rejections
-    await repoA.transitionJobStage(claimMax.ownership, {
+    const buildingMax = await repoA.transitionJobStage(claimMax.ownership, {
       toStatus: 'building_graph',
       progressPct: 85,
       now: t3,
     });
+    expect(buildingMax.applied).toBe(true);
+    if (buildingMax.applied) {
+      expect(buildingMax.repository.graphProvenanceVersion).toBeNull();
+    }
+
     const finalized = await repoA.publishRepositoryGraph(claimMax.ownership, {
       output: EMPTY_ANALYSIS_OUTPUT,
       extractionStats: {
@@ -377,6 +410,36 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
       now: t4,
     });
     expect(finalized.applied).toBe(true);
+    if (finalized.outcome === 'published') {
+      expect(finalized.repository.status).toBe('ready');
+      expect(finalized.repository.graphPersistedAt?.getTime()).toBe(t4.getTime());
+      expect(finalized.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+      expect(finalized.job.stage).toBe('ready');
+      expect(finalized.job.progressPct).toBe(100);
+    }
+
+    const persistedFinal = await repoA.findJobWithRepository(created.job.id);
+    expect(persistedFinal?.repository.status).toBe('ready');
+    expect(persistedFinal?.repository.graphPersistedAt?.getTime()).toBe(t4.getTime());
+    expect(persistedFinal?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    expect(persistedFinal?.job.stage).toBe('ready');
+    expect(persistedFinal?.job.progressPct).toBe(100);
+    expect(
+      await clientA.db.select().from(nodes).where(eq(nodes.repoId, created.repository.id)),
+    ).toEqual([]);
+    expect(
+      await clientA.db.select().from(edges).where(eq(edges.repoId, created.repository.id)),
+    ).toEqual([]);
+
+    const reconciledMax = await repoB.reconcilePublishedAttempt(claimMax.ownership);
+    expect(reconciledMax.outcome).toBe('published_by_owner');
+    if (reconciledMax.outcome === 'published_by_owner') {
+      expect(reconciledMax.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    }
+    expect(await repoA.reconcilePublishedAttempt(claim2.ownership)).toEqual({
+      outcome: 'terminal',
+      status: 'ready',
+    });
 
     // Terminal repository ('ready') rejected
     expect(
@@ -431,6 +494,9 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
   });
 
   it('fences stage transitions, heartbeats, ready/failed writes, and enforces PG int32 bounds', async () => {
+    if (clientA === undefined) {
+      throw new Error('Expected initialized clientA');
+    }
     const sha = '4040404040404040404040404040404040404040';
     const t0 = new Date('2026-11-27T11:00:00.000Z');
     const t1 = new Date('2026-11-27T11:00:05.000Z');
@@ -449,6 +515,8 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
       now: t0,
     });
 
+    expect(created.repository.graphProvenanceVersion).toBeNull();
+
     const c1 = await repoA.claimIngestionAttempt({
       repoId: created.repository.id,
       jobId: created.job.id,
@@ -460,6 +528,7 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
     if (c1.outcome !== 'claimed') {
       throw new Error('Expected gen 1 claim');
     }
+    expect(c1.repository.graphProvenanceVersion).toBeNull();
     const own1 = c1.ownership;
 
     // Integer validation boundaries
@@ -563,9 +632,11 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
       expectedGeneration: 1,
     });
 
-    // Verify all DB columns and timestamps remained completely unchanged
+    // Verify all DB columns and timestamps remained completely unchanged (stale publish created no marker)
+    expect(snapshotAfterGen2?.repository.graphProvenanceVersion).toBeNull();
     const snapshotAfterRejected = await repoB.findJobWithRepository(created.job.id);
     expect(snapshotAfterRejected).toEqual(snapshotAfterGen2);
+    expect(snapshotAfterRejected?.repository.graphProvenanceVersion).toBeNull();
 
     // Current owner (gen 2) transitions parsing with inventory, then atomically publishes to ready
     const parsed2 = await repoB.transitionJobStage(own2, {
@@ -583,6 +654,9 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
       now: t4,
     });
     expect(building2.applied).toBe(true);
+    if (building2.applied) {
+      expect(building2.repository.graphProvenanceVersion).toBeNull();
+    }
 
     const ready = await repoB.publishRepositoryGraph(own2, {
       output: EMPTY_ANALYSIS_OUTPUT,
@@ -597,11 +671,60 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
     if (ready.applied) {
       expect(ready.repository.status).toBe('ready');
       expect(ready.repository.graphPersistedAt?.getTime()).toBe(t5.getTime());
+      expect(ready.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
       expect(ready.repository.fileCount).toBe(2);
       expect(ready.repository.skippedFilesCount).toBe(2);
       expect(ready.job.stage).toBe('ready');
+      expect(ready.job.progressPct).toBe(100);
       expect(ready.job.finishedAt?.getTime()).toBe(t5.getTime());
     }
+
+    const persistedReady = await repoB.findJobWithRepository(created.job.id);
+    expect(persistedReady?.repository.status).toBe('ready');
+    expect(persistedReady?.repository.graphPersistedAt?.getTime()).toBe(t5.getTime());
+    expect(persistedReady?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    expect(persistedReady?.job.stage).toBe('ready');
+    expect(persistedReady?.job.progressPct).toBe(100);
+    expect(
+      await clientA.db.select().from(nodes).where(eq(nodes.repoId, created.repository.id)),
+    ).toEqual([]);
+    expect(
+      await clientA.db.select().from(edges).where(eq(edges.repoId, created.repository.id)),
+    ).toEqual([]);
+
+    const reconciledOwn2 = await repoB.reconcilePublishedAttempt(own2);
+    expect(reconciledOwn2.outcome).toBe('published_by_owner');
+    if (reconciledOwn2.outcome === 'published_by_owner') {
+      expect(reconciledOwn2.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
+    }
+    expect(await repoA.reconcilePublishedAttempt(own1)).toEqual({
+      outcome: 'terminal',
+      status: 'ready',
+    });
+
+    // Subsequent stale-owner operations cannot change or remove the committed marker
+    expect(
+      await repoA.transitionJobStage(own1, {
+        toStatus: 'failed',
+        progressPct: 60,
+        errorCode: 'LATE_STALE_ERR',
+        errorMessage: 'Should never overwrite ready marker',
+        now: t5,
+      }),
+    ).toEqual({
+      outcome: 'terminal',
+      applied: false,
+      status: 'ready',
+    });
+    expect(await repoA.touchJobHeartbeat(own1, t5)).toEqual({
+      outcome: 'terminal',
+      updated: false,
+      status: 'ready',
+    });
+    const persistedAfterStale = await repoB.findJobWithRepository(created.job.id);
+    expect(persistedAfterStale?.repository.status).toBe('ready');
+    expect(persistedAfterStale?.repository.graphPersistedAt?.getTime()).toBe(t5.getTime());
+    expect(persistedAfterStale?.repository.graphProvenanceVersion).toBe(SNIPPET_PROVENANCE_VERSION);
   });
 
   it('serializes real concurrent claims across independent connections with explicit PostgreSQL lock barriers', async () => {
@@ -1049,6 +1172,7 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
     const activeJobAfter = await repoA.findJobWithRepository(unlockedWithHistory.job.id);
     expect(activeJobAfter?.repository.status).toBe('failed');
     expect(activeJobAfter?.repository.errorCode).toBe('JOB_TIMEOUT');
+    expect(activeJobAfter?.repository.graphProvenanceVersion).toBeNull();
     expect(activeJobAfter?.job.stage).toBe('failed');
     expect(activeJobAfter?.job.errorDetail).toBe('JOB_TIMEOUT');
     expect(activeJobAfter?.job.finishedAt?.getTime()).toBe(tSweep.getTime());
@@ -1093,9 +1217,12 @@ describe('Ingestion attempt ownership & concurrency (PostgreSQL integration)', (
     if (failedPreClaim.outcome === 'failed') {
       expect(failedPreClaim.repository.status).toBe('failed');
       expect(failedPreClaim.repository.errorCode).toBe('QUEUE_ENQUEUE_FAILED');
+      expect(failedPreClaim.repository.graphProvenanceVersion).toBeNull();
       expect(failedPreClaim.job.stage).toBe('failed');
       expect(failedPreClaim.job.finishedAt?.getTime()).toBe(t1.getTime());
     }
+    const persistedEnqueueFail = await repoA.findJobWithRepository(queued.job.id);
+    expect(persistedEnqueueFail?.repository.graphProvenanceVersion).toBeNull();
 
     const repeatFail = await repoA.failQueuedJobOnEnqueueError({
       repoId: queued.repository.id,

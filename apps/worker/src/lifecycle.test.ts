@@ -1,15 +1,20 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
+  CONFIRMED_REDIS_CLOSER_LABELS,
   createWorkerServiceLifecycle,
+  type ConfirmedRedisCloser,
+  type ConfirmedRedisCloserLabel,
   type ShutdownOutcome,
   type SignalTargetLike,
   type UnconfirmedShutdownInfo,
+  type WorkerServiceLifecycle,
 } from './lifecycle.js';
-import { IngestionCancelledError, type IngestionProcessorJob } from './processor.js';
-import { closeWorkerWithTimeout, shutdownWorkerResources } from './queue.js';
 import { ParserIntegrationError, classifyParserRunnerError } from './parser-integration.js';
 import { ParserRunnerError } from './parser-runner.js';
+import { IngestionCancelledError, type IngestionProcessorJob } from './processor.js';
+import { closeWorkerWithTimeout, shutdownWorkerResources } from './queue.js';
+import { RedisCloseUnconfirmedError, type ConfirmedRedisCloseResult } from './redis.js';
 
 interface Deferred<T = void> {
   readonly promise: Promise<T>;
@@ -50,6 +55,74 @@ function makeDummyJob(): IngestionProcessorJob {
     attemptsStarted: 1,
     opts: { attempts: 2 },
   };
+}
+
+function makeConfirmedRedisResult(
+  overrides: Partial<ConfirmedRedisCloseResult> = {},
+): ConfirmedRedisCloseResult {
+  return {
+    confirmed: true,
+    status: 'end',
+    method: 'quit',
+    outstandingVerified: true,
+    inspectorCount: 1,
+    ...overrides,
+  };
+}
+
+/**
+ * Negative-boundary helper for testing invalid runtime label/callback registration.
+ */
+function registerRawConfirmedCloser(
+  lifecycle: WorkerServiceLifecycle,
+  rawLabel: unknown,
+  rawCloser: unknown,
+): void {
+  lifecycle.addConfirmedRedisCloser(
+    rawLabel as ConfirmedRedisCloserLabel,
+    rawCloser as ConfirmedRedisCloser,
+  );
+}
+
+/**
+ * Negative-boundary helper for testing malformed runtime closer return values.
+ */
+function makeMalformedCloserForNegativeTest(rawValue: unknown): ConfirmedRedisCloser {
+  return () => Promise.resolve(rawValue as ConfirmedRedisCloseResult);
+}
+
+interface RecordedLogEntry {
+  readonly level: 'info' | 'warn' | 'error';
+  readonly obj: Record<string, unknown>;
+  readonly msg: string;
+}
+
+function createSpyLifecycleLogger() {
+  const entries: RecordedLogEntry[] = [];
+  const logger = {
+    info(obj: unknown, msg?: string): void {
+      entries.push({
+        level: 'info',
+        obj: typeof obj === 'object' && obj !== null ? (obj as Record<string, unknown>) : {},
+        msg: msg ?? '',
+      });
+    },
+    warn(obj: unknown, msg?: string): void {
+      entries.push({
+        level: 'warn',
+        obj: typeof obj === 'object' && obj !== null ? (obj as Record<string, unknown>) : {},
+        msg: msg ?? '',
+      });
+    },
+    error(obj: unknown, msg?: string): void {
+      entries.push({
+        level: 'error',
+        obj: typeof obj === 'object' && obj !== null ? (obj as Record<string, unknown>) : {},
+        msg: msg ?? '',
+      });
+    },
+  };
+  return { entries, logger };
 }
 
 describe('WorkerServiceLifecycle & fail-closed BullMQ shutdown (Batch 4.3D.2)', () => {
@@ -826,5 +899,725 @@ describe('WorkerServiceLifecycle & fail-closed BullMQ shutdown (Batch 4.3D.2)', 
     const outcome = await lifecycle.shutdown('SIGTERM');
     expect(outcome.confirmed).toBe(true);
     expect(dbClosed).toBe(true);
+  });
+});
+
+describe('WorkerServiceLifecycle confirmed AI Redis closers (Batch 7.4C.3a)', () => {
+  it('validates confirmed closer registration (allowlist, frozen export, callback type, duplicates, and post-downstream rejection)', async () => {
+    expect(Object.isFrozen(CONFIRMED_REDIS_CLOSER_LABELS)).toBe(true);
+    expect(CONFIRMED_REDIS_CLOSER_LABELS).toEqual([
+      'risk_report_rate_limit_redis',
+      'risk_report_ai_redis',
+      'risk_report_quota_redis',
+      'risk_report_cache_redis',
+    ]);
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      setExitCode: () => undefined,
+    });
+
+    // Invalid runtime labels & non-function callbacks rejected
+    for (const badLabel of ['', 'redis://secret:pw@127.0.0.1:6379', 'unknown_role', 42, null]) {
+      expect(() => {
+        registerRawConfirmedCloser(lifecycle, badLabel, () =>
+          Promise.resolve(makeConfirmedRedisResult()),
+        );
+      }).toThrow(RangeError);
+    }
+    for (const badCloser of [null, undefined, 'not-a-fn', 123]) {
+      expect(() => {
+        registerRawConfirmedCloser(lifecycle, 'risk_report_ai_redis', badCloser);
+      }).toThrow(TypeError);
+    }
+
+    // Valid registration succeeds; duplicate registration for same role is rejected
+    lifecycle.addConfirmedRedisCloser('risk_report_rate_limit_redis', () =>
+      Promise.resolve(makeConfirmedRedisResult()),
+    );
+    expect(() => {
+      lifecycle.addConfirmedRedisCloser('risk_report_rate_limit_redis', () =>
+        Promise.resolve(makeConfirmedRedisResult()),
+      );
+    }).toThrow(/already registered/);
+
+    // Registration rejected once downstream disposal has begun
+    const gate = createDeferred<ConfirmedRedisCloseResult>();
+    const closerStarted = createDeferred();
+    lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () => {
+      closerStarted.resolve();
+      return gate.promise;
+    });
+
+    const shutdownPromise = lifecycle.shutdown('SIGTERM');
+    try {
+      await closerStarted.promise;
+      expect(() => {
+        lifecycle.addConfirmedRedisCloser('risk_report_cache_redis', () =>
+          Promise.resolve(makeConfirmedRedisResult()),
+        );
+      }).toThrow(/after downstream shutdown has begun/);
+    } finally {
+      gate.resolve(makeConfirmedRedisResult({ inspectorCount: 2 }));
+      await shutdownPromise;
+    }
+  });
+
+  it('executes confirmed AI Redis closers strictly after standard Redis and before PostgreSQL with exactly-once invocation across duplicate shutdown triggers', async () => {
+    const events: string[] = [];
+    const closerCalls = { rateLimit: 0, ai: 0 };
+    const httpGate = createDeferred();
+    const sigTarget = new FakeSignalTarget();
+    const exitCodes: (0 | 1)[] = [];
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      setExitCode: (code) => {
+        exitCodes.push(code);
+      },
+    });
+    lifecycle.installSignalHandlers(sigTarget);
+    lifecycle.setHttpClose(() => {
+      events.push('http.close.start');
+      return httpGate.promise.then(() => {
+        events.push('http.close.done');
+      });
+    });
+    lifecycle.setQueue({
+      close: () => {
+        events.push('queue.close');
+        return Promise.resolve();
+      },
+    });
+    lifecycle.addRedisClient({
+      quit: () => {
+        events.push('standard_redis.quit');
+        return Promise.resolve('OK');
+      },
+      disconnect: () => undefined,
+    });
+    lifecycle.addConfirmedRedisCloser('risk_report_rate_limit_redis', () => {
+      closerCalls.rateLimit += 1;
+      events.push('confirmed_redis.rate_limit');
+      return Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 1 }));
+    });
+    lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () => {
+      closerCalls.ai += 1;
+      events.push('confirmed_redis.ai');
+      return Promise.resolve(
+        makeConfirmedRedisResult({ method: 'disconnect_fallback', inspectorCount: 2 }),
+      );
+    });
+    lifecycle.setCloseDb(() => {
+      events.push('db.close');
+      return Promise.resolve();
+    });
+
+    try {
+      sigTarget.emit('SIGINT');
+      sigTarget.emit('SIGTERM');
+      const p1 = lifecycle.shutdown('SIGTERM');
+      const p2 = lifecycle.shutdown('EXPLICIT');
+      expect(p1).toBe(p2);
+
+      httpGate.resolve();
+      const outcome = await p1;
+      expect(outcome).toEqual({
+        confirmed: true,
+        timedOut: false,
+        fatal: false,
+        exitCode: 0,
+        phase: 'closed',
+      });
+      expect(closerCalls).toEqual({ rateLimit: 1, ai: 1 });
+      expect(events).toEqual([
+        'http.close.start',
+        'http.close.done',
+        'queue.close',
+        'standard_redis.quit',
+        'confirmed_redis.rate_limit',
+        'confirmed_redis.ai',
+        'db.close',
+      ]);
+      expect(exitCodes).toEqual([0]);
+      expect(sigTarget.listenerCount('SIGINT')).toBe(0);
+      expect(sigTarget.listenerCount('SIGTERM')).toBe(0);
+    } finally {
+      httpGate.resolve();
+    }
+  });
+
+  it('attempts all independent confirmed closers even when one fails, yields confirmed: false with exitCode 1, retains signal handlers, keeps fatal quarantine, and reports truthful DB close diagnostics', async () => {
+    // 1. Immediate shutdown: closer 1 fails -> closer 2 STILL runs -> DB closes cleanly -> confirmed: false, signal handlers retained
+    const events: string[] = [];
+    const unconfirmed: UnconfirmedShutdownInfo[] = [];
+    const exitCodes: (0 | 1)[] = [];
+    const sigTarget = new FakeSignalTarget();
+    const { entries, logger } = createSpyLifecycleLogger();
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      logger,
+      setExitCode: (code) => {
+        exitCodes.push(code);
+      },
+      onUnconfirmedShutdown: (info) => {
+        unconfirmed.push(info);
+      },
+    });
+    lifecycle.installSignalHandlers(sigTarget);
+    lifecycle.setHttpClose(() => {
+      events.push('http.close');
+      return Promise.resolve();
+    });
+    lifecycle.addConfirmedRedisCloser('risk_report_rate_limit_redis', () => {
+      events.push('confirmed_redis.rate_limit.fail');
+      return Promise.reject(new RedisCloseUnconfirmedError('TERMINAL_STATE_UNCONFIRMED', false));
+    });
+    lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () => {
+      events.push('confirmed_redis.ai.ok');
+      return Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 2 }));
+    });
+    lifecycle.setCloseDb(() => {
+      events.push('db.close');
+      return Promise.resolve();
+    });
+
+    const outcome = await lifecycle.shutdown('SIGTERM');
+    expect(outcome).toEqual({
+      confirmed: false,
+      timedOut: false,
+      fatal: false,
+      exitCode: 1,
+      phase: 'unconfirmed_shutdown',
+    });
+    expect(events).toEqual([
+      'http.close',
+      'confirmed_redis.rate_limit.fail',
+      'confirmed_redis.ai.ok',
+      'db.close',
+    ]);
+    expect(exitCodes.at(-1)).toBe(1);
+    expect(sigTarget.listenerCount('SIGTERM')).toBe(1);
+    expect(unconfirmed).toHaveLength(1);
+    expect(unconfirmed[0]?.unconfirmedRedisClosers).toEqual(['risk_report_rate_limit_redis']);
+    const unconfirmedLog = entries.find(
+      (e) =>
+        e.msg ===
+        'AI Redis termination remained unconfirmed after upstream shutdown; retaining signal handlers for external supervision',
+    );
+    expect(unconfirmedLog?.obj).toMatchObject({
+      unconfirmedRedisClosers: ['risk_report_rate_limit_redis'],
+      dbCloseAttempted: true,
+      dbCloseSucceeded: true,
+    });
+    expect(entries.some((e) => e.msg === 'Service shutdown complete')).toBe(false);
+    lifecycle.removeSignalHandlers();
+
+    // 2. Fatal quarantine + confirmed closer failure + DB close failure -> stays quarantined_fatal & logs dbCloseSucceeded: false
+    const fatalLogs = createSpyLifecycleLogger();
+    const fatalSigTarget = new FakeSignalTarget();
+    const fatalLifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      logger: fatalLogs.logger,
+      setExitCode: () => undefined,
+    });
+    fatalLifecycle.installSignalHandlers(fatalSigTarget);
+    fatalLifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () =>
+      Promise.reject(new RedisCloseUnconfirmedError('OUTSTANDING_COMMANDS_UNSETTLED', true)),
+    );
+    fatalLifecycle.setCloseDb(() => Promise.reject(new Error('pg pool end failed')));
+
+    fatalLifecycle.triggerFatal({
+      persistedCode: 'PARSER_FATAL_TERMINATION',
+      runnerCode: 'FATAL_TERMINATION_UNCONFIRMED',
+      safeMessage: 'Parser termination could not be confirmed; worker requires restart.',
+      requestId: '11111111-2222-4333-8444-555555555555',
+      pid: 77_777,
+      processExited: false,
+    });
+    const fatalOutcome = await fatalLifecycle.shutdown('FATAL_PARSER_STATE');
+    expect(fatalOutcome).toEqual({
+      confirmed: false,
+      timedOut: false,
+      fatal: true,
+      exitCode: 1,
+      phase: 'quarantined_fatal',
+    });
+    expect(fatalSigTarget.listenerCount('SIGTERM')).toBe(1);
+    const fatalUnconfirmedLog = fatalLogs.entries.find(
+      (e) =>
+        e.msg ===
+        'AI Redis termination remained unconfirmed after upstream shutdown; retaining signal handlers for external supervision',
+    );
+    expect(fatalUnconfirmedLog?.obj).toMatchObject({
+      phase: 'quarantined_fatal',
+      dbCloseAttempted: true,
+      dbCloseSucceeded: false,
+    });
+    fatalLifecycle.removeSignalHandlers();
+  });
+
+  it('rejects malformed or unverified confirmed closer results and sanitizes closer error diagnostics including mutated error reasons', async () => {
+    const malformedValues: readonly { readonly label: string; readonly value: unknown }[] = [
+      { label: 'null result', value: null },
+      { label: 'primitive string', value: 'OK' },
+      { label: 'confirmed false', value: { ...makeConfirmedRedisResult(), confirmed: false } },
+      { label: 'nonterminal status', value: { ...makeConfirmedRedisResult(), status: 'close' } },
+      { label: 'invalid method', value: { ...makeConfirmedRedisResult(), method: 'forced' } },
+      {
+        label: 'standalone no-inspector result (outstandingVerified: false)',
+        value: makeConfirmedRedisResult({ outstandingVerified: false, inspectorCount: 0 }),
+      },
+      {
+        label: 'zero inspectorCount despite outstandingVerified: true',
+        value: makeConfirmedRedisResult({ outstandingVerified: true, inspectorCount: 0 }),
+      },
+      {
+        label: 'negative inspectorCount',
+        value: makeConfirmedRedisResult({ outstandingVerified: true, inspectorCount: -1 }),
+      },
+      {
+        label: 'fractional inspectorCount',
+        value: makeConfirmedRedisResult({ outstandingVerified: true, inspectorCount: 1.5 }),
+      },
+    ];
+
+    for (const tc of malformedValues) {
+      const { entries, logger } = createSpyLifecycleLogger();
+      const lifecycle = createWorkerServiceLifecycle({
+        serviceName: 'api',
+        closeTimeoutMs: 500,
+        logger,
+        setExitCode: () => undefined,
+      });
+      lifecycle.addConfirmedRedisCloser(
+        'risk_report_ai_redis',
+        makeMalformedCloserForNegativeTest(tc.value),
+      );
+      const outcome = await lifecycle.shutdown('SIGTERM');
+      expect(outcome.confirmed, tc.label).toBe(false);
+      expect(outcome.exitCode, tc.label).toBe(1);
+      expect(outcome.phase, tc.label).toBe('unconfirmed_shutdown');
+      expect(
+        entries.some(
+          (e) =>
+            e.obj.resourceRole === 'risk_report_ai_redis' && typeof e.obj.closeReason === 'string',
+        ),
+        tc.label,
+      ).toBe(true);
+    }
+
+    // Mutated RedisCloseUnconfirmedError.reason & raw Error with secret credentials MUST be sanitized
+    const secretSentinel = 'SECRET_REDIS_URL_PASS_74C3A';
+    const mutatedErr = new RedisCloseUnconfirmedError('TERMINAL_STATE_UNCONFIRMED', false);
+    Object.defineProperty(mutatedErr, 'reason', { value: `MUTATED_${secretSentinel}` });
+
+    const { entries, logger } = createSpyLifecycleLogger();
+    const sanitizedLifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      logger,
+      setExitCode: () => undefined,
+    });
+    sanitizedLifecycle.addConfirmedRedisCloser('risk_report_rate_limit_redis', () =>
+      Promise.reject(mutatedErr),
+    );
+    sanitizedLifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () =>
+      Promise.reject(new Error(`redis://default:${secretSentinel}@10.0.0.5:6379 READONLY`)),
+    );
+
+    const sanitizedOutcome = await sanitizedLifecycle.shutdown('SIGTERM');
+    expect(sanitizedOutcome.confirmed).toBe(false);
+    expect(sanitizedOutcome.exitCode).toBe(1);
+
+    const serializedLogs = JSON.stringify(entries);
+    expect(serializedLogs).not.toContain(secretSentinel);
+    expect(serializedLogs).not.toContain('READONLY');
+    expect(
+      entries.some(
+        (e) =>
+          e.obj.resourceRole === 'risk_report_rate_limit_redis' &&
+          e.obj.closeReason === 'UNEXPECTED_UNCONFIRMED_REASON',
+      ),
+    ).toBe(true);
+    expect(
+      entries.some(
+        (e) =>
+          e.obj.resourceRole === 'risk_report_ai_redis' && e.obj.closeReason === 'CLOSER_REJECTED',
+      ),
+    ).toBe(true);
+  });
+
+  it('preserves upstream confirmation barrier before downstream disposal and handles both confirmed and unconfirmed deferred pendingCleanup paths truthfully', async () => {
+    // Case A: Upstream timeout -> no premature disposal -> late upstream confirmation -> AI Redis confirmed -> confirmed: true, monotonic exitCode: 1, onLateCleanupComplete called
+    const httpGateA = createDeferred();
+    const eventsA: string[] = [];
+    const lateCompleteA: ShutdownOutcome[] = [];
+    const sigTargetA = new FakeSignalTarget();
+
+    const lifecycleA = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 25,
+      setExitCode: () => undefined,
+      onLateCleanupComplete: (out) => {
+        lateCompleteA.push(out);
+      },
+    });
+    lifecycleA.installSignalHandlers(sigTargetA);
+    lifecycleA.setHttpClose(() => httpGateA.promise);
+    lifecycleA.addConfirmedRedisCloser('risk_report_ai_redis', () => {
+      eventsA.push('confirmed_redis.ai');
+      return Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 2 }));
+    });
+    lifecycleA.setCloseDb(() => {
+      eventsA.push('db.close');
+      return Promise.resolve();
+    });
+
+    try {
+      const initialA = await lifecycleA.shutdown('SIGTERM');
+      expect(initialA.confirmed).toBe(false);
+      expect(initialA.timedOut).toBe(true);
+      expect(initialA.exitCode).toBe(1);
+      expect(eventsA).toEqual([]); // NO premature downstream disposal while upstream HTTP is unconfirmed!
+
+      httpGateA.resolve();
+      const lateA = await initialA.pendingCleanup;
+      expect(lateA).toEqual({
+        confirmed: true,
+        timedOut: true,
+        fatal: false,
+        exitCode: 1,
+        phase: 'closed',
+      });
+      expect(eventsA).toEqual(['confirmed_redis.ai', 'db.close']);
+      expect(lateCompleteA).toHaveLength(1);
+      expect(lateCompleteA[0]?.confirmed).toBe(true);
+      expect(sigTargetA.listenerCount('SIGTERM')).toBe(0);
+    } finally {
+      httpGateA.resolve();
+    }
+
+    // Case B: Upstream timeout -> late upstream confirmation -> AI Redis UNCONFIRMED -> confirmed: false, NO onLateCleanupComplete, signal handlers retained
+    const httpGateB = createDeferred();
+    const eventsB: string[] = [];
+    const lateCompleteB: ShutdownOutcome[] = [];
+    const unconfirmedB: UnconfirmedShutdownInfo[] = [];
+    const sigTargetB = new FakeSignalTarget();
+
+    const lifecycleB = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 25,
+      setExitCode: () => undefined,
+      onUnconfirmedShutdown: (info) => {
+        unconfirmedB.push(info);
+      },
+      onLateCleanupComplete: (out) => {
+        lateCompleteB.push(out);
+      },
+    });
+    lifecycleB.installSignalHandlers(sigTargetB);
+    lifecycleB.setHttpClose(() => httpGateB.promise);
+    lifecycleB.addConfirmedRedisCloser('risk_report_rate_limit_redis', () => {
+      eventsB.push('confirmed_redis.rate_limit.fail');
+      return Promise.reject(new RedisCloseUnconfirmedError('OUTSTANDING_COMMANDS_UNSETTLED', true));
+    });
+    lifecycleB.setCloseDb(() => {
+      eventsB.push('db.close');
+      return Promise.resolve();
+    });
+
+    try {
+      const initialB = await lifecycleB.shutdown('SIGTERM');
+      expect(initialB.confirmed).toBe(false);
+      expect(initialB.timedOut).toBe(true);
+      expect(eventsB).toEqual([]);
+
+      httpGateB.resolve();
+      const lateB = await initialB.pendingCleanup;
+      expect(lateB).toEqual({
+        confirmed: false,
+        timedOut: true,
+        fatal: false,
+        exitCode: 1,
+        phase: 'unconfirmed_shutdown',
+      });
+      expect(eventsB).toEqual(['confirmed_redis.rate_limit.fail', 'db.close']);
+      expect(lateCompleteB).toHaveLength(0); // NEVER emits misleading onLateCleanupComplete!
+      expect(unconfirmedB.at(-1)?.unconfirmedRedisClosers).toEqual([
+        'risk_report_rate_limit_redis',
+      ]);
+      expect(sigTargetB.listenerCount('SIGTERM')).toBe(1);
+    } finally {
+      httpGateB.resolve();
+      lifecycleB.removeSignalHandlers();
+    }
+  });
+
+  it('preserves legacy confirmed: true with exitCode 1 when closeDb fails without unconfirmed AI Redis closers and logs dbCloseSucceeded: false truthfully', async () => {
+    const { entries, logger } = createSpyLifecycleLogger();
+    const exitCodes: (0 | 1)[] = [];
+    const sigTarget = new FakeSignalTarget();
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      logger,
+      setExitCode: (code) => {
+        exitCodes.push(code);
+      },
+    });
+    lifecycle.installSignalHandlers(sigTarget);
+    lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () =>
+      Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 2 })),
+    );
+    lifecycle.setCloseDb(() => Promise.reject(new Error('PostgreSQL pool end timed out')));
+
+    const outcome = await lifecycle.shutdown('SIGTERM');
+    expect(outcome).toEqual({
+      confirmed: true,
+      timedOut: false,
+      fatal: false,
+      exitCode: 1,
+      phase: 'closed',
+    });
+    expect(exitCodes.at(-1)).toBe(1);
+    expect(sigTarget.listenerCount('SIGTERM')).toBe(0);
+    const finalLog = entries.find((e) =>
+      e.msg.includes('Service shutdown finished with downstream close errors'),
+    );
+    expect(finalLog?.level).toBe('warn');
+    expect(finalLog?.obj).toMatchObject({
+      dbCloseAttempted: true,
+      dbCloseSucceeded: false,
+    });
+    expect(entries.some((e) => e.msg === 'Service shutdown complete')).toBe(false);
+  });
+
+  it('blocks wrapProcessor delegation once downstream disposal starts while preserving delegated stopped-job bookkeeping before downstream disposal', async () => {
+    const workerGate = createDeferred();
+    const delegatedExecutions: string[] = [];
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      setExitCode: () => undefined,
+    });
+    lifecycle.setWorker({ close: () => workerGate.promise });
+    lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () =>
+      Promise.reject(new RedisCloseUnconfirmedError('TERMINAL_STATE_UNCONFIRMED', false)),
+    );
+    lifecycle.setCloseDb(() => Promise.resolve());
+
+    const wrapped = lifecycle.wrapProcessor(
+      (job) => {
+        delegatedExecutions.push(job.id ?? 'unknown');
+        return Promise.resolve();
+      },
+      { delegateStoppedToProcessor: true },
+    );
+
+    const shutdownPromise = lifecycle.shutdown('SIGTERM');
+    try {
+      await Promise.resolve();
+      // Upstream worker drain is still pending & downstream DB is still open -> delegated stopped-job bookkeeping MUST work
+      await wrapped(makeDummyJob());
+      expect(delegatedExecutions).toEqual(['job-1']);
+
+      // Release upstream worker -> downstream disposal runs and ends in phase 'unconfirmed_shutdown' (NOT 'closed')
+      workerGate.resolve();
+      const outcome = await shutdownPromise;
+      expect(outcome.phase).toBe('unconfirmed_shutdown');
+      expect(outcome.confirmed).toBe(false);
+
+      // Even though phase is 'unconfirmed_shutdown' (not 'closed'), downstream disposal already ran -> MUST reject!
+      await expect(wrapped(makeDummyJob())).rejects.toBeInstanceOf(IngestionCancelledError);
+      expect(delegatedExecutions).toEqual(['job-1']);
+    } finally {
+      workerGate.resolve();
+      await shutdownPromise;
+    }
+  });
+
+  it('registers confirmed AI Redis closers during startup ownership and invokes them cleanly when SIGTERM unwinds mid-startup', async () => {
+    const events: string[] = [];
+    const startupStep = createDeferred();
+    const sigTarget = new FakeSignalTarget();
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      setExitCode: () => undefined,
+    });
+    lifecycle.beginStartup();
+    lifecycle.installSignalHandlers(sigTarget);
+    lifecycle.setCloseDb(() => {
+      events.push('db.close');
+      return Promise.resolve();
+    });
+
+    const startupFlow = (async () => {
+      lifecycle.addConfirmedRedisCloser('risk_report_rate_limit_redis', () => {
+        events.push('confirmed_redis.rate_limit');
+        return Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 1 }));
+      });
+      await startupStep.promise;
+      lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () => {
+        events.push('confirmed_redis.ai');
+        return Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 2 }));
+      });
+      if (lifecycle.isShuttingDown()) {
+        lifecycle.endStartupOwnership();
+        const pending = lifecycle.waitForShutdown();
+        if (pending !== null) {
+          await pending;
+        }
+        return;
+      }
+      lifecycle.markRunning();
+    })();
+
+    const shutdownPromise = lifecycle.shutdown('SIGTERM');
+    try {
+      await Promise.resolve();
+      expect(events).toEqual([]); // Downstream MUST wait for startup ownership release
+
+      startupStep.resolve();
+      await startupFlow;
+      const outcome = await shutdownPromise;
+      expect(outcome).toEqual({
+        confirmed: true,
+        timedOut: false,
+        fatal: false,
+        exitCode: 0,
+        phase: 'closed',
+      });
+      expect(events).toEqual(['confirmed_redis.rate_limit', 'confirmed_redis.ai', 'db.close']);
+      expect(sigTarget.listenerCount('SIGTERM')).toBe(0);
+    } finally {
+      startupStep.resolve();
+      await startupFlow;
+    }
+  });
+
+  it('blocks downstream disposal until a delegated stopped job admitted during worker.close() settles, and seals further processor admission once worker closure resolves', async () => {
+    const events: string[] = [];
+    const workerGate = createDeferred();
+    const delegatedJobGate = createDeferred();
+    const delegatedJobEntered = createDeferred();
+    const sigTarget = new FakeSignalTarget();
+
+    const lifecycle = createWorkerServiceLifecycle({
+      serviceName: 'api',
+      closeTimeoutMs: 500,
+      setExitCode: () => undefined,
+    });
+    lifecycle.installSignalHandlers(sigTarget);
+    lifecycle.setWorker({
+      close: () => {
+        events.push('worker.close.start');
+        return workerGate.promise.then(() => {
+          events.push('worker.close.resolved');
+        });
+      },
+    });
+    lifecycle.setQueue({
+      close: () => {
+        events.push('queue.close');
+        return Promise.resolve();
+      },
+    });
+    lifecycle.addRedisClient({
+      quit: () => {
+        events.push('standard_redis.quit');
+        return Promise.resolve('OK');
+      },
+      disconnect: () => undefined,
+    });
+    lifecycle.addConfirmedRedisCloser('risk_report_ai_redis', () => {
+      events.push('confirmed_redis.ai');
+      return Promise.resolve(makeConfirmedRedisResult({ inspectorCount: 2 }));
+    });
+    lifecycle.setCloseDb(() => {
+      events.push('db.close');
+      return Promise.resolve();
+    });
+
+    const wrapped = lifecycle.wrapProcessor(
+      async () => {
+        events.push('delegated_job.start');
+        delegatedJobEntered.resolve();
+        await delegatedJobGate.promise;
+        events.push('delegated_job.settled');
+      },
+      { delegateStoppedToProcessor: true },
+    );
+
+    // 1. Shutdown starts with zero tracked active jobs; worker.close() remains pending
+    expect(lifecycle.hasActiveJob()).toBe(false);
+    const shutdownPromise = lifecycle.shutdown('SIGTERM');
+    let delegatedRun: Promise<void> | undefined;
+
+    try {
+      await Promise.resolve();
+      expect(events).toEqual(['worker.close.start']);
+
+      // 2. Delegated stopped job begins while worker.close() is pending and stays unresolved
+      delegatedRun = wrapped(makeDummyJob());
+      await delegatedJobEntered.promise;
+      expect(lifecycle.hasActiveJob()).toBe(true);
+
+      // 3. Worker closure resolves BEFORE the tracked delegated job settles
+      workerGate.resolve();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 4. Queue, Redis, confirmed AI Redis, and PostgreSQL disposal MUST remain blocked
+      expect(events).toEqual([
+        'worker.close.start',
+        'delegated_job.start',
+        'worker.close.resolved',
+      ]);
+      expect(lifecycle.hasActiveJob()).toBe(true);
+
+      // 5. Processor admission is now sealed -> any late invocation rejects immediately
+      await expect(wrapped(makeDummyJob())).rejects.toBeInstanceOf(IngestionCancelledError);
+
+      // 6. Delegated job settles -> ordered downstream disposal proceeds
+      delegatedJobGate.resolve();
+      await delegatedRun;
+      const outcome = await shutdownPromise;
+
+      expect(outcome).toEqual({
+        confirmed: true,
+        timedOut: false,
+        fatal: false,
+        exitCode: 0,
+        phase: 'closed',
+      });
+      expect(lifecycle.hasActiveJob()).toBe(false);
+      expect(events).toEqual([
+        'worker.close.start',
+        'delegated_job.start',
+        'worker.close.resolved',
+        'delegated_job.settled',
+        'queue.close',
+        'standard_redis.quit',
+        'confirmed_redis.ai',
+        'db.close',
+      ]);
+      expect(sigTarget.listenerCount('SIGTERM')).toBe(0);
+    } finally {
+      workerGate.resolve();
+      delegatedJobGate.resolve();
+      if (delegatedRun !== undefined) {
+        await delegatedRun.catch(() => undefined);
+      }
+      await shutdownPromise;
+    }
   });
 });

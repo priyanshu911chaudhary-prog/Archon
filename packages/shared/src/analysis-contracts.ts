@@ -3,6 +3,10 @@ import { z } from 'zod';
 /** Lightweight engine identity (runtime value: `'archon-core'`). */
 export const CORE_ENGINE_ID = 'archon-core' as const;
 
+/** Producer version marker for explicit extraction-time snippet provenance metadata. */
+export const SNIPPET_PROVENANCE_VERSION = 1 as const;
+export type SnippetProvenanceVersion = typeof SNIPPET_PROVENANCE_VERSION;
+
 export const NODE_TYPES = ['folder', 'file', 'function', 'class', 'symbol'] as const;
 export type NodeType = (typeof NODE_TYPES)[number];
 
@@ -41,6 +45,8 @@ export const DEFAULT_MAX_WARNINGS = 200;
 export const DEFAULT_MAX_EXTENDS_DEPTH = 10;
 export const MAX_WARNING_MESSAGE_CHARS = 300;
 
+const CALL_SITE_CONTEXT_LINES_EACH_SIDE = 5;
+
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const nonNegativeSafeIntSchema = z
@@ -75,6 +81,9 @@ export const extractedNodeSchema = z
       .regex(SHA256_HEX_RE, 'Expected lowercase 64-char SHA-256 hex.')
       .nullable(),
     snippet: z.string().nullable(),
+    snippetStartLine: positiveSafeIntSchema.nullable().optional(),
+    snippetEndLine: positiveSafeIntSchema.nullable().optional(),
+    snippetTruncated: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -85,6 +94,9 @@ export const extractedEdgeSchema = z
     edgeType: edgeTypeSchema,
     callSiteLine: positiveSafeIntSchema.nullable(),
     callSiteSnippet: z.string().nullable(),
+    callSiteSnippetStartLine: positiveSafeIntSchema.nullable().optional(),
+    callSiteSnippetEndLine: positiveSafeIntSchema.nullable().optional(),
+    callSiteSnippetTruncated: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -116,8 +128,15 @@ export const analysisStatsSchema = z
   })
   .strict();
 
+/**
+ * Shape-only schema for `AnalysisOutput`.
+ * Passing `analysisOutputSchema` is NOT sufficient for semantic graph or provenance acceptance:
+ * callers must also invoke `validateAnalysisGraph()` to enforce graph topology, source-file
+ * bounds, context-window bounds, and truncation consistency.
+ */
 export const analysisOutputSchema = z
   .object({
+    snippetProvenanceVersion: z.literal(SNIPPET_PROVENANCE_VERSION).optional(),
     nodes: z.array(extractedNodeSchema),
     edges: z.array(extractedEdgeSchema),
     warnings: z.array(analysisWarningSchema),
@@ -136,6 +155,9 @@ export interface ExtractedNode {
   readonly endLine: number | null;
   readonly contentHash: string | null;
   readonly snippet: string | null;
+  readonly snippetStartLine?: number | null;
+  readonly snippetEndLine?: number | null;
+  readonly snippetTruncated?: boolean | null;
 }
 
 export interface ExtractedEdge {
@@ -144,6 +166,9 @@ export interface ExtractedEdge {
   readonly edgeType: EdgeType;
   readonly callSiteLine: number | null;
   readonly callSiteSnippet: string | null;
+  readonly callSiteSnippetStartLine?: number | null;
+  readonly callSiteSnippetEndLine?: number | null;
+  readonly callSiteSnippetTruncated?: boolean | null;
 }
 
 export interface AnalysisWarning {
@@ -171,6 +196,7 @@ export interface AnalysisStats {
 }
 
 export interface AnalysisOutput {
+  readonly snippetProvenanceVersion?: SnippetProvenanceVersion;
   readonly nodes: readonly ExtractedNode[];
   readonly edges: readonly ExtractedEdge[];
   readonly warnings: readonly AnalysisWarning[];
@@ -227,6 +253,8 @@ export interface GraphValidationLimits {
   readonly maxSymbolSnippetChars?: number;
   readonly maxCallSiteSnippetChars?: number;
   readonly maxWarnings?: number;
+  /** When true, rejects legacy outputs missing `snippetProvenanceVersion: 1`. */
+  readonly requireSnippetProvenance?: boolean;
 }
 
 export interface GraphValidationResult {
@@ -235,9 +263,47 @@ export interface GraphValidationResult {
 }
 
 /**
+ * Counts physical source lines represented by a non-empty LF-normalized node/file prefix snippet.
+ * Strips at most ONE trailing LF so a prefix ending immediately after a newline (or a file
+ * ending with a trailing LF) never claims an unseen following line.
+ * Examples: `""` -> 0, `"a"` -> 1, `"a\n"` -> 1, `"\n"` -> 1, `"\n\n"` -> 2, `"a\n\nb"` -> 3.
+ */
+export function countNodeSnippetRepresentedLines(snippet: string): number {
+  if (snippet.length === 0) {
+    return 0;
+  }
+  const effectiveLength = snippet.endsWith('\n') ? snippet.length - 1 : snippet.length;
+  let lines = 1;
+  for (let i = 0; i < effectiveLength; i += 1) {
+    if (snippet.charCodeAt(i) === 10) {
+      lines += 1;
+    }
+  }
+  return lines;
+}
+
+/**
+ * Counts LF-separated physical line slots in a non-empty CALLS context-window snippet.
+ * Empty selected trailing context lines are preserved as explicit line slots (`count('\n') + 1`).
+ */
+export function countCallSiteSnippetLineSlots(snippet: string): number {
+  if (snippet.length === 0) {
+    return 0;
+  }
+  let slots = 1;
+  for (let i = 0; i < snippet.length; i += 1) {
+    if (snippet.charCodeAt(i) === 10) {
+      slots += 1;
+    }
+  }
+  return slots;
+}
+
+/**
  * Performs single-pass semantic graph-integrity validation on an `AnalysisOutput`
- * without cloning or re-parsing nodes/edges. Preserves empty graphs, empty snippets,
- * zero counts, escaped qualified names, and legitimate recursive `CALLS` self-edges.
+ * without cloning or re-parsing nodes/edges. Enforces all-or-nothing snippet provenance
+ * invariants when `snippetProvenanceVersion` is set or required.
+ * Note: structural coordinate validation does NOT prove original source truthfulness on its own.
  */
 export function validateAnalysisGraph(
   output: AnalysisOutput,
@@ -248,9 +314,21 @@ export function validateAnalysisGraph(
   const maxCallSiteSnippetChars =
     limits.maxCallSiteSnippetChars ?? DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS;
   const maxWarnings = limits.maxWarnings ?? DEFAULT_MAX_WARNINGS;
+  const requireSnippetProvenance = limits.requireSnippetProvenance ?? false;
 
   const violations: string[] = [];
+  const rawProvenanceVersion: unknown = output.snippetProvenanceVersion;
+  const hasSnippetProvenance = rawProvenanceVersion === SNIPPET_PROVENANCE_VERSION;
+
+  if (rawProvenanceVersion !== undefined && !hasSnippetProvenance) {
+    violations.push('Unsupported snippetProvenanceVersion.');
+  } else if (requireSnippetProvenance && !hasSnippetProvenance) {
+    violations.push('AnalysisOutput is missing required snippetProvenanceVersion (1).');
+  }
+
   const nodeMap = new Map<string, ExtractedNode>();
+  const fileNodeByPath = new Map<string, ExtractedNode>();
+  const ambiguousFilePaths = new Set<string>();
 
   let folderNodeCount = 0;
   let fileNodeCount = 0;
@@ -284,6 +362,11 @@ export function validateAnalysisGraph(
       switch (node.nodeType) {
         case 'file':
           fileNodeCount += 1;
+          if (fileNodeByPath.has(node.filePath)) {
+            ambiguousFilePaths.add(node.filePath);
+          } else {
+            fileNodeByPath.set(node.filePath, node);
+          }
           break;
         case 'function':
           functionNodeCount += 1;
@@ -324,6 +407,121 @@ export function validateAnalysisGraph(
           violations.push(
             `Node "${node.qualifiedName}" snippet length (${String(node.snippet.length)}) exceeds cap (${String(snippetCap)}).`,
           );
+        }
+      }
+    }
+
+    const hasAnyNodeProv =
+      node.snippetStartLine !== undefined ||
+      node.snippetEndLine !== undefined ||
+      node.snippetTruncated !== undefined;
+
+    if (!hasSnippetProvenance) {
+      if (hasAnyNodeProv) {
+        violations.push(
+          `Legacy AnalysisOutput node "${node.qualifiedName}" must not supply snippet provenance fields without snippetProvenanceVersion.`,
+        );
+      }
+    } else {
+      const hasAllNodeProv =
+        node.snippetStartLine !== undefined &&
+        node.snippetEndLine !== undefined &&
+        node.snippetTruncated !== undefined;
+      if (!hasAllNodeProv) {
+        violations.push(
+          `Node "${node.qualifiedName}" is missing required snippet provenance fields.`,
+        );
+      } else if (node.nodeType === 'folder') {
+        if (
+          node.snippetStartLine !== null ||
+          node.snippetEndLine !== null ||
+          node.snippetTruncated !== null
+        ) {
+          violations.push(
+            `Folder node "${node.qualifiedName}" must have null snippetStartLine, snippetEndLine, and snippetTruncated.`,
+          );
+        }
+      } else {
+        if (typeof node.snippetTruncated !== 'boolean') {
+          violations.push(
+            `Non-folder node "${node.qualifiedName}" must have a boolean snippetTruncated.`,
+          );
+        }
+        if (node.snippet === '') {
+          if (node.snippetStartLine !== null || node.snippetEndLine !== null) {
+            violations.push(
+              `Empty snippet on node "${node.qualifiedName}" must have null snippetStartLine and snippetEndLine.`,
+            );
+          }
+          if (
+            node.nodeType === 'file' &&
+            node.snippetTruncated === false &&
+            (node.startLine !== 1 || node.endLine !== 1)
+          ) {
+            violations.push(
+              `Empty untruncated file node "${node.qualifiedName}" must have startLine=1 and endLine=1 (found ${String(node.startLine)}..${String(node.endLine)}).`,
+            );
+          }
+        } else if (node.snippet !== null) {
+          const sStart = node.snippetStartLine;
+          const sEnd = node.snippetEndLine;
+          if (
+            sStart === null ||
+            !Number.isSafeInteger(sStart) ||
+            sStart < 1 ||
+            sEnd === null ||
+            !Number.isSafeInteger(sEnd) ||
+            sEnd < sStart
+          ) {
+            violations.push(
+              `Node "${node.qualifiedName}" has invalid snippet line range (${String(sStart)}..${String(sEnd)}).`,
+            );
+          } else {
+            if (node.startLine !== null && sStart !== node.startLine) {
+              violations.push(
+                `Node "${node.qualifiedName}" snippetStartLine (${String(sStart)}) must match startLine (${String(node.startLine)}).`,
+              );
+            }
+            if (node.endLine !== null && sEnd > node.endLine) {
+              violations.push(
+                `Node "${node.qualifiedName}" snippetEndLine (${String(sEnd)}) exceeds endLine (${String(node.endLine)}).`,
+              );
+            }
+            const expectedLineSpan = countNodeSnippetRepresentedLines(node.snippet) - 1;
+            if (sEnd - sStart !== expectedLineSpan) {
+              violations.push(
+                `Node "${node.qualifiedName}" snippet range (${String(sStart)}..${String(sEnd)}) does not match represented line count (${String(expectedLineSpan + 1)}).`,
+              );
+            } else if (
+              node.endLine !== null &&
+              Number.isSafeInteger(node.endLine) &&
+              sEnd <= node.endLine
+            ) {
+              if (node.nodeType === 'file') {
+                const endsWithLf = node.snippet.endsWith('\n');
+                if (node.snippetTruncated === false) {
+                  const expectedFileEndDelta = endsWithLf ? 1 : 0;
+                  if (node.endLine - sEnd !== expectedFileEndDelta) {
+                    violations.push(
+                      `Complete file node "${node.qualifiedName}" endLine (${String(node.endLine)}) is inconsistent with snippetEndLine (${String(sEnd)})${endsWithLf ? ' plus trailing LF EOF slot' : ''}.`,
+                    );
+                  }
+                } else if (
+                  node.snippetTruncated === true &&
+                  endsWithLf &&
+                  node.endLine - sEnd < 1
+                ) {
+                  violations.push(
+                    `Truncated file node "${node.qualifiedName}" snippet ending in LF requires file endLine (${String(node.endLine)}) to exceed snippetEndLine (${String(sEnd)}).`,
+                  );
+                }
+              } else if (node.snippetTruncated === false && sEnd !== node.endLine) {
+                violations.push(
+                  `Complete declaration node "${node.qualifiedName}" snippetEndLine (${String(sEnd)}) must match endLine (${String(node.endLine)}).`,
+                );
+              }
+            }
+          }
         }
       }
     }
@@ -416,6 +614,166 @@ export function validateAnalysisGraph(
           violations.push(
             `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" snippet length (${String(edge.callSiteSnippet.length)}) exceeds cap (${String(maxCallSiteSnippetChars)}).`,
           );
+        }
+      }
+    }
+
+    const hasAnyEdgeProv =
+      edge.callSiteSnippetStartLine !== undefined ||
+      edge.callSiteSnippetEndLine !== undefined ||
+      edge.callSiteSnippetTruncated !== undefined;
+
+    if (!hasSnippetProvenance) {
+      if (hasAnyEdgeProv) {
+        violations.push(
+          `Legacy AnalysisOutput edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" must not supply call-site provenance fields without snippetProvenanceVersion.`,
+        );
+      }
+    } else {
+      const hasAllEdgeProv =
+        edge.callSiteSnippetStartLine !== undefined &&
+        edge.callSiteSnippetEndLine !== undefined &&
+        edge.callSiteSnippetTruncated !== undefined;
+      if (!hasAllEdgeProv) {
+        violations.push(
+          `Edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" is missing required call-site provenance fields.`,
+        );
+      } else if (edge.edgeType === 'IMPORTS') {
+        if (
+          edge.callSiteSnippetStartLine !== null ||
+          edge.callSiteSnippetEndLine !== null ||
+          edge.callSiteSnippetTruncated !== null
+        ) {
+          violations.push(
+            `IMPORTS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" must have null call-site provenance fields.`,
+          );
+        }
+      } else {
+        if (typeof edge.callSiteSnippetTruncated !== 'boolean') {
+          violations.push(
+            `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" must have a boolean callSiteSnippetTruncated.`,
+          );
+        }
+
+        let sourceFileNode: ExtractedNode | null = null;
+        const sourceNode = nodeMap.get(edge.sourceQualifiedName);
+        if (sourceNode !== undefined) {
+          if (sourceNode.nodeType === 'folder') {
+            violations.push(
+              `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" cannot originate from folder node "${sourceNode.qualifiedName}".`,
+            );
+          } else if (ambiguousFilePaths.has(sourceNode.filePath)) {
+            violations.push(
+              `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" has ambiguous source file identity for filePath "${sourceNode.filePath}".`,
+            );
+          } else {
+            const matchedFile = fileNodeByPath.get(sourceNode.filePath);
+            if (matchedFile === undefined) {
+              violations.push(
+                `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" is missing authoritative source file node for filePath "${sourceNode.filePath}".`,
+              );
+            } else {
+              sourceFileNode = matchedFile;
+            }
+          }
+        }
+
+        const fileStart = sourceFileNode?.startLine ?? null;
+        const fileEnd = sourceFileNode?.endLine ?? null;
+        const validFile =
+          sourceFileNode !== null &&
+          fileStart !== null &&
+          Number.isSafeInteger(fileStart) &&
+          fileStart >= 1 &&
+          fileEnd !== null &&
+          Number.isSafeInteger(fileEnd) &&
+          fileEnd >= fileStart
+            ? { filePath: sourceFileNode.filePath, startLine: fileStart, endLine: fileEnd }
+            : null;
+
+        const callSiteLine =
+          edge.callSiteLine !== null &&
+          Number.isSafeInteger(edge.callSiteLine) &&
+          edge.callSiteLine >= 1
+            ? edge.callSiteLine
+            : null;
+
+        let anchorInFileRange = false;
+        if (validFile !== null && callSiteLine !== null) {
+          if (callSiteLine < validFile.startLine || callSiteLine > validFile.endLine) {
+            violations.push(
+              `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" callSiteLine (${String(callSiteLine)}) falls outside source file "${validFile.filePath}" range (${String(validFile.startLine)}..${String(validFile.endLine)}).`,
+            );
+          } else {
+            anchorInFileRange = true;
+          }
+        }
+
+        if (edge.callSiteSnippet === '') {
+          if (edge.callSiteSnippetStartLine !== null || edge.callSiteSnippetEndLine !== null) {
+            violations.push(
+              `Empty CALLS snippet on "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" must have null snippet coordinates.`,
+            );
+          }
+        } else if (edge.callSiteSnippet !== null) {
+          const cStart = edge.callSiteSnippetStartLine;
+          const cEnd = edge.callSiteSnippetEndLine;
+          if (
+            cStart === null ||
+            !Number.isSafeInteger(cStart) ||
+            cStart < 1 ||
+            cEnd === null ||
+            !Number.isSafeInteger(cEnd) ||
+            cEnd < cStart
+          ) {
+            violations.push(
+              `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" has invalid snippet range (${String(cStart)}..${String(cEnd)}).`,
+            );
+          } else {
+            const anchorInSnippetRange =
+              callSiteLine !== null && callSiteLine >= cStart && callSiteLine <= cEnd;
+            if (callSiteLine !== null && !anchorInSnippetRange) {
+              violations.push(
+                `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" callSiteLine (${String(callSiteLine)}) falls outside snippet range (${String(cStart)}..${String(cEnd)}).`,
+              );
+            }
+            const expectedSlotSpan = countCallSiteSnippetLineSlots(edge.callSiteSnippet) - 1;
+            if (cEnd - cStart !== expectedSlotSpan) {
+              violations.push(
+                `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" snippet range (${String(cStart)}..${String(cEnd)}) does not match LF-separated line slot count (${String(expectedSlotSpan + 1)}).`,
+              );
+            }
+            if (validFile !== null) {
+              if (cStart < validFile.startLine || cEnd > validFile.endLine) {
+                violations.push(
+                  `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" snippet range (${String(cStart)}..${String(cEnd)}) falls outside source file "${validFile.filePath}" range (${String(validFile.startLine)}..${String(validFile.endLine)}).`,
+                );
+              } else if (callSiteLine !== null && anchorInFileRange && anchorInSnippetRange) {
+                const intendedStart = Math.max(
+                  validFile.startLine,
+                  callSiteLine - CALL_SITE_CONTEXT_LINES_EACH_SIDE,
+                );
+                const linesAfterAnchor = validFile.endLine - callSiteLine;
+                const intendedEnd =
+                  linesAfterAnchor <= CALL_SITE_CONTEXT_LINES_EACH_SIDE
+                    ? validFile.endLine
+                    : callSiteLine + CALL_SITE_CONTEXT_LINES_EACH_SIDE;
+
+                if (cStart < intendedStart || cEnd > intendedEnd) {
+                  violations.push(
+                    `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" snippet range (${String(cStart)}..${String(cEnd)}) exceeds maximum ±${String(CALL_SITE_CONTEXT_LINES_EACH_SIDE)}-line context window (${String(intendedStart)}..${String(intendedEnd)}).`,
+                  );
+                } else if (
+                  edge.callSiteSnippetTruncated === false &&
+                  (cStart !== intendedStart || cEnd !== intendedEnd)
+                ) {
+                  violations.push(
+                    `CALLS edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" is marked untruncated but snippet range (${String(cStart)}..${String(cEnd)}) does not cover complete intended context window (${String(intendedStart)}..${String(intendedEnd)}).`,
+                  );
+                }
+              }
+            }
+          }
         }
       }
     }

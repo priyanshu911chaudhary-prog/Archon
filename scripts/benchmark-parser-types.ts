@@ -1,6 +1,11 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { analysisStatsSchema, type AnalysisStats } from '@archon/shared';
+import {
+  SNIPPET_PROVENANCE_VERSION,
+  analysisStatsSchema,
+  type AnalysisStats,
+  type SnippetProvenanceVersion,
+} from '@archon/shared';
 import type { ParserRunMetrics, ParserRunnerState } from '../apps/worker/src/parser-runner.js';
 import type {
   AggregateEvaluationMetrics,
@@ -8,7 +13,12 @@ import type {
   RepositoryScoreResult,
 } from './eval-policy.js';
 
+/** Unchanged schema version for inventories, monitor summaries, lifecycle events, and fatal records. */
 export const BENCHMARK_SCHEMA_VERSION = 1 as const;
+export const LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION = 1 as const;
+export const PARENT_BENCHMARK_RECORD_SCHEMA_VERSION = 2 as const;
+export const SCORED_BENCHMARK_RECORD_SCHEMA_VERSION = 2 as const;
+export const AGGREGATED_BENCHMARK_REPORT_SCHEMA_VERSION = 2 as const;
 export const BENCHMARK_EVENT_PREFIX = 'ARCHON_BENCH_EVENT:' as const;
 
 export const PROVISIONAL_COMBINED_HEADROOM_BYTES = 410 * 1024 * 1024;
@@ -148,8 +158,7 @@ export interface ParentIterationRecord {
   readonly fatalEvent: ParentFatalEventRecord | null;
 }
 
-export interface ParentBenchmarkRunRecord {
-  readonly schemaVersion: 1;
+export interface ParentBenchmarkRunRecordBase {
   readonly runStatus: BenchmarkRunStatus;
   readonly parentTopology: ParentTopology;
   readonly parentRunnerMode: ParentRunnerMode;
@@ -187,6 +196,15 @@ export interface ParentBenchmarkRunRecord {
     readonly preFinalRecordWriteMaxRssKiB: number;
   };
 }
+
+export type ParentBenchmarkRunRecord =
+  | (ParentBenchmarkRunRecordBase & {
+      readonly schemaVersion: 1;
+    })
+  | (ParentBenchmarkRunRecordBase & {
+      readonly schemaVersion: 2;
+      readonly expectedSnippetProvenanceVersion: SnippetProvenanceVersion;
+    });
 
 export interface NumericSummary {
   readonly min: number | null;
@@ -271,7 +289,7 @@ export interface WindowsMonitorSummary {
 }
 
 export interface ScoredBenchmarkRunRecord {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly runId: string;
   readonly scoredAtUtc: string;
   /** Whether parser execution & scoring produced a valid graph without runtime failure. */
@@ -296,6 +314,8 @@ export interface ScoredBenchmarkRunRecord {
   readonly stats: AnalysisStats | null;
   readonly warningsCount: number | null;
   readonly graphDigest: string | null;
+  readonly snippetProvenanceVersion: SnippetProvenanceVersion | null;
+  readonly fullGraphDigest: string | null;
   readonly expectedWithLibDigest: string;
   readonly matchesWithLibReferenceDigest: boolean | null;
   readonly score: RepositoryScoreResult | null;
@@ -309,8 +329,11 @@ export interface AggregatedRepoBenchmarkSummary {
   readonly executionSucceededRuns: number;
   readonly acceptedRuns: number;
   readonly failedOrUnacceptedRuns: number;
+  readonly snippetProvenanceVersion: SnippetProvenanceVersion | null;
   readonly deterministicGraphDigest: boolean | null;
   readonly graphDigest: string | null;
+  readonly deterministicFullGraphDigest: boolean | null;
+  readonly fullGraphDigest: string | null;
   readonly matchesWithLibReferenceDigest: boolean | null;
   readonly childAnalysisDurationMs: NumericSummary;
   readonly endToEndDurationMs: NumericSummary;
@@ -325,12 +348,13 @@ export interface AggregatedRepoBenchmarkSummary {
 }
 
 export interface AggregatedBenchmarkReport {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly generatedAtUtc: string;
   readonly complete: boolean;
   readonly accepted: boolean;
   readonly hasFailures: boolean;
   readonly hasUnacceptedRuns: boolean;
+  readonly snippetProvenanceVersion: SnippetProvenanceVersion | null;
   readonly expectedReposCount: number;
   readonly expectedRunsPerRepo: number;
   readonly totalRunsProvided: number;
@@ -675,8 +699,23 @@ export function validateParentBenchmarkRunRecord(
   if (!isPlainObject(raw)) {
     throw new BenchmarkError(`${label} must be a JSON object.`);
   }
-  if (raw.schemaVersion !== BENCHMARK_SCHEMA_VERSION) {
-    throw new BenchmarkError(`${label}.schemaVersion must be 1.`);
+  if (
+    raw.schemaVersion !== LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION &&
+    raw.schemaVersion !== PARENT_BENCHMARK_RECORD_SCHEMA_VERSION
+  ) {
+    throw new BenchmarkError(`${label}.schemaVersion must be 1 or 2.`);
+  }
+  const schemaVersion: 1 | 2 = raw.schemaVersion;
+  if (schemaVersion === LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION) {
+    if (raw.expectedSnippetProvenanceVersion !== undefined) {
+      throw new BenchmarkError(
+        `${label}.expectedSnippetProvenanceVersion is not permitted on legacy schemaVersion 1 parent records.`,
+      );
+    }
+  } else if (raw.expectedSnippetProvenanceVersion !== SNIPPET_PROVENANCE_VERSION) {
+    throw new BenchmarkError(
+      `${label}.expectedSnippetProvenanceVersion must be 1 on schemaVersion 2 parent records.`,
+    );
   }
   const runStatus = raw.runStatus;
   if (runStatus !== 'success' && runStatus !== 'error' && runStatus !== 'fatal') {
@@ -847,8 +886,7 @@ export function validateParentBenchmarkRunRecord(
     });
   }
 
-  return {
-    schemaVersion: 1,
+  const base: ParentBenchmarkRunRecordBase = {
     runStatus,
     parentTopology: 'lightweight-parser-only-parent',
     parentRunnerMode,
@@ -865,6 +903,17 @@ export function validateParentBenchmarkRunRecord(
     parentStartup,
     iterations,
     parentMemoryBeforeFinalRecordWrite,
+  };
+  if (schemaVersion === PARENT_BENCHMARK_RECORD_SCHEMA_VERSION) {
+    return {
+      ...base,
+      schemaVersion: PARENT_BENCHMARK_RECORD_SCHEMA_VERSION,
+      expectedSnippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+    };
+  }
+  return {
+    ...base,
+    schemaVersion: LEGACY_BENCHMARK_ARTIFACT_SCHEMA_VERSION,
   };
 }
 

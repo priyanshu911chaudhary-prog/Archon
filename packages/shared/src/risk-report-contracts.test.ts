@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS,
+  DEFAULT_MAX_FILE_SNIPPET_CHARS,
+  DEFAULT_MAX_SYMBOL_SNIPPET_CHARS,
+  SNIPPET_PROVENANCE_VERSION,
+} from './analysis-contracts.js';
+import {
   DEFAULT_BLAST_RADIUS_MAX_DEPTH,
   MAX_BLAST_RADIUS_MAX_DEPTH,
   MIN_BLAST_RADIUS_MAX_DEPTH,
@@ -7,6 +13,7 @@ import {
 import { MAX_HUB_THRESHOLD, MIN_HUB_THRESHOLD } from './graph-query-contracts.js';
 import {
   RISK_REPORT_DEGRADATION_REASONS,
+  RISK_REPORT_INSUFFICIENT_EVIDENCE_REASONS,
   RISK_REPORT_MAX_AFFECTED_COMPONENTS,
   RISK_REPORT_MAX_CALL_SITE_CANDIDATES,
   RISK_REPORT_MAX_CALL_SITE_SNIPPET_CHARS,
@@ -29,6 +36,7 @@ import {
   riskReportDeterministicFactsSchema,
   riskReportEvidenceCatalogEntrySchema,
   riskReportEvidenceCoverageSchema,
+  riskReportInternalCallSiteCandidateSchema,
   riskReportInternalCandidateEvidenceSchema,
   riskReportInternalEvidenceBundleSchema,
   riskReportInternalNodeCandidateSchema,
@@ -788,6 +796,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
         filePath: 'src/vanilla.ts',
         callSiteLine: 14,
         persistedCallSiteSnippet: 'createStore()',
+        callSiteSnippetStartLine: 14,
+        callSiteSnippetEndLine: 14,
+        callSiteSnippetTruncated: true,
       }).success,
     ).toBe(true);
     expect(
@@ -801,11 +812,15 @@ describe('packages/shared/src/risk-report-contracts', () => {
         filePath: 'src/react.ts',
         callSiteLine: 14,
         persistedCallSiteSnippet: 'createStore()',
+        callSiteSnippetStartLine: 14,
+        callSiteSnippetEndLine: 14,
+        callSiteSnippetTruncated: true,
         isMultilineSnippet: true,
       }).success,
     ).toBe(false);
 
     const validBundle = {
+      graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
       repository: det.repository,
       target: det.target,
       blastRadius: det.blastRadius,
@@ -823,6 +838,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
         persistedStartLine: 10,
         persistedEndLine: 30,
         persistedSnippet: 'export function createStore() {}',
+        snippetStartLine: 10,
+        snippetEndLine: 10,
+        snippetTruncated: true,
       },
       impactedNodeCandidates: [
         {
@@ -839,6 +857,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
           persistedStartLine: 1,
           persistedEndLine: 20,
           persistedSnippet: 'export function useStore() {}',
+          snippetStartLine: 1,
+          snippetEndLine: 1,
+          snippetTruncated: true,
         },
       ],
       callSiteCandidates: [
@@ -852,6 +873,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
           filePath: 'src/react.ts',
           callSiteLine: 14,
           persistedCallSiteSnippet: 'createStore()',
+          callSiteSnippetStartLine: 14,
+          callSiteSnippetEndLine: 14,
+          callSiteSnippetTruncated: true,
         },
       ],
       omittedImpactedNodesBySelectionCap: 0,
@@ -1304,6 +1328,7 @@ describe('packages/shared/src/risk-report-contracts', () => {
     const nodeB = makeUuid('dddddddd', 2);
 
     const validTwoBundle = {
+      graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
       repository: detTwo.repository,
       target: detTwo.target,
       blastRadius: detTwo.blastRadius,
@@ -1321,6 +1346,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
         persistedStartLine: 10,
         persistedEndLine: 30,
         persistedSnippet: 'export function createStore() {}',
+        snippetStartLine: 10,
+        snippetEndLine: 10,
+        snippetTruncated: true,
       },
       impactedNodeCandidates: [
         {
@@ -1337,6 +1365,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
           persistedStartLine: 1,
           persistedEndLine: 10,
           persistedSnippet: 'export function callerA() {}',
+          snippetStartLine: 1,
+          snippetEndLine: 1,
+          snippetTruncated: true,
         },
         {
           kind: 'node_snippet' as const,
@@ -1352,6 +1383,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
           persistedStartLine: 1,
           persistedEndLine: 10,
           persistedSnippet: 'export function callerB() {}',
+          snippetStartLine: 1,
+          snippetEndLine: 1,
+          snippetTruncated: true,
         },
       ],
       callSiteCandidates: [],
@@ -1494,6 +1528,9 @@ describe('packages/shared/src/risk-report-contracts', () => {
       persistedStartLine: null,
       persistedEndLine: null,
       persistedSnippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
     };
     expect(riskReportInternalNodeCandidateSchema.safeParse(validFolderCandidate).success).toBe(
       true,
@@ -2101,5 +2138,694 @@ describe('packages/shared/src/risk-report-contracts', () => {
       ['analysis', 'status'],
       /totalImpactedNodes is 0/,
     );
+  });
+
+  it('enforces internal provenance v1 and historical marker-NULL contract invariants (Batch 7.3A.2c)', () => {
+    const detFive = makeDeterministicFacts({ emptyCatalog: true, totalImpactedNodes: 5 });
+    const idFile = makeUuid('60000000', 1);
+    const idEmptyFile = makeUuid('60000000', 2);
+    const idTruncFile = makeUuid('60000000', 3);
+    const idEmptyDecl = makeUuid('60000000', 4);
+    const idFolder = makeUuid('60000000', 5);
+    const edgeTrailing = makeUuid('70000000', 1);
+    const edgeAsym = makeUuid('70000000', 2);
+    const edgeEmpty = makeUuid('70000000', 3);
+    const edgeSameText = makeUuid('70000000', 4);
+
+    const completeFileCandidate = {
+      kind: 'node_snippet' as const,
+      role: 'impacted_node' as const,
+      nodeId: idFile,
+      nodeType: 'file' as const,
+      qualifiedName: 'file:src/a.ts',
+      filePath: 'src/a.ts',
+      isExported: false,
+      hop: 1,
+      isHub: false,
+      inDegreeDistinct: 0,
+      persistedStartLine: 1,
+      persistedEndLine: 3, // 2 content lines + trailing LF EOF slot
+      persistedSnippet: 'const a = 1;\nconst b = 2;\n',
+      snippetStartLine: 1,
+      snippetEndLine: 2,
+      snippetTruncated: false,
+    };
+    const emptyUntruncatedFile = {
+      ...completeFileCandidate,
+      nodeId: idEmptyFile,
+      qualifiedName: 'file:src/empty.ts',
+      filePath: 'src/empty.ts',
+      persistedEndLine: 1,
+      persistedSnippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: false,
+    };
+    const truncatedFileCandidate = {
+      ...completeFileCandidate,
+      nodeId: idTruncFile,
+      qualifiedName: 'file:src/trunc.ts',
+      filePath: 'src/trunc.ts',
+      persistedEndLine: 5,
+      persistedSnippet: 'const a = 1;\n',
+      snippetStartLine: 1,
+      snippetEndLine: 1,
+      snippetTruncated: true,
+    };
+    const emptyTruncatedDecl = {
+      kind: 'node_snippet' as const,
+      role: 'impacted_node' as const,
+      nodeId: idEmptyDecl,
+      nodeType: 'function' as const,
+      qualifiedName: 'src/a.ts::fn:emptyCap',
+      filePath: 'src/a.ts',
+      isExported: true,
+      hop: 1,
+      isHub: false,
+      inDegreeDistinct: 0,
+      persistedStartLine: 2,
+      persistedEndLine: 4,
+      persistedSnippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: true,
+    };
+    const folderCandidate = {
+      kind: 'node_snippet' as const,
+      role: 'impacted_node' as const,
+      nodeId: idFolder,
+      nodeType: 'folder' as const,
+      qualifiedName: 'folder:src',
+      filePath: 'src',
+      isExported: false,
+      hop: 1,
+      isHub: false,
+      inDegreeDistinct: 0,
+      persistedStartLine: null,
+      persistedEndLine: null,
+      persistedSnippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
+    };
+
+    const validV1Target = {
+      kind: 'node_snippet' as const,
+      role: 'target' as const,
+      nodeId: NODE_ID,
+      nodeType: 'function' as const,
+      qualifiedName: 'src/vanilla.ts::fn:createStore',
+      filePath: 'src/vanilla.ts',
+      isExported: true,
+      hop: 0,
+      isHub: false,
+      inDegreeDistinct: 1,
+      persistedStartLine: 10,
+      persistedEndLine: 12,
+      persistedSnippet: 'export function createStore() {\n  return {};\n}',
+      snippetStartLine: 10,
+      snippetEndLine: 12,
+      snippetTruncated: false,
+    };
+
+    const trailingSlotCall = {
+      kind: 'call_site' as const,
+      edgeId: edgeTrailing,
+      sourceNodeId: idFile,
+      targetNodeId: NODE_ID,
+      sourceQualifiedName: 'file:src/a.ts',
+      targetQualifiedName: 'src/vanilla.ts::fn:createStore',
+      filePath: 'src/a.ts',
+      callSiteLine: 2,
+      persistedCallSiteSnippet: 'const a = 1;\ncreateStore();\n', // 3 line slots: L1, L2, trailing empty L3
+      callSiteSnippetStartLine: 1,
+      callSiteSnippetEndLine: 3,
+      callSiteSnippetTruncated: false,
+    };
+    const asymmetricCall = {
+      ...trailingSlotCall,
+      edgeId: edgeAsym,
+      callSiteLine: 10,
+      persistedCallSiteSnippet: 'line8\nline9\ncall();\nline11', // 4 slots: L8..L11
+      callSiteSnippetStartLine: 8,
+      callSiteSnippetEndLine: 11,
+      callSiteSnippetTruncated: true,
+    };
+    const emptyCall = {
+      ...trailingSlotCall,
+      edgeId: edgeEmpty,
+      callSiteLine: 12,
+      persistedCallSiteSnippet: '',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: true,
+    };
+    // Distinct CALLS edge with identical filePath, line, range & snippet text (e.g. foo(bar()))
+    const distinctIdenticalTextCall = {
+      ...asymmetricCall,
+      edgeId: edgeSameText,
+      targetNodeId: idEmptyDecl,
+      targetQualifiedName: 'src/a.ts::fn:emptyCap',
+    };
+
+    const validV1Bundle = {
+      graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+      repository: detFive.repository,
+      target: detFive.target,
+      blastRadius: detFive.blastRadius,
+      targetCandidate: validV1Target,
+      impactedNodeCandidates: [
+        completeFileCandidate,
+        emptyUntruncatedFile,
+        truncatedFileCandidate,
+        emptyTruncatedDecl,
+        folderCandidate,
+      ],
+      callSiteCandidates: [trailingSlotCall, asymmetricCall, emptyCall, distinctIdenticalTextCall],
+      omittedImpactedNodesBySelectionCap: 0,
+      additionalCallSitesBeyondCap: false,
+    };
+    expect(riskReportInternalEvidenceBundleSchema.safeParse(validV1Bundle).success).toBe(true);
+
+    // Valid genuine historical marker-NULL bundle (all provenance fields NULL; permissive null non-folder snippet)
+    const detOne = makeDeterministicFacts({ emptyCatalog: true, totalImpactedNodes: 1 });
+    const validHistoricalBundle = {
+      graphProvenanceVersion: null,
+      repository: detOne.repository,
+      target: detOne.target,
+      blastRadius: detOne.blastRadius,
+      targetCandidate: {
+        ...validV1Target,
+        persistedSnippet: null,
+        snippetStartLine: null,
+        snippetEndLine: null,
+        snippetTruncated: null,
+      },
+      impactedNodeCandidates: [
+        {
+          ...completeFileCandidate,
+          snippetStartLine: null,
+          snippetEndLine: null,
+          snippetTruncated: null,
+        },
+      ],
+      callSiteCandidates: [
+        {
+          ...trailingSlotCall,
+          callSiteSnippetStartLine: null,
+          callSiteSnippetEndLine: null,
+          callSiteSnippetTruncated: null,
+        },
+      ],
+      omittedImpactedNodesBySelectionCap: 0,
+      additionalCallSitesBeyondCap: false,
+    };
+    expect(riskReportInternalEvidenceBundleSchema.safeParse(validHistoricalBundle).success).toBe(
+      true,
+    );
+
+    // Missing & unsupported graphProvenanceVersion rejected
+    const { graphProvenanceVersion: _omitMarker, ...bundleMissingMarker } = validV1Bundle;
+    expect(riskReportInternalEvidenceBundleSchema.safeParse(bundleMissingMarker).success).toBe(
+      false,
+    );
+    for (const badVersion of [0, -1, 2, '1', undefined]) {
+      expect(
+        riskReportInternalEvidenceBundleSchema.safeParse({
+          ...validV1Bundle,
+          graphProvenanceVersion: badVersion,
+        }).success,
+      ).toBe(false);
+    }
+
+    // Mixed marker/row metadata rejected in both directions
+    expectFailureWithIssue(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        ...validV1Bundle,
+        targetCandidate: {
+          ...validV1Target,
+          snippetStartLine: null,
+          snippetEndLine: null,
+          snippetTruncated: null,
+        },
+      }),
+      ['targetCandidate', 'snippetTruncated'],
+    );
+    expectFailureWithIssue(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        ...validV1Bundle,
+        callSiteCandidates: [
+          {
+            ...trailingSlotCall,
+            callSiteSnippetStartLine: null,
+            callSiteSnippetEndLine: null,
+            callSiteSnippetTruncated: null,
+          },
+        ],
+      }),
+      ['callSiteCandidates', 0, 'callSiteSnippetTruncated'],
+    );
+    expectFailureWithIssue(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        ...validHistoricalBundle,
+        impactedNodeCandidates: [completeFileCandidate],
+      }),
+      ['impactedNodeCandidates', 0, 'snippetTruncated'],
+    );
+    expectFailureWithIssue(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        ...validHistoricalBundle,
+        callSiteCandidates: [trailingSlotCall],
+      }),
+      ['callSiteCandidates', 0, 'callSiteSnippetTruncated'],
+    );
+
+    // Versioned non-folder NULL snippet is corruption; folder with non-null provenance rejected
+    expectFailureWithIssue(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        ...validV1Bundle,
+        targetCandidate: {
+          ...validV1Target,
+          persistedSnippet: null,
+          snippetStartLine: null,
+          snippetEndLine: null,
+          snippetTruncated: true,
+        },
+      }),
+      ['targetCandidate', 'persistedSnippet'],
+    );
+    expectFailureWithIssue(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...folderCandidate,
+        snippetTruncated: false,
+      }),
+      ['snippetTruncated'],
+    );
+
+    // Per-node UTF-16 caps: file 8192 OK / 8193 fail; declaration 4096 OK / 4097 fail; CALLS 512 OK / 513 fail
+    expect(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...completeFileCandidate,
+        persistedEndLine: 1,
+        persistedSnippet: 'f'.repeat(DEFAULT_MAX_FILE_SNIPPET_CHARS),
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...completeFileCandidate,
+        persistedEndLine: 1,
+        persistedSnippet: 'f'.repeat(DEFAULT_MAX_FILE_SNIPPET_CHARS + 1),
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...validV1Target,
+        persistedEndLine: 10,
+        persistedSnippet: 'd'.repeat(DEFAULT_MAX_SYMBOL_SNIPPET_CHARS),
+        snippetStartLine: 10,
+        snippetEndLine: 10,
+        snippetTruncated: false,
+      }).success,
+    ).toBe(true);
+    expectFailureWithIssue(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...validV1Target,
+        persistedEndLine: 10,
+        persistedSnippet: 'd'.repeat(DEFAULT_MAX_SYMBOL_SNIPPET_CHARS + 1),
+        snippetStartLine: 10,
+        snippetEndLine: 10,
+        snippetTruncated: false,
+      }),
+      ['persistedSnippet'],
+      /4096/,
+    );
+    expect(
+      riskReportInternalCallSiteCandidateSchema.safeParse({
+        ...asymmetricCall,
+        persistedCallSiteSnippet: 'c'.repeat(DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS),
+        callSiteSnippetStartLine: 10,
+        callSiteSnippetEndLine: 10,
+        callSiteSnippetTruncated: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      riskReportInternalCallSiteCandidateSchema.safeParse({
+        ...asymmetricCall,
+        persistedCallSiteSnippet: 'c'.repeat(DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS + 1),
+        callSiteSnippetStartLine: 10,
+        callSiteSnippetEndLine: 10,
+        callSiteSnippetTruncated: true,
+      }).success,
+    ).toBe(false);
+
+    // Positive controls: empty declaration & CALLS snippets allow either explicit boolean truncation flag,
+    // and valid whitespace-only snippets pass when given coherent non-null coordinates
+    expect(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...emptyTruncatedDecl,
+        snippetTruncated: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      riskReportInternalCallSiteCandidateSchema.safeParse({
+        ...emptyCall,
+        callSiteSnippetTruncated: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      riskReportInternalNodeCandidateSchema.safeParse({
+        ...validV1Target,
+        persistedStartLine: 10,
+        persistedEndLine: 10,
+        persistedSnippet: '   ',
+        snippetStartLine: 10,
+        snippetEndLine: 10,
+        snippetTruncated: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      riskReportInternalCallSiteCandidateSchema.safeParse({
+        ...asymmetricCall,
+        persistedCallSiteSnippet: '   ',
+        callSiteSnippetStartLine: 10,
+        callSiteSnippetEndLine: 10,
+        callSiteSnippetTruncated: true,
+      }).success,
+    ).toBe(true);
+
+    // Genuinely omitted required provenance properties rejected
+    const { snippetTruncated: _omitNodeTrunc, ...nodeMissingProvProp } = validV1Target;
+    expect(riskReportInternalNodeCandidateSchema.safeParse(nodeMissingProvProp).success).toBe(
+      false,
+    );
+    const { callSiteSnippetTruncated: _omitCallTrunc, ...callMissingProvProp } = asymmetricCall;
+    expect(riskReportInternalCallSiteCandidateSchema.safeParse(callMissingProvProp).success).toBe(
+      false,
+    );
+
+    // Duplicate internal edgeId rejected; distinct identical-text node candidates with unique identities remain valid
+    expectFailureWithIssue(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        ...validV1Bundle,
+        callSiteCandidates: [trailingSlotCall, { ...asymmetricCall, edgeId: edgeTrailing }],
+      }),
+      ['callSiteCandidates', 1, 'edgeId'],
+      /Duplicate edgeId/,
+    );
+    const detTwo = makeDeterministicFacts({ emptyCatalog: true, totalImpactedNodes: 2 });
+    const identicalTextDeclA = {
+      ...validV1Target,
+      role: 'impacted_node' as const,
+      hop: 1,
+      nodeId: makeUuid('61000000', 1),
+      qualifiedName: 'src/a.ts::fn:dupTextA',
+      filePath: 'src/a.ts',
+    };
+    const identicalTextDeclB = {
+      ...identicalTextDeclA,
+      nodeId: makeUuid('61000000', 2),
+      qualifiedName: 'src/a.ts::fn:dupTextB',
+    };
+    expect(
+      riskReportInternalEvidenceBundleSchema.safeParse({
+        graphProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+        repository: detTwo.repository,
+        target: detTwo.target,
+        blastRadius: detTwo.blastRadius,
+        targetCandidate: validV1Target,
+        impactedNodeCandidates: [identicalTextDeclA, identicalTextDeclB],
+        callSiteCandidates: [],
+        omittedImpactedNodesBySelectionCap: 0,
+        additionalCallSitesBeyondCap: false,
+      }).success,
+    ).toBe(true);
+
+    // Node provenance structural & semantic rejections
+    for (const badNode of [
+      { ...validV1Target, snippetEndLine: null }, // partial coordinate pair
+      { ...validV1Target, snippetTruncated: null }, // coordinates without flag
+      { ...validV1Target, persistedSnippet: '   ', snippetStartLine: null, snippetEndLine: null }, // whitespace != empty
+      { ...emptyUntruncatedFile, persistedEndLine: 2 }, // empty untruncated file endLine != 1
+      { ...emptyTruncatedDecl, snippetStartLine: 2, snippetEndLine: 2 }, // empty with coords
+      { ...completeFileCandidate, persistedStartLine: 2, snippetStartLine: 2, snippetEndLine: 3 }, // file startLine != 1
+      { ...completeFileCandidate, persistedEndLine: 2 }, // complete file trailing LF EOF-slot mismatch
+      { ...truncatedFileCandidate, persistedEndLine: 1 }, // truncated file trailing LF at endLine
+      { ...validV1Target, snippetStartLine: 11, snippetEndLine: 12 }, // snippetStartLine != persistedStartLine
+      { ...validV1Target, snippetEndLine: 11, snippetTruncated: false }, // complete decl endLine mismatch
+      { ...validV1Target, persistedSnippet: 'only-one-line' }, // represented line count mismatch
+      { ...validV1Target, persistedSnippet: 'a\r\nb\r\nc' }, // CR corruption
+      { ...validV1Target, persistedSnippet: 'a\u0000\nb\nc' }, // NUL corruption
+      { ...validV1Target, persistedEndLine: 2_147_483_648 }, // PG int32 overflow
+    ]) {
+      expect(riskReportInternalNodeCandidateSchema.safeParse(badNode).success).toBe(false);
+    }
+
+    // CALLS provenance structural & semantic rejections + PG int32 near-max positive control
+    for (const badCall of [
+      { ...asymmetricCall, callSiteSnippetEndLine: null }, // partial pair
+      { ...asymmetricCall, callSiteSnippetTruncated: null }, // missing flag
+      { ...emptyCall, callSiteSnippetStartLine: 12, callSiteSnippetEndLine: 12 }, // empty with coords
+      {
+        ...asymmetricCall,
+        persistedCallSiteSnippet: '   ',
+        callSiteSnippetStartLine: null,
+        callSiteSnippetEndLine: null,
+      }, // whitespace != empty
+      { ...asymmetricCall, callSiteLine: 12 }, // anchor outside [8, 11]
+      {
+        ...asymmetricCall,
+        callSiteLine: 14,
+        callSiteSnippetStartLine: 8,
+        callSiteSnippetEndLine: 14,
+        persistedCallSiteSnippet: '1\n2\n3\n4\n5\n6\n7',
+      }, // 14 - 8 = 6 > 5
+      {
+        ...asymmetricCall,
+        callSiteLine: 8,
+        callSiteSnippetStartLine: 8,
+        callSiteSnippetEndLine: 14,
+        persistedCallSiteSnippet: '1\n2\n3\n4\n5\n6\n7',
+      }, // 14 - 8 = 6 > 5
+      { ...asymmetricCall, callSiteSnippetTruncated: false }, // untruncated window skipping L5..L7
+      { ...trailingSlotCall, callSiteSnippetEndLine: 2 }, // ignores trailing empty LF slot
+      { ...asymmetricCall, persistedCallSiteSnippet: 'a\r\nb\r\nc\r\nd' }, // CR corruption
+      { ...asymmetricCall, persistedCallSiteSnippet: 'a\u0000\nb\nc\nd' }, // NUL corruption
+      { ...asymmetricCall, callSiteLine: 2_147_483_648 }, // PG int32 overflow
+    ]) {
+      expect(riskReportInternalCallSiteCandidateSchema.safeParse(badCall).success).toBe(false);
+    }
+
+    // Near PG int32 max safe arithmetic control
+    expect(
+      riskReportInternalCallSiteCandidateSchema.safeParse({
+        ...asymmetricCall,
+        callSiteLine: 2_147_483_647,
+        persistedCallSiteSnippet: 'l1\nl2\nl3\nl4\nl5\ncall()',
+        callSiteSnippetStartLine: 2_147_483_642,
+        callSiteSnippetEndLine: 2_147_483_647,
+        callSiteSnippetTruncated: false,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('enforces NO_DEPENDENT_EVIDENCE and complete four-case public status precedence (Batch 7.3A.2c)', () => {
+    expect(RISK_REPORT_INSUFFICIENT_EVIDENCE_REASONS).toEqual([
+      'NO_IMPACTED_NODES',
+      'NO_ELIGIBLE_EVIDENCE',
+      'NO_DEPENDENT_EVIDENCE',
+    ]);
+
+    const detWithBoth = makeDeterministicFacts({ emptyCatalog: false, totalImpactedNodes: 1 });
+    const detZeroEmpty = makeDeterministicFacts({ emptyCatalog: true, totalImpactedNodes: 0 });
+    const detImpactEmpty = makeDeterministicFacts({ emptyCatalog: true, totalImpactedNodes: 1 });
+
+    // Case 3 fixture: positive impact (totalImpactedNodes = 1), target-only [E0] catalog
+    const detTargetOnlyWithImpact = {
+      ...detImpactEmpty,
+      evidenceCatalog: [detWithBoth.evidenceCatalog[0]],
+      evidenceCoverage: {
+        ...detImpactEmpty.evidenceCoverage,
+        includedTargetEvidence: 1 as const,
+        excludedUnavailableSnippet: 1,
+        serializedModelEvidenceUtf8Bytes: 256,
+      },
+    };
+    expect(riskReportDeterministicFactsSchema.safeParse(detTargetOnlyWithImpact).success).toBe(
+      true,
+    );
+
+    // Case 4 dependent-only fixture (no target E0): impacted-node [E1] only
+    const impactedEntryE1 = {
+      evidenceId: 'E1',
+      kind: 'node_snippet' as const,
+      role: 'impacted_node' as const,
+      nodeId: CALLER_ID,
+      nodeType: 'function' as const,
+      qualifiedName: 'src/react.ts::fn:useStore',
+      filePath: 'src/react.ts',
+      startLine: 1,
+      endLine: 15,
+    };
+    const detImpactedOnlyNoTarget = {
+      ...detImpactEmpty,
+      evidenceCatalog: [impactedEntryE1],
+      evidenceCoverage: {
+        ...detImpactEmpty.evidenceCoverage,
+        includedTargetEvidence: 0 as const,
+        includedImpactedNodeEvidence: 1,
+        excludedUnavailableSnippet: 1,
+        serializedModelEvidenceUtf8Bytes: 300,
+      },
+    };
+    // Case 4 dependent-only fixture (no target E0): call-site [C1] only
+    const detCallSiteOnlyNoTarget = {
+      ...detImpactEmpty,
+      evidenceCatalog: [detWithBoth.evidenceCatalog[1]],
+      evidenceCoverage: {
+        ...detImpactEmpty.evidenceCoverage,
+        selectedCallSiteCandidates: 1,
+        includedTargetEvidence: 0 as const,
+        includedCallSiteEvidence: 1,
+        excludedUnavailableSnippet: 2,
+        serializedModelEvidenceUtf8Bytes: 300,
+      },
+    };
+
+    // Valid Case 3: NO_DEPENDENT_EVIDENCE preserves valid target-only [E0] catalog
+    const validNoDependent = {
+      deterministic: detTargetOnlyWithImpact,
+      analysis: {
+        status: 'insufficient_evidence' as const,
+        model: null,
+        riskLevel: 'unknown' as const,
+        reasonCode: 'NO_DEPENDENT_EVIDENCE' as const,
+        explanation:
+          'Static dependents exist, but only target evidence was eligible after verification.',
+        affectedComponents: [],
+        migrationChecklist: [],
+        limitations: SERVER_LIMITATIONS,
+      },
+      citations: [],
+    };
+    expect(riskReportResponseSchema.safeParse(validNoDependent).success).toBe(true);
+    expect(validNoDependent.deterministic.evidenceCatalog).toHaveLength(1);
+
+    // Target-only [E0] with positive impact MUST reject generated, degraded, and NO_ELIGIBLE_EVIDENCE
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        ...makeValidGeneratedResponse(),
+        deterministic: detTargetOnlyWithImpact,
+      }),
+      ['deterministic', 'evidenceCatalog'],
+      /at least one dependent evidence item/,
+    );
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        deterministic: detTargetOnlyWithImpact,
+        analysis: {
+          status: 'degraded',
+          model: 'gemini-2.5-flash',
+          riskLevel: 'unknown',
+          degradationReason: 'CITATION_VALIDATION_FAILED',
+          explanation: 'Should not degrade when no dependent evidence exists.',
+          affectedComponents: [],
+          migrationChecklist: [],
+          limitations: SERVER_LIMITATIONS,
+        },
+        citations: [],
+      }),
+      ['analysis', 'status'],
+      /at least one dependent evidence item/,
+    );
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        ...validNoDependent,
+        analysis: { ...validNoDependent.analysis, reasonCode: 'NO_ELIGIBLE_EVIDENCE' },
+      }),
+      ['analysis', 'reasonCode'],
+      /empty finalized evidenceCatalog/,
+    );
+
+    // NO_DEPENDENT_EVIDENCE rejected when impact is 0, catalog is empty, or dependent evidence is present
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        ...validNoDependent,
+        deterministic: detZeroEmpty,
+      }),
+      ['analysis', 'reasonCode'],
+      /NO_IMPACTED_NODES takes precedence/,
+    );
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        ...validNoDependent,
+        deterministic: detImpactEmpty,
+      }),
+      ['analysis', 'reasonCode'],
+      /NO_ELIGIBLE_EVIDENCE takes precedence/,
+    );
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        ...validNoDependent,
+        deterministic: detWithBoth,
+      }),
+      ['analysis', 'reasonCode'],
+      /target evidence only/,
+    );
+    expectFailureWithIssue(
+      riskReportResponseSchema.safeParse({
+        ...validNoDependent,
+        deterministic: detImpactedOnlyNoTarget,
+      }),
+      ['analysis', 'reasonCode'],
+      /target evidence only/,
+    );
+
+    // Case 4 without target E0: generated & degraded succeed when dependent evidence ([E1] or [C1]) is present
+    const genFromImpactedOnly = {
+      deterministic: detImpactedOnlyNoTarget,
+      analysis: {
+        status: 'generated' as const,
+        model: 'gemini-2.5-flash',
+        riskLevel: 'medium' as const,
+        summary: { text: 'Impacted caller relies on target.', evidenceIds: ['E1'] },
+        riskExplanation: { text: 'Direct caller snippet confirms usage.', evidenceIds: ['E1'] },
+        affectedComponents: [],
+        migrationChecklist: [],
+        limitations: SERVER_LIMITATIONS,
+      },
+      citations: [
+        {
+          evidenceId: 'E1',
+          kind: 'node_snippet' as const,
+          nodeId: CALLER_ID,
+          filePath: 'src/react.ts',
+          startLine: 1,
+          endLine: 15,
+        },
+      ],
+    };
+    expect(riskReportResponseSchema.safeParse(genFromImpactedOnly).success).toBe(true);
+    expect(
+      riskReportResponseSchema.safeParse({
+        deterministic: detCallSiteOnlyNoTarget,
+        analysis: {
+          status: 'degraded' as const,
+          model: 'gemini-2.5-flash',
+          riskLevel: 'unknown' as const,
+          degradationReason: 'OUTPUT_SCHEMA_INVALID' as const,
+          explanation: 'Recovered after schema failure.',
+          affectedComponents: [],
+          migrationChecklist: [],
+          limitations: SERVER_LIMITATIONS,
+        },
+        citations: [],
+      }).success,
+    ).toBe(true);
   });
 });

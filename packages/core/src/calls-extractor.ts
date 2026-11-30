@@ -3,6 +3,7 @@ import { ts } from 'ts-morph';
 import { compareCodePoint } from './discovery.js';
 import { CoreAnalysisError } from './errors.js';
 import { findEnclosingScopeQualifiedName, type DeclarationNodeIndex } from './node-extractor.js';
+import { PhysicalLineIndex, sliceWindowSurrogateSafe } from './physical-line-index.js';
 import type { AnalysisProjectContext } from './project.js';
 import { DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS, type ExtractedEdge } from './types.js';
 
@@ -39,139 +40,129 @@ export function validateMaxCallSiteSnippetChars(value: number | undefined): numb
   return value;
 }
 
-class SourceTextIndex {
-  private readonly lineStarts: readonly number[];
-  private readonly normalizedLines: readonly string[];
+interface CallSiteSnippetWithProvenance {
+  readonly callSiteSnippet: string;
+  readonly callSiteSnippetStartLine: number | null;
+  readonly callSiteSnippetEndLine: number | null;
+  readonly callSiteSnippetTruncated: boolean;
+}
 
-  constructor(private readonly text: string) {
-    const starts: number[] = [0];
-    const lines: string[] = [];
-    let lineStart = 0;
+/**
+ * Builds an LF-normalized context window (up to ±5 lines around `callSiteLine`) bounded to
+ * `maxChars`, recording exact selected window line bounds and whether the intended ±5-line
+ * context window (or center line) was clipped by `maxChars`.
+ */
+function extractCallSiteSnippetWithProvenance(
+  lineIndex: PhysicalLineIndex,
+  callSiteLine: number,
+  callStartCol: number,
+  callEndCol: number,
+  maxChars: number,
+): CallSiteSnippetWithProvenance {
+  const totalLines = lineIndex.getTotalLines();
+  const centerIdx = Math.max(0, Math.min(callSiteLine - 1, totalLines - 1));
+  const callLine = lineIndex.getLineText(centerIdx);
+  const minIdx = Math.max(0, centerIdx - CONTEXT_LINES_EACH_SIDE);
+  const maxIdx = Math.min(totalLines - 1, centerIdx + CONTEXT_LINES_EACH_SIDE);
 
-    for (let i = 0; i < text.length; i += 1) {
-      const code = text.charCodeAt(i);
-      if (code === 10) {
-        const lineEnd = i > lineStart && text.charCodeAt(i - 1) === 13 ? i - 1 : i;
-        lines.push(text.slice(lineStart, lineEnd));
-        lineStart = i + 1;
-        starts.push(lineStart);
-      } else if (code === 13 && text.charCodeAt(i + 1) !== 10) {
-        lines.push(text.slice(lineStart, i));
-        lineStart = i + 1;
-        starts.push(lineStart);
-      }
-    }
-    lines.push(text.slice(lineStart));
-
-    this.lineStarts = starts;
-    this.normalizedLines = lines;
-  }
-
-  getLineAndColumnAtOffset(offset: number): {
-    readonly line: number;
-    readonly columnZeroBased: number;
-  } {
-    const clamped = Math.max(0, Math.min(offset, this.text.length));
-    let low = 0;
-    let high = this.lineStarts.length - 1;
-
-    while (low <= high) {
-      const mid = (low + high) >>> 1;
-      const start = this.lineStarts[mid] ?? 0;
-      if (start <= clamped) {
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-
-    const lineIdx = Math.max(0, high);
-    const start = this.lineStarts[lineIdx] ?? 0;
+  if (maxChars <= 0) {
+    const intendedWindowNonEmpty = minIdx < maxIdx || callLine.length > 0;
     return {
-      line: lineIdx + 1,
-      columnZeroBased: clamped - start,
+      callSiteSnippet: '',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: intendedWindowNonEmpty,
     };
   }
 
-  /**
-   * Builds an LF-normalized context window (up to ±5 lines around `callSiteLine`) bounded to
-   * `maxChars`. Prioritizes keeping the call-site line intact, expanding symmetrically outward;
-   * if the call-site line itself exceeds `maxChars`, centers the slice on the call expression.
-   */
-  extractCallSiteSnippet(
-    callSiteLine: number,
-    callStartCol: number,
-    callEndCol: number,
-    maxChars: number,
-  ): string {
-    if (maxChars <= 0) {
-      return '';
+  if (callLine.length > maxChars) {
+    const clampedStart = Math.max(0, Math.min(callStartCol, callLine.length));
+    const clampedEnd = Math.max(clampedStart, Math.min(callEndCol, callLine.length));
+    const exprMid = Math.floor((clampedStart + clampedEnd) / 2);
+    let sliceStart = Math.max(0, exprMid - Math.floor(maxChars / 2));
+    if (clampedStart < sliceStart) {
+      sliceStart = clampedStart;
     }
-
-    const centerIdx = Math.max(0, Math.min(callSiteLine - 1, this.normalizedLines.length - 1));
-    const callLine = this.normalizedLines[centerIdx] ?? '';
-
-    if (callLine.length > maxChars) {
-      const clampedStart = Math.max(0, Math.min(callStartCol, callLine.length));
-      const clampedEnd = Math.max(clampedStart, Math.min(callEndCol, callLine.length));
-      const exprMid = Math.floor((clampedStart + clampedEnd) / 2);
-      let sliceStart = Math.max(0, exprMid - Math.floor(maxChars / 2));
-      if (clampedStart < sliceStart) {
-        sliceStart = clampedStart;
-      }
-      if (sliceStart + maxChars > callLine.length) {
-        sliceStart = Math.max(0, callLine.length - maxChars);
-      }
-      return callLine.slice(sliceStart, sliceStart + maxChars);
+    if (sliceStart + maxChars > callLine.length) {
+      sliceStart = Math.max(0, callLine.length - maxChars);
     }
-
-    const minIdx = Math.max(0, centerIdx - CONTEXT_LINES_EACH_SIDE);
-    const maxIdx = Math.min(this.normalizedLines.length - 1, centerIdx + CONTEXT_LINES_EACH_SIDE);
-
-    let top = centerIdx;
-    let bottom = centerIdx;
-    let usedChars = callLine.length;
-    let canExpandUp = top > minIdx;
-    let canExpandDown = bottom < maxIdx;
-
-    while (canExpandUp || canExpandDown) {
-      let expanded = false;
-
-      if (canExpandUp) {
-        const candidateIdx = top - 1;
-        const candidateLine = this.normalizedLines[candidateIdx] ?? '';
-        const cost = 1 + candidateLine.length;
-        if (usedChars + cost <= maxChars) {
-          top = candidateIdx;
-          usedChars += cost;
-          expanded = true;
-          canExpandUp = top > minIdx;
-        } else {
-          canExpandUp = false;
-        }
-      }
-
-      if (canExpandDown) {
-        const candidateIdx = bottom + 1;
-        const candidateLine = this.normalizedLines[candidateIdx] ?? '';
-        const cost = 1 + candidateLine.length;
-        if (usedChars + cost <= maxChars) {
-          bottom = candidateIdx;
-          usedChars += cost;
-          expanded = true;
-          canExpandDown = bottom < maxIdx;
-        } else {
-          canExpandDown = false;
-        }
-      }
-
-      if (!expanded) {
-        break;
-      }
+    const clipped = sliceWindowSurrogateSafe(callLine, sliceStart, sliceStart + maxChars);
+    if (clipped.length === 0) {
+      return {
+        callSiteSnippet: '',
+        callSiteSnippetStartLine: null,
+        callSiteSnippetEndLine: null,
+        callSiteSnippetTruncated: true,
+      };
     }
-
-    return this.normalizedLines.slice(top, bottom + 1).join('\n');
+    return {
+      callSiteSnippet: clipped,
+      callSiteSnippetStartLine: centerIdx + 1,
+      callSiteSnippetEndLine: centerIdx + 1,
+      callSiteSnippetTruncated: true,
+    };
   }
+
+  let top = centerIdx;
+  let bottom = centerIdx;
+  let usedChars = callLine.length;
+  let canExpandUp = top > minIdx;
+  let canExpandDown = bottom < maxIdx;
+
+  while (canExpandUp || canExpandDown) {
+    let expanded = false;
+
+    if (canExpandUp) {
+      const candidateIdx = top - 1;
+      const cost = 1 + lineIndex.getLineLength(candidateIdx);
+      if (usedChars + cost <= maxChars) {
+        top = candidateIdx;
+        usedChars += cost;
+        expanded = true;
+        canExpandUp = top > minIdx;
+      } else {
+        canExpandUp = false;
+      }
+    }
+
+    if (canExpandDown) {
+      const candidateIdx = bottom + 1;
+      const cost = 1 + lineIndex.getLineLength(candidateIdx);
+      if (usedChars + cost <= maxChars) {
+        bottom = candidateIdx;
+        usedChars += cost;
+        expanded = true;
+        canExpandDown = bottom < maxIdx;
+      } else {
+        canExpandDown = false;
+      }
+    }
+
+    if (!expanded) {
+      break;
+    }
+  }
+
+  const windowLines: string[] = [];
+  for (let i = top; i <= bottom; i += 1) {
+    windowLines.push(lineIndex.getLineText(i));
+  }
+  const snippet = windowLines.join('\n');
+  const truncated = top > minIdx || bottom < maxIdx;
+  if (snippet.length === 0) {
+    return {
+      callSiteSnippet: '',
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: truncated,
+    };
+  }
+  return {
+    callSiteSnippet: snippet,
+    callSiteSnippetStartLine: top + 1,
+    callSiteSnippetEndLine: bottom + 1,
+    callSiteSnippetTruncated: truncated,
+  };
 }
 
 export function compareExtractedEdges(a: ExtractedEdge, b: ExtractedEdge): number {
@@ -1608,7 +1599,7 @@ export function extractCallEdges(options: ExtractCallsOptions): readonly Extract
     siteNode: ts.Node,
     targetQn: string,
     sf: ts.SourceFile,
-    textIndex: SourceTextIndex,
+    lineIndex: PhysicalLineIndex,
   ): void => {
     if (!declarationIndex.nodeTypeByQualifiedName.has(targetQn)) {
       return;
@@ -1620,25 +1611,26 @@ export function extractCallEdges(options: ExtractCallsOptions): readonly Extract
 
     const startOffset = siteNode.getStart(sf, false);
     const endOffset = siteNode.getEnd();
-    const startLoc = textIndex.getLineAndColumnAtOffset(startOffset);
-    const endLoc = textIndex.getLineAndColumnAtOffset(Math.max(startOffset, endOffset - 1));
+    const startLoc = lineIndex.getLocationAtOffset(startOffset);
+    const endLoc = lineIndex.getLocationAtOffset(Math.max(startOffset, endOffset - 1));
 
     const dedupeKey = `${sourceQn}\0${targetQn}\0CALLS\0${startLoc.line}`;
     if (dedupedEdges.has(dedupeKey)) {
       return;
     }
 
-    const callEndCol =
-      endLoc.line === startLoc.line ? endLoc.columnZeroBased + 1 : startLoc.columnZeroBased + 1;
+    const callStartCol = startLoc.column - 1;
+    const callEndCol = endLoc.line === startLoc.line ? endLoc.column : startLoc.column;
 
     dedupedEdges.set(dedupeKey, {
       sourceQualifiedName: sourceQn,
       targetQualifiedName: targetQn,
       edgeType: 'CALLS',
       callSiteLine: startLoc.line,
-      callSiteSnippet: textIndex.extractCallSiteSnippet(
+      ...extractCallSiteSnippetWithProvenance(
+        lineIndex,
         startLoc.line,
-        startLoc.columnZeroBased,
+        callStartCol,
         callEndCol,
         maxSnippetChars,
       ),
@@ -1650,7 +1642,7 @@ export function extractCallEdges(options: ExtractCallsOptions): readonly Extract
     if (sf.isDeclarationFile) {
       continue;
     }
-    const textIndex = new SourceTextIndex(entry.sourceText);
+    const textIndex = new PhysicalLineIndex(entry.sourceText);
 
     const visit = (node: ts.Node): void => {
       if (ts.isCallExpression(node)) {

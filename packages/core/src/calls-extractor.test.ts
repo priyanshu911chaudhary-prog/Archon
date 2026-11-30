@@ -390,10 +390,72 @@ describe('extractCallEdges (Batch 4.2b.2 focused functional smoke tests)', () =>
       edgeType: 'IMPORTS',
       callSiteLine: null,
       callSiteSnippet: null,
+      callSiteSnippetStartLine: null,
+      callSiteSnippetEndLine: null,
+      callSiteSnippetTruncated: null,
     });
     expect(callEdge?.sourceQualifiedName).toBe('src/main.ts::fn:entry');
     expect(callEdge?.targetQualifiedName).toBe('src/helper.ts::fn:leaf');
     expect(callEdge?.callSiteLine).toBe(3);
     expect(callEdge?.callSiteSnippet).toContain('return leaf(10);');
+    expect(callEdge?.callSiteSnippetStartLine).toBe(1);
+    expect(callEdge?.callSiteSnippetEndLine).toBe(4);
+    expect(callEdge?.callSiteSnippetTruncated).toBe(false);
+  });
+
+  it('records exact call-site window provenance across asymmetric expansion, trailing blank lines, BOF/EOF, center-line surrogate clipping, and same-line multi-target calls', () => {
+    const wide = 'w'.repeat(70);
+    const source = [
+      'export function a(): number { return 1; }',
+      'export function b(): number { return 2; }',
+      `const blockAbove = "${wide}";`,
+      '',
+      'export function run(): number {',
+      '  return a() + b();',
+      '}',
+      '',
+      '',
+    ].join('\n');
+
+    // Cap=90 allows call line (line 6) + lines 4,5 above and 7,8,9 below (including empty trailing lines),
+    // but blocks line 3 ("blockAbove", >70 chars), producing asymmetric window [4..9] with truncated: true!
+    const { callEdges } = runInMemoryCalls([makeFile('src/win.ts', source)], [], {
+      maxCallSiteSnippetChars: 90,
+    });
+    expect(callEdges).toHaveLength(2);
+    for (const edge of callEdges) {
+      expect(edge.callSiteLine).toBe(6);
+      expect(edge.callSiteSnippetStartLine).toBe(4);
+      expect(edge.callSiteSnippetEndLine).toBe(9);
+      expect(edge.callSiteSnippetTruncated).toBe(true);
+      // 6 LF-separated line slots (lines 4..9, including trailing empty line slots 8 and 9)
+      expect(edge.callSiteSnippet?.split('\n')).toHaveLength(6);
+    }
+    expect(callEdges.map((e) => e.targetQualifiedName)).toEqual([
+      'src/win.ts::fn:a',
+      'src/win.ts::fn:b',
+    ]);
+
+    // Long center-line clipping with astral emoji boundary stays surrogate-safe and sets start === end === callSiteLine
+    const emojiPad = '🚀'.repeat(20);
+    const longLineSrc = [
+      'export function hit(): string { return "ok"; }',
+      `export const topCall = "${emojiPad}" + hit() + "${emojiPad}";`,
+    ].join('\n');
+    const longRes = runInMemoryCalls([makeFile('src/long.ts', longLineSrc)], [], {
+      maxCallSiteSnippetChars: 21,
+    });
+    const longEdge = longRes.callEdges[0];
+    expect(longEdge).toBeDefined();
+    expect(longEdge).toMatchObject({
+      sourceQualifiedName: 'file:src/long.ts',
+      targetQualifiedName: 'src/long.ts::fn:hit',
+      callSiteLine: 2,
+      callSiteSnippetStartLine: 2,
+      callSiteSnippetEndLine: 2,
+      callSiteSnippetTruncated: true,
+    });
+    expect(longEdge?.callSiteSnippet).toContain('hit()');
+    expect(longEdge?.callSiteSnippet?.toWellFormed()).toBe(longEdge?.callSiteSnippet);
   });
 });

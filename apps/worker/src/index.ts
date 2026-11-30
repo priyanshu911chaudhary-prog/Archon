@@ -65,17 +65,30 @@ export {
 } from './queue.js';
 
 export {
-  RedisConfigError,
-  closeRedisClient,
-  createFastFailRedisClient,
-  waitForRedisReady,
-  parseBullMqConnectionOptions,
-  sanitizeRedisTarget,
-  type CreateFastFailRedisClientOptions,
-  type RedisConnectionConfig,
-  computeFastFailRetryDelay,
+  DEFAULT_CONFIRMED_REDIS_CLOSE_TIMEOUT_MS,
+  DEFAULT_CONFIRMED_REDIS_POLL_INTERVAL_MS,
+  DEFAULT_CONFIRMED_REDIS_QUIT_TIMEOUT_MS,
   FAST_FAIL_RECONNECT_BASE_MS,
   FAST_FAIL_RECONNECT_MAX_MS,
+  MAX_CONFIRMED_REDIS_CLOSE_TIMEOUT_MS,
+  MAX_CONFIRMED_REDIS_POLL_INTERVAL_MS,
+  RedisCloseUnconfirmedError,
+  RedisConfigError,
+  closeRedisClient,
+  closeRedisClientConfirmed,
+  computeFastFailRetryDelay,
+  createFastFailRedisClient,
+  parseBullMqConnectionOptions,
+  sanitizeRedisTarget,
+  waitForRedisReady,
+  type CloseRedisClientConfirmedOptions,
+  type ConfirmedClosableRedisClient,
+  type ConfirmedRedisCloseResult,
+  type CreateFastFailRedisClientOptions,
+  type FastFailRedisCommandPolicy,
+  type OutstandingCommandsInspector,
+  type RedisCloseUnconfirmedReason,
+  type RedisConnectionConfig,
 } from './redis.js';
 
 export {
@@ -128,7 +141,10 @@ export { SAFE_TARBALL_CANCELLED_MESSAGE } from './extractor/github-tarball.js';
 export { IngestionCancelledError, type IngestionParserAdapter } from './processor.js';
 export type { ShutdownWorkerResourcesResult, WorkerCloseObservation } from './queue.js';
 export {
+  CONFIRMED_REDIS_CLOSER_LABELS,
   createWorkerServiceLifecycle,
+  type ConfirmedRedisCloser,
+  type ConfirmedRedisCloserLabel,
   type ShutdownOutcome,
   type ShutdownTriggerReason,
   type SignalTargetLike,

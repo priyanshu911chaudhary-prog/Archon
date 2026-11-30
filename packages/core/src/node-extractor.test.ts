@@ -611,4 +611,139 @@ describe('extractNodesWithIndex and DeclarationNodeIndex', () => {
       expect(idx.jsxEligibleSymbolQualifiedNames.has(qn), `Expected excluded ${qn}`).toBe(false);
     }
   });
+
+  it('emits exact node/file snippet provenance across bare CR, collisions, exact-cap, truncation, zero-cap, newline-only, empty, and surrogate boundaries', () => {
+    const bareCrSource = [
+      '// leading comment',
+      'const pad = 1;',
+      'export function dup() { return 1; }',
+      'export function dup() { return 2; }',
+    ].join('\r');
+    const lfEquivalent = bareCrSource.replace(/\r/g, '\n');
+
+    const ctx = createAnalysisProject({
+      sourceFiles: [
+        makeFile('src/bare-cr.ts', bareCrSource),
+        makeFile('src/lf-equiv.ts', lfEquivalent),
+        makeFile('src/empty.ts', ''),
+        makeFile('src/newlines-only.ts', '\n\n'),
+        makeFile(
+          'src/exact-and-cut.ts',
+          'const a = 1;\nexport function cutAfterLf() {\n  return 1;\n}\n',
+        ),
+        makeFile('src/astral.ts', 'export const rocket = "a🚀b";\n'),
+      ],
+      skipLoadingLibFiles: true,
+    });
+
+    // 1. Bare CR matches LF-equivalent line coordinates, collision suffix (@L4:C1), and contentHash
+    const full = extractNodesWithIndex({ parsedFiles: ctx.parsedFiles });
+    const byQn = new Map(full.nodes.map((n) => [n.qualifiedName, n]));
+
+    const folder = byQn.get('folder:src');
+    expect(folder).toMatchObject({
+      snippet: null,
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: null,
+    });
+
+    const crFile = byQn.get('file:src/bare-cr.ts');
+    const lfFile = byQn.get('file:src/lf-equiv.ts');
+    expect(crFile?.startLine).toBe(1);
+    expect(crFile?.endLine).toBe(4);
+    expect(crFile?.snippetStartLine).toBe(1);
+    expect(crFile?.snippetEndLine).toBe(4);
+    expect(crFile?.snippetTruncated).toBe(false);
+    expect(crFile?.contentHash).toBe(lfFile?.contentHash);
+
+    const crDup1 = byQn.get('src/bare-cr.ts::fn:dup');
+    const crDup2 = byQn.get('src/bare-cr.ts::fn:dup@L4:C1');
+    expect(crDup1).toMatchObject({
+      startLine: 3,
+      endLine: 3,
+      snippetStartLine: 3,
+      snippetEndLine: 3,
+      snippetTruncated: false,
+    });
+    expect(crDup2).toMatchObject({
+      startLine: 4,
+      endLine: 4,
+      snippetStartLine: 4,
+      snippetEndLine: 4,
+      snippetTruncated: false,
+    });
+
+    // Empty file and newline-only file
+    expect(byQn.get('file:src/empty.ts')).toMatchObject({
+      startLine: 1,
+      endLine: 1,
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: false,
+    });
+    expect(byQn.get('file:src/newlines-only.ts')).toMatchObject({
+      startLine: 1,
+      endLine: 3,
+      snippet: '\n\n',
+      snippetStartLine: 1,
+      snippetEndLine: 2,
+      snippetTruncated: false,
+    });
+
+    // 2. Exact-cap complete (snippetTruncated: false) vs prefix cut immediately after LF (no phantom line)
+    const cutText = 'export function cutAfterLf() {\n  return 1;\n}';
+    const exactCap = extractNodesWithIndex({
+      parsedFiles: ctx.parsedFiles,
+      maxSymbolSnippetChars: cutText.length,
+    });
+    expect(
+      exactCap.nodes.find((n) => n.qualifiedName === 'src/exact-and-cut.ts::fn:cutAfterLf'),
+    ).toMatchObject({
+      startLine: 2,
+      endLine: 4,
+      snippetStartLine: 2,
+      snippetEndLine: 4,
+      snippetTruncated: false,
+    });
+
+    const cutAtLfLen = 'export function cutAfterLf() {\n'.length;
+    const cutAtLf = extractNodesWithIndex({
+      parsedFiles: ctx.parsedFiles,
+      maxSymbolSnippetChars: cutAtLfLen,
+    });
+    expect(
+      cutAtLf.nodes.find((n) => n.qualifiedName === 'src/exact-and-cut.ts::fn:cutAfterLf'),
+    ).toMatchObject({
+      startLine: 2,
+      endLine: 4,
+      snippet: 'export function cutAfterLf() {\n',
+      snippetStartLine: 2,
+      snippetEndLine: 2, // does NOT claim unseen line 3
+      snippetTruncated: true,
+    });
+
+    // 3. Surrogate-safe clipping & zero-cap truncation
+    // 'export const rocket = "a🚀b";\n' -> emoji starts at index 24 (high=24, low=25); cap=25 must back up to 24
+    const surrogateCap = extractNodesWithIndex({
+      parsedFiles: ctx.parsedFiles,
+      maxFileSnippetChars: 25,
+      maxSymbolSnippetChars: 0,
+    });
+    const astralFile = surrogateCap.nodes.find((n) => n.qualifiedName === 'file:src/astral.ts');
+    expect(astralFile?.snippet).toBe('export const rocket = "a');
+    expect(astralFile?.snippetStartLine).toBe(1);
+    expect(astralFile?.snippetEndLine).toBe(1);
+    expect(astralFile?.snippetTruncated).toBe(true);
+    const zeroCapSym = surrogateCap.nodes.find(
+      (n) => n.qualifiedName === 'src/astral.ts::sym:rocket',
+    );
+    expect(zeroCapSym).toMatchObject({
+      snippet: '',
+      snippetStartLine: null,
+      snippetEndLine: null,
+      snippetTruncated: true,
+    });
+  });
 });

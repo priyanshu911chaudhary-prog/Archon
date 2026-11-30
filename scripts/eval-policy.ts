@@ -8,6 +8,11 @@ import {
   type ExtractedEdge,
   type ExtractedNode,
 } from '@archon/core';
+import {
+  SNIPPET_PROVENANCE_VERSION,
+  validateAnalysisGraph,
+  type SnippetProvenanceVersion,
+} from '@archon/shared';
 
 export const RECALL_TARGET_THRESHOLD = 0.95;
 const HEX_40_RE = /^[0-9a-f]{40}$/;
@@ -256,7 +261,11 @@ export interface RepositoryScoreResult {
   readonly wrapperExtensions: WrapperExtensionEvaluation;
   readonly graphIntegrity: GraphIntegrityResult;
   readonly graphDigest: string;
+  readonly snippetProvenanceVersion: SnippetProvenanceVersion | null;
+  readonly fullGraphDigest: string | null;
 }
+
+export type ScoreProvenanceMode = 'require-v1' | 'legacy-only';
 
 export interface AggregateEvaluationMetrics {
   readonly imports: AggregateScopeMetrics;
@@ -1061,33 +1070,137 @@ export function computeEdgeSetMetrics<T>(
   };
 }
 
+function buildCanonicalAnalysisStats(stats: AnalysisStats): AnalysisStats {
+  return {
+    discoveredFilesCount: stats.discoveredFilesCount,
+    parsedFilesCount: stats.parsedFilesCount,
+    skippedSyntaxErrorFilesCount: stats.skippedSyntaxErrorFilesCount,
+    skippedOversizedFilesCount: stats.skippedOversizedFilesCount,
+    configFilesCount: stats.configFilesCount,
+    folderNodeCount: stats.folderNodeCount,
+    fileNodeCount: stats.fileNodeCount,
+    functionNodeCount: stats.functionNodeCount,
+    classNodeCount: stats.classNodeCount,
+    symbolNodeCount: stats.symbolNodeCount,
+    importsEdgeCount: stats.importsEdgeCount,
+    callsEdgeCount: stats.callsEdgeCount,
+    totalBytesRead: stats.totalBytesRead,
+    truncatedWarningsCount: stats.truncatedWarningsCount,
+  };
+}
+
 /**
- * Computes a deterministic SHA-256 digest of the serializable graph DTOs and stats
- * (explicitly excluding wall-clock timing and memory observations).
+ * Pure deterministic SHA-256 historical graph digest preserving exact pre-provenance serialization:
+ * - Root key order: `{ nodes, edges, warnings, stats }`.
+ * - Each node projected into the exact 10 historical fields in original producer order.
+ * - Each edge projected into the exact 5 historical fields in original producer order.
+ * - Excludes ONLY additive snippet provenance fields, top-level `snippetProvenanceVersion`,
+ *   and execution timing/memory observations.
+ * Note: pure projection/hashing only — does NOT prove semantic graph validity.
  */
 export function computeGraphOutputDigest(output: AnalysisOutput): string {
-  const canonicalStats: AnalysisStats = {
-    discoveredFilesCount: output.stats.discoveredFilesCount,
-    parsedFilesCount: output.stats.parsedFilesCount,
-    skippedSyntaxErrorFilesCount: output.stats.skippedSyntaxErrorFilesCount,
-    skippedOversizedFilesCount: output.stats.skippedOversizedFilesCount,
-    configFilesCount: output.stats.configFilesCount,
-    folderNodeCount: output.stats.folderNodeCount,
-    fileNodeCount: output.stats.fileNodeCount,
-    functionNodeCount: output.stats.functionNodeCount,
-    classNodeCount: output.stats.classNodeCount,
-    symbolNodeCount: output.stats.symbolNodeCount,
-    importsEdgeCount: output.stats.importsEdgeCount,
-    callsEdgeCount: output.stats.callsEdgeCount,
-    totalBytesRead: output.stats.totalBytesRead,
-    truncatedWarningsCount: output.stats.truncatedWarningsCount,
-  };
+  const historicalNodes = output.nodes.map((node) => ({
+    nodeType: node.nodeType,
+    name: node.name,
+    qualifiedName: node.qualifiedName,
+    filePath: node.filePath,
+    parentQualifiedName: node.parentQualifiedName,
+    isExported: node.isExported,
+    startLine: node.startLine,
+    endLine: node.endLine,
+    contentHash: node.contentHash,
+    snippet: node.snippet,
+  }));
+
+  const historicalEdges = output.edges.map((edge) => ({
+    sourceQualifiedName: edge.sourceQualifiedName,
+    targetQualifiedName: edge.targetQualifiedName,
+    edgeType: edge.edgeType,
+    callSiteLine: edge.callSiteLine,
+    callSiteSnippet: edge.callSiteSnippet,
+  }));
 
   const payload = JSON.stringify({
-    nodes: output.nodes,
-    edges: output.edges,
+    nodes: historicalNodes,
+    edges: historicalEdges,
     warnings: output.warnings,
-    stats: canonicalStats,
+    stats: buildCanonicalAnalysisStats(output.stats),
+  });
+
+  return sha256BufferHex(Buffer.from(payload, 'utf8'));
+}
+
+/**
+ * Pure deterministic SHA-256 full graph digest covering `snippetProvenanceVersion` and all
+ * extraction-time node and call-site provenance fields alongside historical graph fields.
+ * - Root key order: `{ snippetProvenanceVersion, nodes, edges, warnings, stats }`.
+ * - Node key order: 10 historical fields + `snippetStartLine`, `snippetEndLine`, `snippetTruncated`.
+ * - Edge key order: 5 historical fields + `callSiteSnippetStartLine`, `callSiteSnippetEndLine`,
+ *   `callSiteSnippetTruncated`.
+ * - Fails closed on missing/unsupported `snippetProvenanceVersion` or missing row provenance fields.
+ * Note: pure canonical hashing only — does NOT substitute for `validateAnalysisGraph()`.
+ */
+export function computeFullGraphOutputDigest(output: AnalysisOutput): string {
+  const rawVersion: unknown = output.snippetProvenanceVersion;
+  if (rawVersion !== SNIPPET_PROVENANCE_VERSION) {
+    throw new EvaluationError('computeFullGraphOutputDigest requires snippetProvenanceVersion=1.');
+  }
+
+  const fullNodes = output.nodes.map((node) => {
+    if (
+      node.snippetStartLine === undefined ||
+      node.snippetEndLine === undefined ||
+      node.snippetTruncated === undefined
+    ) {
+      throw new EvaluationError(
+        `computeFullGraphOutputDigest: node "${node.qualifiedName}" is missing explicit snippet provenance fields.`,
+      );
+    }
+    return {
+      nodeType: node.nodeType,
+      name: node.name,
+      qualifiedName: node.qualifiedName,
+      filePath: node.filePath,
+      parentQualifiedName: node.parentQualifiedName,
+      isExported: node.isExported,
+      startLine: node.startLine,
+      endLine: node.endLine,
+      contentHash: node.contentHash,
+      snippet: node.snippet,
+      snippetStartLine: node.snippetStartLine,
+      snippetEndLine: node.snippetEndLine,
+      snippetTruncated: node.snippetTruncated,
+    };
+  });
+
+  const fullEdges = output.edges.map((edge) => {
+    if (
+      edge.callSiteSnippetStartLine === undefined ||
+      edge.callSiteSnippetEndLine === undefined ||
+      edge.callSiteSnippetTruncated === undefined
+    ) {
+      throw new EvaluationError(
+        `computeFullGraphOutputDigest: edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" is missing explicit call-site provenance fields.`,
+      );
+    }
+    return {
+      sourceQualifiedName: edge.sourceQualifiedName,
+      targetQualifiedName: edge.targetQualifiedName,
+      edgeType: edge.edgeType,
+      callSiteLine: edge.callSiteLine,
+      callSiteSnippet: edge.callSiteSnippet,
+      callSiteSnippetStartLine: edge.callSiteSnippetStartLine,
+      callSiteSnippetEndLine: edge.callSiteSnippetEndLine,
+      callSiteSnippetTruncated: edge.callSiteSnippetTruncated,
+    };
+  });
+
+  const payload = JSON.stringify({
+    snippetProvenanceVersion: SNIPPET_PROVENANCE_VERSION,
+    nodes: fullNodes,
+    edges: fullEdges,
+    warnings: output.warnings,
+    stats: buildCanonicalAnalysisStats(output.stats),
   });
 
   return sha256BufferHex(Buffer.from(payload, 'utf8'));
@@ -1126,13 +1239,67 @@ export function scoreRepositoryAnalysis(options: {
   readonly manifest: GroundTruthManifest;
   readonly output: AnalysisOutput;
   readonly wrapperExtensionCalls?: readonly CanonicalCallIdentity[];
+  readonly maxFileSnippetChars?: number;
+  readonly maxSymbolSnippetChars?: number;
   readonly maxCallSiteSnippetChars?: number;
+  readonly maxWarnings?: number;
+  /** Defaults to `'require-v1'` (fail-closed). Legacy historical scoring must opt into `'legacy-only'`. */
+  readonly provenanceMode?: ScoreProvenanceMode;
 }): RepositoryScoreResult {
   const { manifest, output } = options;
   const wrapperExtensions = options.wrapperExtensionCalls ?? [];
   const maxSnippetChars = options.maxCallSiteSnippetChars ?? DEFAULT_MAX_CALL_SITE_SNIPPET_CHARS;
+  const provenanceMode: ScoreProvenanceMode = options.provenanceMode ?? 'require-v1';
 
-  const graphIntegrity = validateGraphIntegrity(output, maxSnippetChars);
+  let graphIntegrity: GraphIntegrityResult;
+  if (provenanceMode === 'require-v1') {
+    graphIntegrity = validateAnalysisGraph(output, {
+      ...(options.maxFileSnippetChars !== undefined
+        ? { maxFileSnippetChars: options.maxFileSnippetChars }
+        : {}),
+      ...(options.maxSymbolSnippetChars !== undefined
+        ? { maxSymbolSnippetChars: options.maxSymbolSnippetChars }
+        : {}),
+      maxCallSiteSnippetChars: maxSnippetChars,
+      ...(options.maxWarnings !== undefined ? { maxWarnings: options.maxWarnings } : {}),
+      requireSnippetProvenance: true,
+    });
+  } else {
+    const legacyViolations: string[] = [];
+    const rawProvenanceVersion: unknown = output.snippetProvenanceVersion;
+    if (rawProvenanceVersion !== undefined) {
+      legacyViolations.push('Legacy scoring mode rejects provenance-versioned graph output.');
+    }
+    for (const node of output.nodes) {
+      if (
+        node.snippetStartLine !== undefined ||
+        node.snippetEndLine !== undefined ||
+        node.snippetTruncated !== undefined
+      ) {
+        legacyViolations.push(
+          `Legacy scoring mode rejects node "${node.qualifiedName}" carrying snippet provenance metadata.`,
+        );
+      }
+    }
+    for (const edge of output.edges) {
+      if (
+        edge.callSiteSnippetStartLine !== undefined ||
+        edge.callSiteSnippetEndLine !== undefined ||
+        edge.callSiteSnippetTruncated !== undefined
+      ) {
+        legacyViolations.push(
+          `Legacy scoring mode rejects edge "${edge.sourceQualifiedName} -> ${edge.targetQualifiedName}" carrying call-site provenance metadata.`,
+        );
+      }
+    }
+    const baseIntegrity = validateGraphIntegrity(output, maxSnippetChars);
+    const allViolations = [...legacyViolations, ...baseIntegrity.violations];
+    graphIntegrity = {
+      valid: allViolations.length === 0,
+      violations: allViolations,
+    };
+  }
+
   if (!graphIntegrity.valid) {
     throw new EvaluationError(
       `Graph integrity validation failed with ${String(graphIntegrity.violations.length)} violation(s): ${graphIntegrity.violations.join(' | ')}`,
@@ -1278,6 +1445,8 @@ export function scoreRepositoryAnalysis(options: {
     },
     graphIntegrity,
     graphDigest: computeGraphOutputDigest(output),
+    snippetProvenanceVersion: provenanceMode === 'require-v1' ? SNIPPET_PROVENANCE_VERSION : null,
+    fullGraphDigest: provenanceMode === 'require-v1' ? computeFullGraphOutputDigest(output) : null,
   };
 }
 

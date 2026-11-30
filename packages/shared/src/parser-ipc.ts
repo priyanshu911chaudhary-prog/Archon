@@ -19,7 +19,7 @@ import {
 } from './analysis-contracts.js';
 import { isRepoConfigPath, isSupportedSourcePath, normalizePosixPath } from './repo-filter.js';
 
-export const PARSER_IPC_PROTOCOL_VERSION = 1 as const;
+export const PARSER_IPC_PROTOCOL_VERSION = 2 as const;
 
 /**
  * Provisional serialized UTF-8 JSON response cap (32 MiB).
@@ -103,6 +103,13 @@ const SAFE_SCHEMA_PATH_SEGMENTS = new Set([
   'edges',
   'warnings',
   'stats',
+  'snippetProvenanceVersion',
+  'snippetStartLine',
+  'snippetEndLine',
+  'snippetTruncated',
+  'callSiteSnippetStartLine',
+  'callSiteSnippetEndLine',
+  'callSiteSnippetTruncated',
   'kind',
   'code',
   'message',
@@ -344,7 +351,7 @@ export const parserIpcAnalysisInputSchema = z
     }
   });
 
-export const parserIpcRequestV1Schema = z
+export const parserIpcRequestV2Schema = z
   .object({
     protocolVersion: z.literal(PARSER_IPC_PROTOCOL_VERSION),
     type: z.literal('ANALYZE_REQUEST'),
@@ -411,7 +418,7 @@ export const parserIpcErrorPayloadSchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
-export const parserIpcSuccessResponseV1Schema = z
+export const parserIpcSuccessResponseV2Schema = z
   .object({
     protocolVersion: z.literal(PARSER_IPC_PROTOCOL_VERSION),
     type: z.literal('ANALYZE_SUCCESS'),
@@ -421,7 +428,7 @@ export const parserIpcSuccessResponseV1Schema = z
   })
   .strict();
 
-export const parserIpcErrorResponseV1Schema = z
+export const parserIpcErrorResponseV2Schema = z
   .object({
     protocolVersion: z.literal(PARSER_IPC_PROTOCOL_VERSION),
     type: z.literal('ANALYZE_ERROR'),
@@ -430,9 +437,9 @@ export const parserIpcErrorResponseV1Schema = z
   })
   .strict();
 
-export const parserIpcResponseV1Schema = z.discriminatedUnion('type', [
-  parserIpcSuccessResponseV1Schema,
-  parserIpcErrorResponseV1Schema,
+export const parserIpcResponseV2Schema = z.discriminatedUnion('type', [
+  parserIpcSuccessResponseV2Schema,
+  parserIpcErrorResponseV2Schema,
 ]);
 
 export interface ParserIpcAnalysisInput {
@@ -451,7 +458,7 @@ export interface ParserIpcAnalysisInput {
   readonly skipLoadingLibFiles: boolean;
 }
 
-export interface ParserIpcRequestV1 {
+export interface ParserIpcRequestV2 {
   readonly protocolVersion: typeof PARSER_IPC_PROTOCOL_VERSION;
   readonly type: 'ANALYZE_REQUEST';
   readonly requestId: string;
@@ -470,7 +477,7 @@ export interface ParserChildMetrics {
 
 export type ParserIpcErrorPayload = z.infer<typeof parserIpcErrorPayloadSchema>;
 
-export interface ParserIpcSuccessResponseV1 {
+export interface ParserIpcSuccessResponseV2 {
   readonly protocolVersion: typeof PARSER_IPC_PROTOCOL_VERSION;
   readonly type: 'ANALYZE_SUCCESS';
   readonly requestId: string;
@@ -478,14 +485,14 @@ export interface ParserIpcSuccessResponseV1 {
   readonly metrics: ParserChildMetrics;
 }
 
-export interface ParserIpcErrorResponseV1 {
+export interface ParserIpcErrorResponseV2 {
   readonly protocolVersion: typeof PARSER_IPC_PROTOCOL_VERSION;
   readonly type: 'ANALYZE_ERROR';
   readonly requestId: string | null;
   readonly error: ParserIpcErrorPayload;
 }
 
-export type ParserIpcResponseV1 = ParserIpcSuccessResponseV1 | ParserIpcErrorResponseV1;
+export type ParserIpcResponseV2 = ParserIpcSuccessResponseV2 | ParserIpcErrorResponseV2;
 
 // Compile-time schema-to-interface drift guards
 type AssertAssignable<To, From extends To> = [To, From];
@@ -494,12 +501,12 @@ type _CheckIpcInput = AssertAssignable<
   z.infer<typeof parserIpcAnalysisInputSchema>
 >;
 type _CheckIpcRequest = AssertAssignable<
-  ParserIpcRequestV1,
-  z.infer<typeof parserIpcRequestV1Schema>
+  ParserIpcRequestV2,
+  z.infer<typeof parserIpcRequestV2Schema>
 >;
 type _CheckIpcResponse = AssertAssignable<
-  ParserIpcResponseV1,
-  z.infer<typeof parserIpcResponseV1Schema>
+  ParserIpcResponseV2,
+  z.infer<typeof parserIpcResponseV2Schema>
 >;
 export type _ParserIpcDriftChecks = readonly [_CheckIpcInput, _CheckIpcRequest, _CheckIpcResponse];
 
@@ -531,8 +538,8 @@ function formatSafeZodFailure(baseMessage: string, error: z.ZodError): string {
   return sanitizeIpcErrorMessage(`${trimmedBase} (${safePath.join('.')}).`);
 }
 
-export function parseParserIpcRequest(raw: unknown): ParseIpcResult<ParserIpcRequestV1> {
-  const parsed = parserIpcRequestV1Schema.safeParse(raw);
+export function parseParserIpcRequest(raw: unknown): ParseIpcResult<ParserIpcRequestV2> {
+  const parsed = parserIpcRequestV2Schema.safeParse(raw);
   if (!parsed.success) {
     return {
       ok: false,
@@ -549,8 +556,8 @@ export function parseParserIpcRequest(raw: unknown): ParseIpcResult<ParserIpcReq
 export function parseParserIpcResponse(
   raw: unknown,
   limits?: GraphValidationLimits,
-): ParseIpcResult<ParserIpcResponseV1> {
-  const parsed = parserIpcResponseV1Schema.safeParse(raw);
+): ParseIpcResult<ParserIpcResponseV2> {
+  const parsed = parserIpcResponseV2Schema.safeParse(raw);
   if (!parsed.success) {
     return {
       ok: false,
@@ -558,7 +565,10 @@ export function parseParserIpcResponse(
     };
   }
   if (parsed.data.type === 'ANALYZE_SUCCESS') {
-    const graphCheck = validateAnalysisGraph(parsed.data.output, limits);
+    const graphCheck = validateAnalysisGraph(parsed.data.output, {
+      ...limits,
+      requireSnippetProvenance: true,
+    });
     if (!graphCheck.valid) {
       return {
         ok: false,
@@ -572,7 +582,7 @@ export function parseParserIpcResponse(
 export type ResponseByteBudgetResult =
   | {
       readonly ok: true;
-      readonly response: ParserIpcResponseV1;
+      readonly response: ParserIpcResponseV2;
       readonly byteLength: number;
     }
   | {
@@ -583,7 +593,7 @@ export type ResponseByteBudgetResult =
     };
 
 function measureReplacementError(
-  replacement: ParserIpcErrorResponseV1,
+  replacement: ParserIpcErrorResponseV2,
   maxResponseBytes: number,
 ): ResponseByteBudgetResult {
   const replacementSerialized = JSON.stringify(replacement);
@@ -613,7 +623,7 @@ function measureReplacementError(
  * memory limit (parent deserialization occurs after Node IPC receipt).
  */
 export function enforceIpcResponseByteBudget(
-  response: ParserIpcResponseV1,
+  response: ParserIpcResponseV2,
   maxResponseBytes: number,
 ): ResponseByteBudgetResult {
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 0) {
@@ -629,7 +639,7 @@ export function enforceIpcResponseByteBudget(
   try {
     serialized = JSON.stringify(response);
   } catch {
-    const replacement: ParserIpcErrorResponseV1 = {
+    const replacement: ParserIpcErrorResponseV2 = {
       protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
       type: 'ANALYZE_ERROR',
       requestId: response.requestId,
@@ -647,7 +657,7 @@ export function enforceIpcResponseByteBudget(
     return { ok: true, response, byteLength };
   }
 
-  const oversizedReplacement: ParserIpcErrorResponseV1 = {
+  const oversizedReplacement: ParserIpcErrorResponseV2 = {
     protocolVersion: PARSER_IPC_PROTOCOL_VERSION,
     type: 'ANALYZE_ERROR',
     requestId: response.requestId,
