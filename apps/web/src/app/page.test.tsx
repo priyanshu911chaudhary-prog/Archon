@@ -9,14 +9,43 @@ import {
   isTerminalRepositoryStatus,
   sortEdgeTypesCanonical,
 } from '@archon/shared/browser';
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import RootError from '@/app/error';
+import JobError from '@/app/jobs/[jobId]/error';
+import JobProgressPage from '@/app/jobs/[jobId]/page';
 import { metadata } from '@/app/layout';
+import NotFound from '@/app/not-found';
 import HomePage from '@/app/page';
+import RepoError from '@/app/repos/[repoId]/error';
+import RepoWorkspaceLoading from '@/app/repos/[repoId]/loading';
+import RepoWorkspacePage from '@/app/repos/[repoId]/page';
+import { AppShell } from '@/components/layout/app-shell';
+import { QueryProvider } from '@/providers/query-provider';
+
+const { notFoundMock } = vi.hoisted(() => ({
+  notFoundMock: vi.fn((): never => {
+    throw new Error('NEXT_NOT_FOUND');
+  }),
+}));
+
+vi.mock('next/navigation', () => ({
+  notFound: notFoundMock,
+}));
+
+function renderHomeWithShell() {
+  return render(
+    <QueryProvider>
+      <AppShell>
+        <HomePage />
+      </AppShell>
+    </QueryProvider>,
+  );
+}
 
 describe('apps/web foundation page', () => {
   it('renders the Archon identity, version metadata, and architecture intelligence description', () => {
-    render(<HomePage />);
+    renderHomeWithShell();
 
     expect(screen.getByRole('heading', { level: 1, name: ARCHON_APP_NAME })).toBeInTheDocument();
     expect(screen.getByText(`v${ARCHON_VERSION}`)).toBeInTheDocument();
@@ -37,19 +66,21 @@ describe('apps/web foundation page', () => {
   });
 
   it('provides semantic landmarks, ordered headings, and a keyboard-accessible skip link', () => {
-    render(<HomePage />);
+    renderHomeWithShell();
 
-    expect(screen.getByRole('banner')).toBeInTheDocument();
-    const main = screen.getByRole('main');
+    expect(screen.getAllByRole('banner')).toHaveLength(1);
+    const mains = screen.getAllByRole('main');
+    expect(mains).toHaveLength(1);
+    const main = mains[0];
     expect(main).toHaveAttribute('id', 'main-content');
-    expect(screen.getByRole('contentinfo')).toBeInTheDocument();
+    expect(screen.getAllByRole('contentinfo')).toHaveLength(1);
 
     const skipLink = screen.getByRole('link', { name: 'Skip to main content' });
     expect(skipLink).toHaveAttribute('href', '#main-content');
     skipLink.focus();
     expect(skipLink).toHaveFocus();
     expect(main).toHaveAttribute('tabindex', '-1');
-    main.focus();
+    main?.focus();
     expect(main).toHaveFocus();
 
     const headings = screen.getAllByRole('heading');
@@ -61,7 +92,7 @@ describe('apps/web foundation page', () => {
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('Network requests are forbidden in the foundation test.'));
     try {
-      render(<HomePage />);
+      renderHomeWithShell();
 
       const contractsRegion = screen.getByRole('region', {
         name: /Authoritative Graph & Lifecycle Contracts/i,
@@ -87,7 +118,7 @@ describe('apps/web foundation page', () => {
   });
 
   it('avoids fake interactive submission forms, graph canvases, or unsupported functionality claims', () => {
-    const { container } = render(<HomePage />);
+    const { container } = renderHomeWithShell();
 
     expect(container.querySelector('canvas')).toBeNull();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
@@ -96,5 +127,132 @@ describe('apps/web foundation page', () => {
     expect(
       screen.getByText(/planned for subsequent Phase 8 and Phase 9 batches/i),
     ).toBeInTheDocument();
+  });
+});
+
+describe('apps/web App Router placeholder routes and boundaries', () => {
+  afterEach(() => {
+    notFoundMock.mockClear();
+  });
+
+  it('renders truthful job placeholder route for a valid jobId without asserting job existence or making network requests', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Network requests are forbidden in route placeholder tests.'));
+    try {
+      const element = await JobProgressPage({
+        params: Promise.resolve({ jobId: '11111111-1111-4111-8111-1111111111AA' }),
+      });
+      render(<AppShell>{element}</AppShell>);
+
+      expect(
+        screen.getByRole('heading', { level: 1, name: 'Ingestion Job Progress' }),
+      ).toBeInTheDocument();
+      expect(screen.getByText('11111111-1111-4111-8111-1111111111aa')).toBeInTheDocument();
+      expect(
+        screen.getByText(/no job existence or execution status is asserted/i),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+      expect(screen.queryByRole('button')).not.toBeInTheDocument();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('invokes notFound for malformed jobId route params', async () => {
+    await expect(
+      JobProgressPage({ params: Promise.resolve({ jobId: 'not-a-uuid' }) }),
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+    expect(notFoundMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders truthful repository placeholder route for a valid repoId without asserting repository existence or making network requests', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Network requests are forbidden in route placeholder tests.'));
+    try {
+      const element = await RepoWorkspacePage({
+        params: Promise.resolve({ repoId: '22222222-2222-4222-8222-2222222222BB' }),
+      });
+      render(<AppShell>{element}</AppShell>);
+
+      expect(
+        screen.getByRole('heading', { level: 1, name: 'Repository Architecture Map' }),
+      ).toBeInTheDocument();
+      expect(screen.getByText('22222222-2222-4222-8222-2222222222bb')).toBeInTheDocument();
+      expect(
+        screen.getByText(/no repository existence or readiness is asserted/i),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+      expect(screen.queryByRole('button')).not.toBeInTheDocument();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('invokes notFound for malformed repoId route params', async () => {
+    await expect(
+      RepoWorkspacePage({ params: Promise.resolve({ repoId: 'not-a-uuid' }) }),
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+    expect(notFoundMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders accessible repository loading state without artificial delay', () => {
+    render(
+      <AppShell>
+        <RepoWorkspaceLoading />
+      </AppShell>,
+    );
+
+    const status = screen.getByRole('status', {
+      name: 'Loading repository architecture workspace',
+    });
+    expect(status).toBeInTheDocument();
+    expect(screen.getByText(/Loading repository architecture workspace/i)).toBeInTheDocument();
+  });
+
+  it('renders safe generic not-found view with a home link', () => {
+    render(
+      <AppShell>
+        <NotFound />
+      </AppShell>,
+    );
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Page Not Found' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+  });
+
+  it('renders safe generic root, job, and repository error boundaries that invoke reset without leaking error details', () => {
+    const sensitiveMessage = 'SECRET_INTERNAL_DATABASE_STACK_TRACE_LEAK';
+    const sensitiveDigest = 'DIGEST_SECRET_999';
+    const syntheticError: Error & { digest?: string } = Object.assign(new Error(sensitiveMessage), {
+      digest: sensitiveDigest,
+    });
+
+    const boundaries = [
+      { Component: RootError, heading: 'Something went wrong' },
+      { Component: JobError, heading: 'Unable to Display Job View' },
+      { Component: RepoError, heading: 'Unable to Display Repository Workspace' },
+    ] as const;
+
+    for (const { Component, heading } of boundaries) {
+      const resetSpy = vi.fn();
+      const { container, unmount } = render(
+        <AppShell>
+          <Component error={syntheticError} reset={resetSpy} />
+        </AppShell>,
+      );
+
+      expect(screen.getByRole('heading', { level: 1, name: heading })).toBeInTheDocument();
+      expect(container.textContent).not.toContain(sensitiveMessage);
+      expect(container.textContent).not.toContain(sensitiveDigest);
+      expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+      unmount();
+    }
   });
 });

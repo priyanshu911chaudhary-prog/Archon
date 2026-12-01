@@ -1,0 +1,850 @@
+/**
+ * Production Chromium shell smoke verification for Phase 8.1B.2b.
+ *
+ * Required synthetic sentinel environment variables (fail-closed; must all be nonempty,
+ * without surrounding whitespace, and pairwise distinct):
+ * - ARCHON_SMOKE_SENTINEL_GITHUB
+ * - ARCHON_SMOKE_SENTINEL_GEMINI
+ * - ARCHON_SMOKE_SENTINEL_POSTGRES
+ * - ARCHON_SMOKE_SENTINEL_REDIS
+ *
+ * Qualification & scope limits:
+ * - Browser-context route interception (`context.route`) and page listeners observe/block
+ *   requests issued by the instrumented Chromium context only; they do NOT constitute an
+ *   OS-level network firewall or sandbox.
+ * - Sentinel scanning establishes absence of the four supplied synthetic tokens in the
+ *   captured HTML, JS, and applicable RSC responses served during these scenarios; it is
+ *   NOT an exhaustive proof of secret absence across unrequested artifacts.
+ */
+import {
+  ARCHON_APP_NAME,
+  ARCHON_VERSION,
+  DEFAULT_HUB_THRESHOLD,
+  EDGE_TYPES,
+  GRAPH_ZOOM_LEVELS,
+  NODE_TYPES,
+  REPOSITORY_STATUSES,
+  isTerminalRepositoryStatus,
+  sortEdgeTypesCanonical,
+} from '@archon/shared/browser';
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type ConsoleMessage,
+  type Page,
+  type Request,
+  type Response,
+} from '@playwright/test';
+
+const VALID_JOB_ID_UPPER = '11111111-1111-4111-8111-1111111111AA';
+const VALID_JOB_ID_LOWER = '11111111-1111-4111-8111-1111111111aa';
+const VALID_REPO_ID_UPPER = '22222222-2222-4222-8222-2222222222BB';
+const VALID_REPO_ID_LOWER = '22222222-2222-4222-8222-2222222222bb';
+
+const BODY_RECONCILE_TIMEOUT_MS = 10_000;
+
+const REQUIRED_SENTINEL_ENV_VARS = [
+  { label: 'github', envKey: 'ARCHON_SMOKE_SENTINEL_GITHUB' },
+  { label: 'gemini', envKey: 'ARCHON_SMOKE_SENTINEL_GEMINI' },
+  { label: 'postgres', envKey: 'ARCHON_SMOKE_SENTINEL_POSTGRES' },
+  { label: 'redis', envKey: 'ARCHON_SMOKE_SENTINEL_REDIS' },
+] as const;
+
+interface SyntheticSentinel {
+  readonly label: 'github' | 'gemini' | 'postgres' | 'redis';
+  readonly value: string;
+}
+
+type RequestPolicyDecision =
+  | { readonly allowed: true; readonly category: 'app_route' | 'next_asset' | 'browser_favicon' }
+  | {
+      readonly allowed: false;
+      readonly reason:
+        | 'invalid_url'
+        | 'unexpected_origin'
+        | 'unexpected_method'
+        | 'prohibited_api_path'
+        | 'unexpected_same_origin_path'
+        | 'unexpected_app_request';
+    };
+
+type ScannedCategory = 'html' | 'js' | 'rsc';
+
+interface ScannedResponseRecord {
+  readonly id: number;
+  readonly url: string;
+  readonly status: number;
+  readonly category: ScannedCategory;
+  readonly body: string;
+}
+
+interface BodyReadErrorRecord {
+  readonly id: number;
+  readonly url: string;
+  readonly status: number;
+  readonly category: ScannedCategory;
+  readonly errorMessage: string;
+}
+
+interface ConsoleErrorRecord {
+  readonly text: string;
+  readonly locationUrl: string;
+}
+
+interface BlockedRequestRecord {
+  readonly method: string;
+  readonly url: string;
+  readonly reason: string;
+}
+
+interface ContextMonitor {
+  readonly consoleErrors: ConsoleErrorRecord[];
+  readonly pageErrors: string[];
+  readonly requestFailures: string[];
+  readonly unexpectedRequests: BlockedRequestRecord[];
+  readonly redirectedRequests: string[];
+  readonly observedPolicyViolations: BlockedRequestRecord[];
+  readonly httpErrors: {
+    readonly url: string;
+    readonly status: number;
+    readonly document: boolean;
+  }[];
+  readonly pendingRequests: Set<Request>;
+  readonly webSocketUrls: string[];
+  readonly scannedResponses: ScannedResponseRecord[];
+  readonly bodyReadErrors: BodyReadErrorRecord[];
+  readonly getScheduledBodyReads: () => number;
+  readonly waitForPendingBodies: () => Promise<void>;
+}
+
+function loadRequiredSyntheticSentinels(): readonly SyntheticSentinel[] {
+  const sentinels: SyntheticSentinel[] = [];
+  const seenValues = new Set<string>();
+
+  for (const spec of REQUIRED_SENTINEL_ENV_VARS) {
+    const raw = process.env[spec.envKey];
+    if (raw === undefined || raw.trim().length === 0) {
+      throw new Error(
+        `Missing or blank required synthetic sentinel environment variable: ${spec.envKey}.`,
+      );
+    }
+    if (raw !== raw.trim()) {
+      throw new Error(
+        `Synthetic sentinel environment variable ${spec.envKey} must not contain leading or trailing whitespace.`,
+      );
+    }
+    if (seenValues.has(raw)) {
+      throw new Error(
+        `Duplicate synthetic sentinel value detected for ${spec.envKey}; all four sentinels (GitHub, Gemini, PostgreSQL, Redis) must be distinct.`,
+      );
+    }
+    seenValues.add(raw);
+    sentinels.push({ label: spec.label, value: raw });
+  }
+
+  return sentinels;
+}
+
+function evaluateRequestPolicy(input: {
+  readonly url: string;
+  readonly method: string;
+  readonly resourceType: string;
+  readonly rsc?: boolean;
+  readonly navigation?: boolean;
+  readonly allowedOrigin: string;
+  readonly allowedAppPaths: ReadonlySet<string>;
+}): RequestPolicyDecision {
+  let parsed: URL;
+  try {
+    parsed = new URL(input.url);
+  } catch {
+    return { allowed: false, reason: 'invalid_url' };
+  }
+
+  if (parsed.origin !== input.allowedOrigin) {
+    return { allowed: false, reason: 'unexpected_origin' };
+  }
+
+  const method = input.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    return { allowed: false, reason: 'unexpected_method' };
+  }
+
+  if (parsed.pathname === '/api' || parsed.pathname.startsWith('/api/')) {
+    return { allowed: false, reason: 'prohibited_api_path' };
+  }
+
+  if (parsed.pathname.startsWith('/_next/static/')) {
+    return { allowed: true, category: 'next_asset' };
+  }
+
+  if (
+    parsed.pathname === '/favicon.ico' &&
+    method === 'GET' &&
+    (input.resourceType === 'other' || input.resourceType === 'image')
+  ) {
+    return { allowed: true, category: 'browser_favicon' };
+  }
+
+  if (input.allowedAppPaths.has(parsed.pathname)) {
+    const deliberateDocument =
+      input.navigation === true && input.resourceType === 'document' && parsed.search === '';
+    const rscFetch =
+      input.rsc === true &&
+      input.resourceType === 'fetch' &&
+      [...parsed.searchParams.keys()].every((key) => key === '_rsc');
+    if (method === 'GET' && (deliberateDocument || rscFetch)) {
+      return { allowed: true, category: 'app_route' };
+    }
+    return { allowed: false, reason: 'unexpected_app_request' };
+  }
+
+  return { allowed: false, reason: 'unexpected_same_origin_path' };
+}
+
+function classifyResponseForScan(response: Response): ScannedCategory | null {
+  const status = response.status();
+  if ((status >= 300 && status < 400) || status === 204 || status === 304) {
+    return null;
+  }
+
+  const contentType = (response.headers()['content-type'] ?? '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    return 'html';
+  }
+
+  let parsedUrl: URL | null;
+  try {
+    parsedUrl = new URL(response.url());
+  } catch {
+    parsedUrl = null;
+  }
+
+  const pathname = parsedUrl?.pathname ?? '';
+  if (
+    contentType.includes('javascript') ||
+    contentType.includes('ecmascript') ||
+    pathname.endsWith('.js') ||
+    pathname.endsWith('.mjs')
+  ) {
+    return 'js';
+  }
+
+  const requestHeaders = response.request().headers();
+  if (
+    contentType.includes('text/x-component') ||
+    requestHeaders.rsc === '1' ||
+    parsedUrl?.searchParams.has('_rsc')
+  ) {
+    return 'rsc';
+  }
+
+  return null;
+}
+
+async function attachContextMonitors(
+  context: BrowserContext,
+  page: Page,
+  options: {
+    readonly allowedOrigin: string;
+    readonly allowedAppPaths: readonly string[];
+  },
+): Promise<ContextMonitor> {
+  const allowedAppPathSet = new Set<string>(options.allowedAppPaths);
+  const consoleErrors: ConsoleErrorRecord[] = [];
+  const pageErrors: string[] = [];
+  const requestFailures: string[] = [];
+  const unexpectedRequests: BlockedRequestRecord[] = [];
+  const redirectedRequests: string[] = [];
+  const observedPolicyViolations: BlockedRequestRecord[] = [];
+  const httpErrors: ContextMonitor['httpErrors'] = [];
+  const pendingRequests = new Set<Request>();
+  const webSocketUrls: string[] = [];
+  const scannedResponses: ScannedResponseRecord[] = [];
+  const bodyReadErrors: BodyReadErrorRecord[] = [];
+  const pendingBodyTasks: Promise<void>[] = [];
+  let scheduledBodyReads = 0;
+
+  const policyFor = (request: Request): RequestPolicyDecision =>
+    evaluateRequestPolicy({
+      url: request.url(),
+      method: request.method(),
+      resourceType: request.resourceType(),
+      navigation: request.isNavigationRequest(),
+      rsc: request.headers().rsc === '1',
+      allowedOrigin: options.allowedOrigin,
+      allowedAppPaths: allowedAppPathSet,
+    });
+
+  await context.routeWebSocket('**/*', async (socket) => {
+    webSocketUrls.push(socket.url());
+    await socket.close();
+  });
+
+  await context.route('**/*', async (route) => {
+    const request = route.request();
+    const decision = policyFor(request);
+
+    if (!decision.allowed) {
+      unexpectedRequests.push({
+        method: request.method(),
+        url: request.url(),
+        reason: decision.reason,
+      });
+      await route.abort('blockedbyclient');
+      return;
+    }
+
+    // Browser-initiated /favicon.ico has no static asset in the minimal shell inventory;
+    // fulfilling 204 avoids a spurious 404 console error without weakening real route/asset checks.
+    if (decision.category === 'browser_favicon') {
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    await route.continue();
+  });
+
+  context.on('request', (request: Request) => {
+    pendingRequests.add(request);
+    const decision = policyFor(request);
+    if (!decision.allowed) {
+      observedPolicyViolations.push({
+        method: request.method(),
+        url: request.url(),
+        reason: decision.reason,
+      });
+    }
+    const redirectedFrom = request.redirectedFrom();
+    if (redirectedFrom !== null) {
+      redirectedRequests.push(`${redirectedFrom.url()} -> ${request.url()}`);
+    }
+  });
+
+  context.on('requestfinished', (request: Request) => {
+    pendingRequests.delete(request);
+  });
+
+  context.on('requestfailed', (request: Request) => {
+    pendingRequests.delete(request);
+    requestFailures.push(
+      `${request.method()} ${request.url()} (${request.failure()?.errorText ?? 'unknown'})`,
+    );
+  });
+
+  context.on('response', (response: Response) => {
+    const status = response.status();
+    const url = response.url();
+    if (status >= 400) {
+      httpErrors.push({
+        url,
+        status,
+        document:
+          response.request().isNavigationRequest() &&
+          response.request().resourceType() === 'document',
+      });
+    }
+    if (status >= 300 && status < 400) {
+      redirectedRequests.push(`HTTP ${String(status)} ${url}`);
+    }
+
+    let parsedOrigin: string | null;
+    try {
+      parsedOrigin = new URL(url).origin;
+    } catch {
+      parsedOrigin = null;
+    }
+    if (parsedOrigin !== options.allowedOrigin) {
+      return;
+    }
+
+    const category = classifyResponseForScan(response);
+    if (category === null) {
+      return;
+    }
+
+    scheduledBodyReads += 1;
+    const recordId = scheduledBodyReads;
+    const readTask = response.text().then(
+      (body) => {
+        scannedResponses.push({
+          id: recordId,
+          url,
+          status,
+          category,
+          body,
+        });
+      },
+      (err: unknown) => {
+        bodyReadErrors.push({
+          id: recordId,
+          url,
+          status,
+          category,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
+    pendingBodyTasks.push(readTask);
+  });
+
+  page.on('websocket', (ws) => {
+    webSocketUrls.push(ws.url());
+  });
+
+  page.on('console', (msg: ConsoleMessage) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push({
+        text: msg.text(),
+        locationUrl: msg.location().url,
+      });
+    }
+  });
+
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  const waitForPendingBodies = async (): Promise<void> => {
+    let settledCount = 0;
+    while (settledCount < pendingBodyTasks.length) {
+      const batch = pendingBodyTasks.slice(settledCount);
+      settledCount = pendingBodyTasks.length;
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all(batch),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `Timed out after ${String(BODY_RECONCILE_TIMEOUT_MS)} ms reconciling captured response bodies.`,
+                ),
+              );
+            }, BODY_RECONCILE_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    }
+  };
+
+  return {
+    consoleErrors,
+    pageErrors,
+    requestFailures,
+    unexpectedRequests,
+    redirectedRequests,
+    observedPolicyViolations,
+    httpErrors,
+    pendingRequests,
+    webSocketUrls,
+    scannedResponses,
+    bodyReadErrors,
+    getScheduledBodyReads: () => scheduledBodyReads,
+    waitForPendingBodies,
+  };
+}
+
+async function reconcileAndVerifySentinels(
+  monitor: ContextMonitor,
+  sentinels: readonly SyntheticSentinel[],
+): Promise<void> {
+  await expect
+    .poll(() => monitor.pendingRequests.size, { timeout: BODY_RECONCILE_TIMEOUT_MS })
+    .toBe(0);
+  await monitor.waitForPendingBodies();
+  expect(monitor.pendingRequests.size).toBe(0);
+
+  expect(monitor.bodyReadErrors).toEqual([]);
+  expect(monitor.scannedResponses).toHaveLength(monitor.getScheduledBodyReads());
+  expect(new Set(monitor.scannedResponses.map((record) => record.id)).size).toBe(
+    monitor.getScheduledBodyReads(),
+  );
+
+  const htmlResponses = monitor.scannedResponses.filter((r) => r.category === 'html');
+  const jsResponses = monitor.scannedResponses.filter((r) => r.category === 'js');
+  expect(htmlResponses.length).toBeGreaterThan(0);
+  expect(jsResponses.length).toBeGreaterThan(0);
+
+  // Scan every captured HTML, JS, and applicable RSC response body without requiring RSC
+  // responses on scenarios where none are expected.
+  for (const record of monitor.scannedResponses) {
+    for (const sentinel of sentinels) {
+      expect(
+        record.body.includes(sentinel.value),
+        `Synthetic ${sentinel.label} sentinel appeared in ${record.category} response (${record.url})`,
+      ).toBe(false);
+    }
+  }
+}
+
+function assertCleanDiagnostics(
+  monitor: ContextMonitor,
+  expected404Urls: ReadonlySet<string> = new Set<string>(),
+): void {
+  expect(monitor.unexpectedRequests).toEqual([]);
+  expect(monitor.observedPolicyViolations).toEqual([]);
+  expect(
+    monitor.httpErrors.filter(
+      (entry) => !(entry.status === 404 && entry.document && expected404Urls.has(entry.url)),
+    ),
+  ).toEqual([]);
+  expect(monitor.requestFailures).toEqual([]);
+  expect(monitor.redirectedRequests).toEqual([]);
+  expect(monitor.webSocketUrls).toEqual([]);
+  expect(monitor.pageErrors).toEqual([]);
+
+  const unexpectedConsoleErrors = monitor.consoleErrors.filter((entry) => {
+    const isVerifiedIntentional404 =
+      expected404Urls.has(entry.locationUrl) &&
+      /^Failed to load resource: the server responded with a status of 404\b/.test(entry.text);
+    return !isVerifiedIntentional404;
+  });
+  expect(unexpectedConsoleErrors).toEqual([]);
+}
+
+async function assertCoreLandmarks(page: Page): Promise<void> {
+  await expect(page.getByRole('banner')).toHaveCount(1);
+  await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(1);
+  await expect(page.getByRole('main')).toHaveCount(1);
+  await expect(page.getByRole('contentinfo')).toHaveCount(1);
+  await expect(page.locator('h1')).toHaveCount(1);
+}
+
+test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
+  test('renders home foundation shell, landmarks, metadata, keyboard skip activation, and blocks unexpected network traffic', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    expect(baseURL).toBeDefined();
+    if (baseURL === undefined) {
+      throw new Error('Playwright baseURL must be defined.');
+    }
+    const allowedOrigin = new URL(baseURL).origin;
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/'],
+    });
+
+    const response = await page.goto('/', { waitUntil: 'load' });
+    expect(response?.status()).toBe(200);
+
+    await expect(page).toHaveTitle(`${ARCHON_APP_NAME} — Software Architecture Intelligence`);
+    await assertCoreLandmarks(page);
+
+    await expect(page.getByRole('heading', { level: 1, name: ARCHON_APP_NAME })).toBeVisible();
+    await expect(page.getByText(`v${ARCHON_VERSION}`, { exact: true })).toBeVisible();
+    await expect(
+      page.getByText(/Deterministic structural truth remains strictly independent/i),
+    ).toBeVisible();
+
+    const headingTags = await page
+      .getByRole('heading')
+      .evaluateAll((elements) => elements.map((el) => el.tagName));
+    expect(headingTags).toEqual(['H1', 'H2', 'H2']);
+
+    for (const level of GRAPH_ZOOM_LEVELS) {
+      await expect(page.getByTestId('zoom-levels').getByText(level, { exact: true })).toBeVisible();
+    }
+    for (const nodeType of NODE_TYPES) {
+      await expect(
+        page.getByTestId('node-types').getByText(nodeType, { exact: true }),
+      ).toBeVisible();
+    }
+    for (const edgeType of sortEdgeTypesCanonical(EDGE_TYPES)) {
+      await expect(
+        page.getByTestId('edge-types').getByText(edgeType, { exact: true }),
+      ).toBeVisible();
+    }
+    await expect(page.getByText(`> ${DEFAULT_HUB_THRESHOLD} distinct dependents`)).toBeVisible();
+    for (const status of REPOSITORY_STATUSES.filter(isTerminalRepositoryStatus)) {
+      await expect(
+        page.getByTestId('terminal-statuses').getByText(status, { exact: true }),
+      ).toBeVisible();
+    }
+
+    await expect(page.locator('canvas')).toHaveCount(0);
+    await expect(page.getByRole('textbox')).toHaveCount(0);
+    await expect(page.getByRole('button')).toHaveCount(0);
+    await expect(page.getByRole('form')).toHaveCount(0);
+
+    // Real Chromium keyboard skip-link activation
+    await page.keyboard.press('Tab');
+    const skipLink = page.getByRole('link', { name: 'Skip to main content' });
+    await expect(skipLink).toBeFocused();
+    await expect(skipLink).toBeVisible();
+    await page.keyboard.press('Enter');
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.id ?? null))
+      .toBe('main-content');
+
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+
+    // Negative control: verify pure policy rules AND live browser-context interception block
+    // unexpected external origins, same-origin /api/* paths, and non-GET/HEAD methods without
+    // making real external network requests or adding production test hooks.
+    const allowedHomeSet = new Set<string>(['/']);
+    expect(
+      evaluateRequestPolicy({
+        url: 'https://blocked-negative-control.invalid/probe',
+        method: 'GET',
+        resourceType: 'fetch',
+        allowedOrigin,
+        allowedAppPaths: allowedHomeSet,
+      }),
+    ).toEqual({ allowed: false, reason: 'unexpected_origin' });
+    expect(
+      evaluateRequestPolicy({
+        url: `${allowedOrigin}/api/v1/health`,
+        method: 'GET',
+        resourceType: 'fetch',
+        allowedOrigin,
+        allowedAppPaths: allowedHomeSet,
+      }),
+    ).toEqual({ allowed: false, reason: 'prohibited_api_path' });
+    expect(
+      evaluateRequestPolicy({
+        url: `${allowedOrigin}/`,
+        method: 'POST',
+        resourceType: 'fetch',
+        allowedOrigin,
+        allowedAppPaths: allowedHomeSet,
+      }),
+    ).toEqual({ allowed: false, reason: 'unexpected_method' });
+
+    const probeOutcomes = await page.evaluate(async () => {
+      const attempt = async (
+        input: string,
+        init?: RequestInit,
+      ): Promise<'rejected' | 'resolved'> => {
+        try {
+          await fetch(input, init);
+          return 'resolved';
+        } catch {
+          return 'rejected';
+        }
+      };
+      return {
+        external: await attempt('https://blocked-negative-control.invalid/probe'),
+        sameOriginApi: await attempt('/api/v1/health'),
+        sameOriginPost: await attempt('/', { method: 'POST' }),
+      };
+    });
+
+    expect(probeOutcomes).toEqual({
+      external: 'rejected',
+      sameOriginApi: 'rejected',
+      sameOriginPost: 'rejected',
+    });
+    expect(monitor.unexpectedRequests).toEqual([
+      {
+        method: 'GET',
+        url: 'https://blocked-negative-control.invalid/probe',
+        reason: 'unexpected_origin',
+      },
+      {
+        method: 'GET',
+        url: `${allowedOrigin}/api/v1/health`,
+        reason: 'prohibited_api_path',
+      },
+      {
+        method: 'POST',
+        url: `${allowedOrigin}/`,
+        reason: 'unexpected_method',
+      },
+    ]);
+    await expect
+      .poll(() => monitor.pendingRequests.size, { timeout: BODY_RECONCILE_TIMEOUT_MS })
+      .toBe(0);
+    expect(monitor.observedPolicyViolations).toEqual(monitor.unexpectedRequests);
+    expect(monitor.requestFailures).toHaveLength(3);
+    expect(monitor.redirectedRequests).toEqual([]);
+    expect(monitor.webSocketUrls).toEqual([]);
+    expect(monitor.pageErrors).toEqual([]);
+    expect(monitor.httpErrors).toEqual([]);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+  });
+
+  test('renders responsively on narrow viewport without horizontal overflow', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    expect(baseURL).toBeDefined();
+    if (baseURL === undefined) {
+      throw new Error('Playwright baseURL must be defined.');
+    }
+    const allowedOrigin = new URL(baseURL).origin;
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/'],
+    });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const response = await page.goto('/', { waitUntil: 'load' });
+    expect(response?.status()).toBe(200);
+
+    await assertCoreLandmarks(page);
+    await expect(page.getByRole('heading', { level: 1, name: ARCHON_APP_NAME })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { level: 2, name: /Authoritative Graph & Lifecycle Contracts/i }),
+    ).toBeVisible();
+
+    const overflowPx = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflowPx).toBeLessThanOrEqual(1);
+
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+
+  test('renders truthful job and repository placeholder routes for valid UUIDs and navigates back home', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    expect(baseURL).toBeDefined();
+    if (baseURL === undefined) {
+      throw new Error('Playwright baseURL must be defined.');
+    }
+    const allowedOrigin = new URL(baseURL).origin;
+    const jobPath = `/jobs/${VALID_JOB_ID_UPPER}`;
+    const repoPath = `/repos/${VALID_REPO_ID_UPPER}`;
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/', jobPath, repoPath],
+    });
+
+    const jobRes = await page.goto(jobPath, { waitUntil: 'load' });
+    expect(jobRes?.status()).toBe(200);
+    await assertCoreLandmarks(page);
+    await expect(
+      page.getByRole('heading', { level: 1, name: 'Ingestion Job Progress' }),
+    ).toBeVisible();
+    await expect(page.getByText(VALID_JOB_ID_LOWER)).toBeVisible();
+    await expect(page.getByText(/no job existence or execution status is asserted/i)).toBeVisible();
+
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    const repoRes = await page.goto(repoPath, { waitUntil: 'load' });
+    expect(repoRes?.status()).toBe(200);
+    await assertCoreLandmarks(page);
+    await expect(
+      page.getByRole('heading', { level: 1, name: 'Repository Architecture Map' }),
+    ).toBeVisible();
+    await expect(page.getByText(VALID_REPO_ID_LOWER)).toBeVisible();
+    await expect(page.getByText(/no repository existence or readiness is asserted/i)).toBeVisible();
+
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    await page.evaluate(() => {
+      document.documentElement.dataset.archonSmokeDocument = 'preserved';
+    });
+    await page.getByRole('link', { name: 'Return to Home' }).click();
+    await expect(page).toHaveURL(`${allowedOrigin}/`);
+    expect(await page.evaluate(() => document.documentElement.dataset.archonSmokeDocument)).toBe(
+      'preserved',
+    );
+    await expect(page.getByRole('heading', { level: 1, name: ARCHON_APP_NAME })).toBeVisible();
+    await assertCoreLandmarks(page);
+
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+
+  test('returns 404 not-found UI for malformed route identifiers and unknown paths', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    expect(baseURL).toBeDefined();
+    if (baseURL === undefined) {
+      throw new Error('Playwright baseURL must be defined.');
+    }
+    const allowedOrigin = new URL(baseURL).origin;
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/', '/nonexistent-route', '/jobs/not-a-uuid', '/repos/not-a-uuid'],
+    });
+    const expected404Urls = new Set<string>();
+
+    // 1. Unknown ordinary path: strict HTTP 404 + not-found UI
+    const unknownRes = await page.goto('/nonexistent-route', { waitUntil: 'load' });
+    expect(unknownRes?.status()).toBe(404);
+    if (unknownRes !== null) {
+      expected404Urls.add(unknownRes.url());
+    }
+    await assertCoreLandmarks(page);
+    await expect(page.getByRole('heading', { level: 1, name: 'Page Not Found' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+
+    // 2. Malformed job identifier (no loading.tsx boundary): non-streamed HTTP 404 + not-found UI
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    const badJobRes = await page.goto('/jobs/not-a-uuid', { waitUntil: 'load' });
+    expect(badJobRes?.status()).toBe(404);
+    if (badJobRes !== null) {
+      expected404Urls.add(badJobRes.url());
+    }
+    await assertCoreLandmarks(page);
+    await expect(page.getByRole('heading', { level: 1, name: 'Page Not Found' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+
+    // 3. Malformed repository identifier (segment has loading.tsx): not-found UI with either
+    //    HTTP 404 OR documented Next.js streamed HTTP 200 carrying robots noindex metadata
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    const badRepoRes = await page.goto('/repos/not-a-uuid', { waitUntil: 'load' });
+    const badRepoStatus = badRepoRes?.status();
+    expect(badRepoStatus === 404 || badRepoStatus === 200).toBe(true);
+    if (badRepoRes !== null && badRepoStatus === 404) {
+      expected404Urls.add(badRepoRes.url());
+    }
+    await assertCoreLandmarks(page);
+    await expect(page.getByRole('heading', { level: 1, name: 'Page Not Found' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
+    if (badRepoStatus === 200) {
+      const robotsMeta = page.locator('meta[name="robots"]');
+      const readRobotsDirectives = async (): Promise<string[]> =>
+        robotsMeta.evaluateAll((elements) =>
+          elements.flatMap((element) =>
+            (element.getAttribute('content') ?? '')
+              .toLowerCase()
+              .split(/[,\s]+/)
+              .filter(Boolean),
+          ),
+        );
+      await expect.poll(readRobotsDirectives).toContain('noindex');
+      const directives = await readRobotsDirectives();
+      expect(directives).toContain('noindex');
+      expect(directives).not.toContain('index');
+      expect(directives).not.toContain('all');
+      console.log('Streamed not-found robots directives:', directives);
+    }
+
+    // Client-side navigation back home from not-found UI
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    await page.evaluate(() => {
+      document.documentElement.dataset.archonSmokeDocument = 'preserved';
+    });
+    await page.getByRole('link', { name: 'Return to Home' }).click();
+    await expect(page).toHaveURL(`${allowedOrigin}/`);
+    expect(await page.evaluate(() => document.documentElement.dataset.archonSmokeDocument)).toBe(
+      'preserved',
+    );
+    await expect(page.getByRole('heading', { level: 1, name: ARCHON_APP_NAME })).toBeVisible();
+    await assertCoreLandmarks(page);
+
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor, expected404Urls);
+  });
+});

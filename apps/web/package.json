@@ -8,16 +8,20 @@
     "build": "next build",
     "start": "next start --port 3000",
     "typegen": "next typegen",
-    "typecheck": "next typegen && tsc --noEmit",
-    "clean": "node -e \"import('node:fs').then((fs) => { fs.rmSync('.next', { recursive: true, force: true }); fs.rmSync('next-env.d.ts', { force: true }); })\""
+    "typecheck:e2e": "tsc -p e2e/tsconfig.json --noEmit",
+    "typecheck": "next typegen && tsc --noEmit && tsc -p e2e/tsconfig.json --noEmit",
+    "test:e2e:smoke": "playwright test --config playwright.config.ts",
+    "clean": "node -e \"import('node:fs').then((fs) => { fs.rmSync('.next', { recursive: true, force: true }); fs.rmSync('next-env.d.ts', { force: true }); fs.rmSync('playwright-report', { recursive: true, force: true }); fs.rmSync('test-results', { recursive: true, force: true }); })\""
   },
   "dependencies": {
     "@archon/shared": "*",
+    "@tanstack/react-query": "5.108.4",
     "next": "16.4.6",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "@tailwindcss/postcss": "4.3.5",
     "@testing-library/dom": "10.4.2",
     "@testing-library/jest-dom": "8.0.0",

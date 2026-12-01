@@ -3,6 +3,8 @@ node_modules/
 coverage/
 .next/
 .vitest/
+playwright-report/
+test-results/
 package-lock.json
 *.tsbuildinfo
 .husky/_/

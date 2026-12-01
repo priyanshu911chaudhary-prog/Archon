@@ -14,6 +14,8 @@ export default defineConfig([
     '**/coverage/**',
     '**/.next/**',
     '**/.vitest/**',
+    '**/playwright-report/**',
+    '**/test-results/**',
     'packages/db/drizzle/**',
     'apps/web/next-env.d.ts',
   ]),
@@ -136,6 +138,62 @@ export default defineConfig([
             {
               regex: '^(?:\\.\\.?/)+(?:packages/|apps/(?:api|worker)/|(?:api|worker)/)',
               message: 'Frontend code must not import backend workspaces by relative path.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+
+  {
+    name: 'archon/web-e2e',
+    files: ['apps/web/e2e/**/*.ts', 'apps/web/playwright.config.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@archon/shared',
+              message: 'Import browser-safe contracts from "@archon/shared/browser" in E2E tests.',
+            },
+            {
+              name: '@archon/db',
+              message: 'Frontend E2E tests must not import database modules.',
+            },
+            {
+              name: '@archon/core',
+              message: 'Frontend E2E tests must not import static-analysis core modules.',
+            },
+            {
+              name: '@archon/worker',
+              message: 'Frontend E2E tests must not import worker modules.',
+            },
+            {
+              name: '@archon/api',
+              message: 'Frontend E2E tests must not import backend API modules.',
+            },
+            {
+              name: 'dotenv',
+              message: 'Frontend E2E tests must not import server environment loaders.',
+            },
+            {
+              name: 'pino',
+              message: 'Frontend E2E tests must not import server logging libraries.',
+            },
+          ],
+          patterns: [
+            {
+              regex: '^@archon/(?!shared/browser$)',
+              message: 'Only "@archon/shared/browser" may be imported from Archon workspaces.',
+            },
+            {
+              regex: '^(?:dotenv|pino|pg|drizzle-orm|ioredis|bullmq|ts-morph|typescript)(?:/|$)',
+              message: 'Frontend E2E tests must not import backend runtime dependencies.',
+            },
+            {
+              regex: '^(?:\\.\\.?/)+(?:packages/|apps/(?:api|worker)/|(?:api|worker)/)',
+              message: 'Frontend E2E tests must not import backend workspaces by relative path.',
             },
           ],
         },
