@@ -24,6 +24,7 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgresql://archon:ci_dummy_pass@127.0.0.1:5432/archon_test
       REDIS_URL: redis://127.0.0.1:6379
+      NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:4000
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -40,17 +41,19 @@ jobs:
       - name: Check formatting (Prettier + LF)
         run: npm run format:check
 
+      - name: Typecheck (Backend project references and Next.js frontend)
+        run: npm run typecheck
+
       - name: Lint (ESLint strict, 0 warnings)
         run: npm run lint
-
-      - name: Typecheck (TypeScript project references)
-        run: npm run typecheck
 
       - name: Run unit tests (Vitest)
         run: npm test
 
-      - name: Verify production build
+      - name: Verify production build (Backend and Next.js frontend)
         run: npm run build
+        env:
+          NODE_ENV: production
 
   audit:
     name: Dependency Audit

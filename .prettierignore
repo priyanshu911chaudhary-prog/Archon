@@ -7,3 +7,4 @@ package-lock.json
 *.tsbuildinfo
 .husky/_/
 packages/db/drizzle/
+apps/web/next-env.d.ts
