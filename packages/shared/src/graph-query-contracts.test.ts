@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DEFAULT_HUB_THRESHOLD,
   GraphCursorValidationError,
-  MAX_GRAPH_CURSOR_CHARS,
-  compareGraphAggregatedEdges,
-  compareGraphNodeSummaries,
   computeGraphCursorQueryHash,
   decodeGraphCursor,
   encodeGraphCursor,
   hubsCursorKeySchema,
   nodeChildrenCursorKeySchema,
   nodeEdgesCursorKeySchema,
+} from './graph-cursor.js';
+import {
+  DEFAULT_HUB_THRESHOLD,
+  MAX_GRAPH_CURSOR_CHARS,
+  compareGraphAggregatedEdges,
+  compareGraphNodeSummaries,
   normalizeCanonicalUuid,
   sortEdgeTypesCanonical,
 } from './graph-query-contracts.js';
