@@ -1,14 +1,6 @@
+import { healthResponseSchema } from '@archon/shared';
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { z } from 'zod';
-
-const healthResponseSchema = z.object({
-  status: z.enum(['ok', 'degraded']),
-  db: z.enum(['ok', 'error']),
-  redis: z.enum(['ok', 'error', 'not_configured']),
-  workerMode: z.enum(['embedded', 'external']),
-  uptimeSec: z.number().int().nonnegative(),
-});
 
 export interface HealthRouteOptions {
   readonly checkDbHealth: () => Promise<boolean>;

@@ -36,6 +36,7 @@ export {
 
 export { isRepoConfigPath, isSupportedSourcePath, normalizePosixPath } from './repo-filter.js';
 
+export * from './api-contracts.js';
 export * from './analysis-contracts.js';
 export * from './parser-ipc.js';
 export * from './graph-query-contracts.js';

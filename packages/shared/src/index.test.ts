@@ -6,7 +6,7 @@ import * as shared from './index.js';
  * `packages/shared/dist/index.js` at baseline HEAD 76bb8f8901584fc773dde67513153ef8e1e4f062
  * (200 distinct runtime keys).
  */
-const EXPECTED_ROOT_RUNTIME_EXPORTS = [
+const ORIGINAL_ROOT_RUNTIME_EXPORTS = [
   'ANALYSIS_WARNING_CODES',
   'ARCHON_APP_NAME',
   'ARCHON_VERSION',
@@ -209,6 +209,27 @@ const EXPECTED_ROOT_RUNTIME_EXPORTS = [
   'validateAnalysisGraph',
 ] as const;
 
+/**
+ * Approved Phase 8.1B.1b additive public API and repository lifecycle runtime exports
+ * consolidated into `api-contracts.ts` (14 distinct runtime keys).
+ */
+const ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS = [
+  'ACTIVE_REPOSITORY_STATUSES',
+  'GITHUB_PRECHECK_ERROR_CODES',
+  'REPOSITORY_STATUSES',
+  'TERMINAL_REPOSITORY_STATUSES',
+  'apiErrorEnvelopeSchema',
+  'createRepoBodySchema',
+  'createRepoResponseSchema',
+  'getJobParamsSchema',
+  'getJobResponseSchema',
+  'githubPrecheckErrorCodeSchema',
+  'healthResponseSchema',
+  'isActiveRepositoryStatus',
+  'isTerminalRepositoryStatus',
+  'repositoryStatusSchema',
+] as const;
+
 describe('shared package metadata', () => {
   it('exports non-empty app name and semver version', () => {
     expect(shared.ARCHON_APP_NAME).toBe('Archon');
@@ -219,8 +240,26 @@ describe('shared package metadata', () => {
 describe('shared package root public export preservation', () => {
   it('preserves the exact 200-key pre-change root runtime export surface without additions or removals', () => {
     const actualKeys = Object.keys(shared).sort();
-    expect(EXPECTED_ROOT_RUNTIME_EXPORTS).toHaveLength(200);
-    expect(actualKeys).toEqual([...EXPECTED_ROOT_RUNTIME_EXPORTS]);
+    const originalSet = new Set<string>(ORIGINAL_ROOT_RUNTIME_EXPORTS);
+    const additiveSet = new Set<string>(ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS);
+
+    expect(ORIGINAL_ROOT_RUNTIME_EXPORTS).toHaveLength(200);
+    expect(ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS).toHaveLength(14);
+    for (const key of ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS) {
+      expect(originalSet.has(key)).toBe(false);
+    }
+
+    const expectedKeys = [
+      ...ORIGINAL_ROOT_RUNTIME_EXPORTS,
+      ...ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS,
+    ].sort();
+    expect(expectedKeys).toHaveLength(214);
+    expect(new Set(expectedKeys).size).toBe(214);
+
+    // Every original pre-change key remains present; only the 14 approved additive keys were added.
+    const nonAdditiveActualKeys = actualKeys.filter((key) => !additiveSet.has(key));
+    expect(nonAdditiveActualKeys).toEqual([...ORIGINAL_ROOT_RUNTIME_EXPORTS]);
+    expect(actualKeys).toEqual(expectedKeys);
   });
 
   it('preserves metadata, cursor, graph-schema, and server-only runtime exports from root index', () => {
@@ -251,5 +290,43 @@ describe('shared package root public export preservation', () => {
     expect(typeof shared.parseParserIpcResponse).toBe('function');
     expect(typeof shared.enforceIpcResponseByteBudget).toBe('function');
     expect(typeof shared.riskReportResponseSchema.safeParse).toBe('function');
+
+    // Phase 8.1B.1b additive public API and repository lifecycle contracts
+    expect(shared.REPOSITORY_STATUSES).toEqual([
+      'queued',
+      'cloning',
+      'parsing',
+      'building_graph',
+      'ready',
+      'failed',
+      'superseded',
+    ]);
+    expect(shared.ACTIVE_REPOSITORY_STATUSES).toEqual([
+      'queued',
+      'cloning',
+      'parsing',
+      'building_graph',
+      'ready',
+    ]);
+    expect(shared.TERMINAL_REPOSITORY_STATUSES).toEqual(['ready', 'failed', 'superseded']);
+    expect(shared.GITHUB_PRECHECK_ERROR_CODES).toEqual([
+      'REPO_NOT_FOUND_OR_PRIVATE',
+      'REPO_EMPTY',
+      'REPO_BLOCKED',
+      'REPO_TOO_LARGE',
+      'FILE_LIMIT_EXCEEDED',
+      'GITHUB_RATE_LIMITED',
+      'GITHUB_UPSTREAM_ERROR',
+    ]);
+    expect(typeof shared.isActiveRepositoryStatus).toBe('function');
+    expect(typeof shared.isTerminalRepositoryStatus).toBe('function');
+    expect(typeof shared.repositoryStatusSchema.safeParse).toBe('function');
+    expect(typeof shared.githubPrecheckErrorCodeSchema.safeParse).toBe('function');
+    expect(typeof shared.apiErrorEnvelopeSchema.safeParse).toBe('function');
+    expect(typeof shared.createRepoBodySchema.safeParse).toBe('function');
+    expect(typeof shared.createRepoResponseSchema.safeParse).toBe('function');
+    expect(typeof shared.getJobParamsSchema.safeParse).toBe('function');
+    expect(typeof shared.getJobResponseSchema.safeParse).toBe('function');
+    expect(typeof shared.healthResponseSchema.safeParse).toBe('function');
   });
 });

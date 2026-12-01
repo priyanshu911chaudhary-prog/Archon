@@ -19,6 +19,33 @@ export {
 } from './github-url.js';
 
 export {
+  ACTIVE_REPOSITORY_STATUSES,
+  GITHUB_PRECHECK_ERROR_CODES,
+  REPOSITORY_STATUSES,
+  TERMINAL_REPOSITORY_STATUSES,
+  apiErrorEnvelopeSchema,
+  createRepoBodySchema,
+  createRepoResponseSchema,
+  getJobParamsSchema,
+  getJobResponseSchema,
+  githubPrecheckErrorCodeSchema,
+  healthResponseSchema,
+  isActiveRepositoryStatus,
+  isTerminalRepositoryStatus,
+  repositoryStatusSchema,
+  type ActiveRepositoryStatus,
+  type ApiErrorEnvelope,
+  type CreateRepoBody,
+  type CreateRepoResponse,
+  type GetJobParams,
+  type GetJobResponse,
+  type GitHubPrecheckErrorCode,
+  type HealthResponse,
+  type RepositoryStatus,
+  type TerminalRepositoryStatus,
+} from './api-contracts.js';
+
+export {
   DEFAULT_GRAPH_PAGE_LIMIT,
   DEFAULT_HUB_THRESHOLD,
   EDGE_DIRECTIONS,

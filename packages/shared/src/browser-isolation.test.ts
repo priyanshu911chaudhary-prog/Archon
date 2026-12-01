@@ -45,6 +45,7 @@ const APPROVED_BROWSER_DIST_FILES = new Set<string>([
   'app-metadata.js',
   'analysis-contracts.js',
   'github-url.js',
+  'api-contracts.js',
   'graph-query-contracts.js',
   'blast-radius-contracts.js',
 ]);
@@ -88,6 +89,16 @@ const runtimeProbeOutputSchema = z
     graphInvalidParseSuccess: z.boolean(),
     blastRadiusValidParseSuccess: z.boolean(),
     blastRadiusInvalidParseSuccess: z.boolean(),
+    createRepoValidParseSuccess: z.boolean(),
+    createRepoInvalidStrictSuccess: z.boolean(),
+    createRepoResponseValidSuccess: z.boolean(),
+    jobResponseValidSuccess: z.boolean(),
+    jobResponseInvalidProgressSuccess: z.boolean(),
+    healthResponseValidSuccess: z.boolean(),
+    errorEnvelopeValidSuccess: z.boolean(),
+    readyIsActive: z.boolean(),
+    readyIsTerminal: z.boolean(),
+    parsingIsTerminal: z.boolean(),
     canonicalEdgeTypes: z.array(z.string()),
     sortedNodeIds: z.array(z.string()),
   })
@@ -652,6 +663,7 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'const validGh = mod.safeParseGitHubRepoUrl("https://github.com/pmndrs/zustand");',
       'const invalidGh = mod.safeParseGitHubRepoUrl("https://gitlab.com/pmndrs/zustand");',
       'const repoId = "11111111-1111-4111-8111-111111111111";',
+      'const jobId = "44444444-4444-4444-8444-444444444444";',
       'const nodeA = "22222222-2222-4222-8222-222222222222";',
       'const nodeB = "33333333-3333-4333-8333-333333333333";',
       'const validGraphPayload = {',
@@ -760,6 +772,13 @@ describe('@archon/shared/browser compiled import isolation', () => {
       '  ...validBlastPayload,',
       '  summary: { ...validBlastPayload.summary, totalImpactedNodes: 1 },',
       '});',
+      'const createRepoValidRes = mod.createRepoBodySchema.safeParse({ githubUrl: "https://github.com/pmndrs/zustand" });',
+      'const createRepoInvalidStrictRes = mod.createRepoBodySchema.safeParse({ githubUrl: "https://github.com/pmndrs/zustand", sha: "9fed2eb2f3af672da9f7bf694b996df3831fc207" });',
+      'const createRepoResponseValidRes = mod.createRepoResponseSchema.safeParse({ repoId, jobId, status: "queued", reused: false });',
+      'const jobResponseValidRes = mod.getJobResponseSchema.safeParse({ jobId, repoId, status: "ready", progressPct: 100, stats: { fileCount: 0, skippedFilesCount: 1, emptyJsTs: true } });',
+      'const jobResponseInvalidProgressRes = mod.getJobResponseSchema.safeParse({ jobId, repoId, status: "ready", progressPct: 105, stats: { fileCount: 0, skippedFilesCount: 1, emptyJsTs: true } });',
+      'const healthResponseValidRes = mod.healthResponseSchema.safeParse({ status: "ok", db: "ok", redis: "ok", workerMode: "external", uptimeSec: 12 });',
+      'const errorEnvelopeValidRes = mod.apiErrorEnvelopeSchema.safeParse({ error: { code: "REPO_BLOCKED", message: "Blocked." } });',
       'const sorted = [',
       '  { id: nodeB, nodeType: "file", filePath: "src/b.ts", startLine: 1, qualifiedName: "file:src/b.ts" },',
       '  { id: nodeA, nodeType: "folder", filePath: "src", startLine: null, qualifiedName: "folder:src" },',
@@ -780,6 +799,16 @@ describe('@archon/shared/browser compiled import isolation', () => {
       '  graphInvalidParseSuccess: graphInvalidRes.success,',
       '  blastRadiusValidParseSuccess: blastValidRes.success,',
       '  blastRadiusInvalidParseSuccess: blastInvalidRes.success,',
+      '  createRepoValidParseSuccess: createRepoValidRes.success,',
+      '  createRepoInvalidStrictSuccess: createRepoInvalidStrictRes.success,',
+      '  createRepoResponseValidSuccess: createRepoResponseValidRes.success,',
+      '  jobResponseValidSuccess: jobResponseValidRes.success,',
+      '  jobResponseInvalidProgressSuccess: jobResponseInvalidProgressRes.success,',
+      '  healthResponseValidSuccess: healthResponseValidRes.success,',
+      '  errorEnvelopeValidSuccess: errorEnvelopeValidRes.success,',
+      '  readyIsActive: mod.isActiveRepositoryStatus("ready"),',
+      '  readyIsTerminal: mod.isTerminalRepositoryStatus("ready"),',
+      '  parsingIsTerminal: mod.isTerminalRepositoryStatus("parsing"),',
       '  canonicalEdgeTypes: mod.sortEdgeTypesCanonical(["CALLS", "IMPORTS", "CALLS"]),',
       '  sortedNodeIds: sorted.map((n) => n.id),',
       '}));',
@@ -820,6 +849,7 @@ describe('@archon/shared/browser compiled import isolation', () => {
     }
 
     expect(probe.exportedKeys).toEqual([
+      'ACTIVE_REPOSITORY_STATUSES',
       'ARCHON_APP_NAME',
       'ARCHON_VERSION',
       'BLAST_RADIUS_PROPAGATION_MODELS',
@@ -830,6 +860,7 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'EDGE_DIRECTIONS',
       'EDGE_TYPES',
       'EDGE_TYPE_FILTERS',
+      'GITHUB_PRECHECK_ERROR_CODES',
       'GRAPH_ZOOM_LEVELS',
       'HUB_DEGREE_METRICS',
       'HUB_SCOPES',
@@ -844,6 +875,9 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'MIN_HUB_THRESHOLD',
       'NODE_TYPES',
       'NODE_TYPE_SORT_RANK',
+      'REPOSITORY_STATUSES',
+      'TERMINAL_REPOSITORY_STATUSES',
+      'apiErrorEnvelopeSchema',
       'blastRadiusCallSiteSchema',
       'blastRadiusImpactedFileSchema',
       'blastRadiusImpactedFolderSchema',
@@ -857,16 +891,24 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'compareBlastRadiusImpactedNodes',
       'compareGraphAggregatedEdges',
       'compareGraphNodeSummaries',
+      'createRepoBodySchema',
+      'createRepoResponseSchema',
       'edgeDirectionSchema',
       'edgeTypeFilterSchema',
       'edgeTypeSchema',
+      'getJobParamsSchema',
+      'getJobResponseSchema',
+      'githubPrecheckErrorCodeSchema',
       'graphAggregatedEdgeSchema',
       'graphNodeSummarySchema',
       'graphPageMetadataSchema',
       'graphZoomLevelSchema',
+      'healthResponseSchema',
       'hubNodeItemSchema',
       'hubScopeSchema',
+      'isActiveRepositoryStatus',
       'isCallableOrSymbolNodeType',
+      'isTerminalRepositoryStatus',
       'nodeAncestorSchema',
       'nodeDetailResponseSchema',
       'nodeEdgeEvidenceItemSchema',
@@ -876,6 +918,7 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'parseGitHubRepoUrl',
       'repositoryGraphViewResponseSchema',
       'repositoryHubsResponseSchema',
+      'repositoryStatusSchema',
       'safeParseGitHubRepoUrl',
       'sortBlastRadiusReasonsCanonical',
       'sortEdgeTypesCanonical',
@@ -892,6 +935,16 @@ describe('@archon/shared/browser compiled import isolation', () => {
     expect(probe.graphInvalidParseSuccess).toBe(false);
     expect(probe.blastRadiusValidParseSuccess).toBe(true);
     expect(probe.blastRadiusInvalidParseSuccess).toBe(false);
+    expect(probe.createRepoValidParseSuccess).toBe(true);
+    expect(probe.createRepoInvalidStrictSuccess).toBe(false);
+    expect(probe.createRepoResponseValidSuccess).toBe(true);
+    expect(probe.jobResponseValidSuccess).toBe(true);
+    expect(probe.jobResponseInvalidProgressSuccess).toBe(false);
+    expect(probe.healthResponseValidSuccess).toBe(true);
+    expect(probe.errorEnvelopeValidSuccess).toBe(true);
+    expect(probe.readyIsActive).toBe(true);
+    expect(probe.readyIsTerminal).toBe(true);
+    expect(probe.parsingIsTerminal).toBe(false);
     expect(probe.canonicalEdgeTypes).toEqual(['IMPORTS', 'CALLS']);
     expect(probe.sortedNodeIds).toEqual([
       '22222222-2222-4222-8222-222222222222',

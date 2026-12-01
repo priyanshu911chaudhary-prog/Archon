@@ -1,23 +1,8 @@
-import { REPOSITORY_STATUSES } from '@archon/db';
+import { createRepoBodySchema, createRepoResponseSchema } from '@archon/shared';
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { z } from 'zod';
 import { INGEST_RATE_LIMIT_WINDOW_MS } from '../rate-limit.js';
 import type { IngestionService } from '../services/ingestion-service.js';
-
-// Strict object schema: public POST /api/v1/repos accepts ONLY { githubUrl } (no sha field)
-const createRepoBodySchema = z
-  .object({
-    githubUrl: z.string().min(1),
-  })
-  .strict();
-
-const createRepoResponseSchema = z.object({
-  repoId: z.uuid(),
-  jobId: z.uuid(),
-  status: z.enum(REPOSITORY_STATUSES),
-  reused: z.boolean(),
-});
 
 export interface ReposRouteOptions {
   readonly ingestionService: IngestionService;
