@@ -2157,4 +2157,187 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       }
     }
   });
+
+  it('exposes Retry-After via CORS on 429 RATE_LIMITED for allowed WEB_ORIGIN while keeping GET /jobs usable and blocking disallowed origins', async () => {
+    const allowedOrigin = 'https://archon.example.com';
+    const disallowedOrigin = 'https://evil.example.com';
+    const { app } = await createTestApp({
+      envOverrides: {
+        WEB_ORIGIN: allowedOrigin,
+        TRUST_PROXY_HOPS: '0',
+        INGEST_RATE_LIMIT_PER_HOUR: '1',
+      },
+    });
+
+    const firstPost = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      remoteAddress: '10.0.0.42',
+      headers: { origin: allowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(firstPost.statusCode).toBe(202);
+    const created = parseJsonBody(firstPost.body, createRepoResponseSchema);
+
+    const limitedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      remoteAddress: '10.0.0.42',
+      headers: { origin: allowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(limitedRes.statusCode).toBe(429);
+    const limitedBody = parseJsonBody(limitedRes.body, apiErrorEnvelopeSchema);
+    expect(limitedBody.error.code).toBe('RATE_LIMITED');
+
+    const retryAfterHeader = limitedRes.headers['retry-after'];
+    expect(typeof retryAfterHeader).toBe('string');
+    const retryAfterSec = Number.parseInt(String(retryAfterHeader), 10);
+    expect(Number.isSafeInteger(retryAfterSec)).toBe(true);
+    expect(retryAfterSec).toBeGreaterThanOrEqual(1);
+    expect(limitedBody.error.details?.retryAfterSec).toBe(retryAfterSec);
+
+    expect(limitedRes.headers['access-control-allow-origin']).toBe(allowedOrigin);
+    expect(limitedRes.headers['access-control-allow-credentials']).toBeUndefined();
+    const exposeHeader = limitedRes.headers['access-control-expose-headers'];
+    expect(typeof exposeHeader).toBe('string');
+    const exposedTokens = String(exposeHeader)
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0);
+    expect(exposedTokens).toContain('retry-after');
+    expect(exposedTokens).not.toContain('*');
+
+    const jobPollRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/jobs/${created.jobId}`,
+      remoteAddress: '10.0.0.42',
+      headers: { origin: allowedOrigin },
+    });
+    expect(jobPollRes.statusCode).toBe(200);
+    expect(parseJsonBody(jobPollRes.body, getJobResponseSchema).jobId).toBe(created.jobId);
+    expect(jobPollRes.headers['access-control-allow-origin']).toBe(allowedOrigin);
+
+    const disallowedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      remoteAddress: '10.0.0.42',
+      headers: { origin: disallowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(disallowedRes.statusCode).toBe(429);
+    expect(parseJsonBody(disallowedRes.body, apiErrorEnvelopeSchema).error.code).toBe(
+      'RATE_LIMITED',
+    );
+    expect(disallowedRes.headers['access-control-allow-origin']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-expose-headers']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-allow-credentials']).toBeUndefined();
+  });
+
+  it('exposes Retry-After via CORS on 503 GITHUB_RATE_LIMITED and handles JSON POST preflight for allowed vs disallowed origins', async () => {
+    const allowedOrigin = 'https://archon.example.com';
+    const disallowedOrigin = 'https://evil.example.com';
+    const { app } = await createTestApp({
+      envOverrides: {
+        WEB_ORIGIN: allowedOrigin,
+        INGEST_RATE_LIMIT_PER_HOUR: '10',
+      },
+      githubPrecheck: makeFakePrecheck({
+        error: new GitHubPrecheckError({
+          code: 'GITHUB_RATE_LIMITED',
+          statusCode: 503,
+          retryAfterSec: 90,
+          message: 'GitHub API rate limit reached. Please retry after the cooldown period.',
+        }),
+      }),
+    });
+
+    const allowedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      headers: { origin: allowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(allowedRes.statusCode).toBe(503);
+    expect(allowedRes.headers['retry-after']).toBe('90');
+    const allowedBody = parseJsonBody(allowedRes.body, apiErrorEnvelopeSchema);
+    expect(allowedBody.error.code).toBe('GITHUB_RATE_LIMITED');
+    expect(allowedBody.error.details).toBeUndefined();
+    expect(allowedRes.headers['access-control-allow-origin']).toBe(allowedOrigin);
+    expect(allowedRes.headers['access-control-allow-credentials']).toBeUndefined();
+    const exposeHeader = allowedRes.headers['access-control-expose-headers'];
+    expect(typeof exposeHeader).toBe('string');
+    const exposedTokens = String(exposeHeader)
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0);
+    expect(exposedTokens).toContain('retry-after');
+    expect(exposedTokens).not.toContain('*');
+
+    const disallowedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      headers: { origin: disallowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(disallowedRes.statusCode).toBe(503);
+    expect(disallowedRes.headers['retry-after']).toBe('90');
+    expect(parseJsonBody(disallowedRes.body, apiErrorEnvelopeSchema).error.code).toBe(
+      'GITHUB_RATE_LIMITED',
+    );
+    expect(disallowedRes.headers['access-control-allow-origin']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-expose-headers']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-allow-credentials']).toBeUndefined();
+
+    const noOriginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(noOriginRes.statusCode).toBe(503);
+    expect(noOriginRes.headers['retry-after']).toBe('90');
+    expect(parseJsonBody(noOriginRes.body, apiErrorEnvelopeSchema).error.code).toBe(
+      'GITHUB_RATE_LIMITED',
+    );
+    expect(noOriginRes.headers['access-control-allow-origin']).toBeUndefined();
+    expect(noOriginRes.headers['access-control-allow-credentials']).toBeUndefined();
+
+    const allowedPreflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/api/v1/repos',
+      headers: {
+        origin: allowedOrigin,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type',
+      },
+    });
+    expect(allowedPreflight.statusCode).toBe(204);
+    expect(allowedPreflight.headers['access-control-allow-origin']).toBe(allowedOrigin);
+    expect(allowedPreflight.headers['access-control-allow-credentials']).toBeUndefined();
+    const allowMethods = allowedPreflight.headers['access-control-allow-methods'] ?? '';
+    expect(
+      allowMethods
+        .split(',')
+        .map((method) => method.trim())
+        .sort(),
+    ).toEqual(['GET', 'OPTIONS', 'POST']);
+    const allowHeaders = (allowedPreflight.headers['access-control-allow-headers'] ?? '')
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0);
+    expect(allowHeaders).toContain('content-type');
+    expect(allowHeaders).not.toContain('*');
+
+    const disallowedPreflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/api/v1/repos',
+      headers: {
+        origin: disallowedOrigin,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type',
+      },
+    });
+    expect(disallowedPreflight.headers['access-control-allow-origin']).toBeUndefined();
+    expect(disallowedPreflight.headers['access-control-allow-credentials']).toBeUndefined();
+  });
 });

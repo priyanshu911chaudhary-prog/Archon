@@ -90,6 +90,7 @@ export async function buildApp(deps: BuildAppDependencies): Promise<FastifyInsta
         callback(null, false);
       },
       methods: ['GET', 'POST', 'OPTIONS'],
+      exposedHeaders: ['Retry-After'],
     });
 
     const store = deps.rateLimitStore ?? createInMemoryRateLimitStore();
