@@ -11,6 +11,7 @@ import {
   sortEdgeTypesCanonical,
 } from '@archon/shared/browser';
 import type { ReactElement } from 'react';
+import { RepositorySubmission } from '@/components/repositories/repository-submission';
 
 const CANONICAL_EDGE_TYPES = sortEdgeTypesCanonical(EDGE_TYPES);
 const TERMINAL_STATUSES = REPOSITORY_STATUSES.filter(isTerminalRepositoryStatus);
@@ -41,12 +42,13 @@ export default function HomePage(): ReactElement {
           explanations.
         </p>
         <p className="mt-3 text-sm leading-6 text-slate-700">
-          This frontend foundation establishes the Next.js App Router runtime and browser-safe
-          shared contract boundary. Interactive repository submission, job progress tracking,
-          semantic-zoom graph exploration, and change-impact views are planned for subsequent Phase
-          8 and Phase 9 batches.
+          Repository submission is available below. Live job progress tracking, semantic-zoom graph
+          exploration, and change-impact views are planned for subsequent Phase 8 and Phase 9
+          batches.
         </p>
       </section>
+
+      <RepositorySubmission />
 
       <section
         aria-labelledby="contracts-heading"
@@ -56,8 +58,8 @@ export default function HomePage(): ReactElement {
           Authoritative Graph & Lifecycle Contracts
         </h2>
         <p className="mt-2 text-sm text-slate-700">
-          Rendered directly from the browser-safe shared contract boundary with zero backend network
-          requests.
+          Rendered directly from the browser-safe shared contract boundary. No backend network
+          requests are made until submission.
         </p>
 
         <dl className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">

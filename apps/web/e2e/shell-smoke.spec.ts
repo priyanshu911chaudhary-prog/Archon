@@ -36,6 +36,7 @@ import {
   type Request,
   type Response,
 } from '@playwright/test';
+import { parsePublicEnv } from '../src/lib/env.ts';
 
 const VALID_JOB_ID_UPPER = '11111111-1111-4111-8111-1111111111AA';
 const VALID_JOB_ID_LOWER = '11111111-1111-4111-8111-1111111111aa';
@@ -57,7 +58,10 @@ interface SyntheticSentinel {
 }
 
 type RequestPolicyDecision =
-  | { readonly allowed: true; readonly category: 'app_route' | 'next_asset' | 'browser_favicon' }
+  | {
+      readonly allowed: true;
+      readonly category: 'app_route' | 'next_asset' | 'browser_favicon' | 'mock_submission';
+    }
   | {
       readonly allowed: false;
       readonly reason:
@@ -154,12 +158,25 @@ function evaluateRequestPolicy(input: {
   readonly navigation?: boolean;
   readonly allowedOrigin: string;
   readonly allowedAppPaths: ReadonlySet<string>;
+  readonly mockApiOrigin?: string;
 }): RequestPolicyDecision {
   let parsed: URL;
   try {
     parsed = new URL(input.url);
   } catch {
     return { allowed: false, reason: 'invalid_url' };
+  }
+
+  // Only the explicitly configured submission test may intercept this exact API endpoint.
+  if (
+    input.mockApiOrigin !== undefined &&
+    parsed.origin === input.mockApiOrigin &&
+    parsed.pathname === '/api/v1/repos' &&
+    parsed.search === '' &&
+    parsed.hash === '' &&
+    ((input.method === 'POST' && input.resourceType === 'fetch') || input.method === 'OPTIONS')
+  ) {
+    return { allowed: true, category: 'mock_submission' };
   }
 
   if (parsed.origin !== input.allowedOrigin) {
@@ -249,6 +266,10 @@ async function attachContextMonitors(
   options: {
     readonly allowedOrigin: string;
     readonly allowedAppPaths: readonly string[];
+    readonly mockSubmission?: {
+      readonly origin: string;
+      readonly respond: (request: Request) => { readonly status: number; readonly body: string };
+    };
   },
 ): Promise<ContextMonitor> {
   const allowedAppPathSet = new Set<string>(options.allowedAppPaths);
@@ -275,6 +296,7 @@ async function attachContextMonitors(
       rsc: request.headers().rsc === '1',
       allowedOrigin: options.allowedOrigin,
       allowedAppPaths: allowedAppPathSet,
+      mockApiOrigin: options.mockSubmission?.origin,
     });
 
   await context.routeWebSocket('**/*', async (socket) => {
@@ -293,6 +315,28 @@ async function attachContextMonitors(
         reason: decision.reason,
       });
       await route.abort('blockedbyclient');
+      return;
+    }
+
+    if (decision.category === 'mock_submission') {
+      const mock = options.mockSubmission;
+      if (mock === undefined) throw new Error('Missing submission mock.');
+      const headers = {
+        'access-control-allow-origin': options.allowedOrigin,
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+        'access-control-expose-headers': 'Retry-After',
+      };
+      if (request.method() === 'OPTIONS') {
+        await route.fulfill({ status: 204, headers });
+      } else {
+        const result = mock.respond(request);
+        await route.fulfill({
+          status: result.status,
+          body: result.body,
+          headers: { ...headers, 'content-type': 'application/json' },
+        });
+      }
       return;
     }
 
@@ -549,7 +593,7 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     const headingTags = await page
       .getByRole('heading')
       .evaluateAll((elements) => elements.map((el) => el.tagName));
-    expect(headingTags).toEqual(['H1', 'H2', 'H2']);
+    expect(headingTags).toEqual(['H1', 'H2', 'H2', 'H2']);
 
     for (const level of GRAPH_ZOOM_LEVELS) {
       await expect(page.getByTestId('zoom-levels').getByText(level, { exact: true })).toBeVisible();
@@ -572,9 +616,9 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     }
 
     await expect(page.locator('canvas')).toHaveCount(0);
-    await expect(page.getByRole('textbox')).toHaveCount(0);
-    await expect(page.getByRole('button')).toHaveCount(0);
-    await expect(page.getByRole('form')).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'GitHub repository URL' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Analyze repository' })).toBeEnabled();
+    await expect(page.getByRole('form', { name: 'Analyze a repository' })).toHaveCount(1);
 
     // Real Chromium keyboard skip-link activation
     await page.keyboard.press('Tab');
@@ -846,5 +890,82 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
 
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor, expected404Urls);
+  });
+
+  test('submits only on user action and navigates by validated queued or ready status with mocked API responses', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const allowedOrigin = new URL(baseURL).origin;
+    const apiOrigin = parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl;
+    expect(apiOrigin).not.toBe(allowedOrigin);
+    const jobPath = `/jobs/${VALID_JOB_ID_LOWER}`;
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const canonicalUrl = 'https://github.com/pmndrs/zustand';
+    const cases = [
+      { status: 202, lifecycle: 'queued', reused: false, path: jobPath },
+      { status: 202, lifecycle: 'parsing', reused: true, path: jobPath },
+      { status: 200, lifecycle: 'ready', reused: true, path: repoPath },
+      { status: 202, lifecycle: 'ready', reused: false, path: repoPath },
+    ] as const;
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/', jobPath, repoPath],
+      mockSubmission: {
+        origin: apiOrigin,
+        respond: (request) => {
+          const fixture = cases[requests.length];
+          if (fixture === undefined) throw new Error('Unexpected extra submission.');
+          const body = request.postData();
+          expect(body).toBe(JSON.stringify({ githubUrl: canonicalUrl }));
+          expect(request.headers()['content-type']).toContain('application/json');
+          requests.push(body ?? '');
+          return {
+            status: fixture.status,
+            body: JSON.stringify({
+              repoId: VALID_REPO_ID_UPPER,
+              jobId: VALID_JOB_ID_UPPER,
+              status: fixture.lifecycle,
+              reused: fixture.reused,
+            }),
+          };
+        },
+      },
+    });
+    for (const [index, fixture] of cases.entries()) {
+      const response = await page.goto('/', { waitUntil: 'load' });
+      expect(response?.status()).toBe(200);
+      const input = page.getByRole('textbox', { name: 'GitHub repository URL' });
+      const button = page.getByRole('button', { name: 'Analyze repository' });
+      await expect(input).toBeVisible();
+      expect(requests).toHaveLength(index);
+      if (index === 0) {
+        await input.fill('https://evil.example/not-github');
+        await button.click();
+        const submissionError = page.locator('#submission-error[role="alert"]');
+        await expect(submissionError).toBeVisible();
+        await expect(submissionError).toContainText('Enter a valid public GitHub repository URL');
+        await expect(input).toBeFocused();
+        expect(requests).toHaveLength(0);
+      }
+      await input.fill('  https://GitHub.com/PMNDRS/Zustand.git/  ');
+      await page.evaluate(() => {
+        document.documentElement.dataset.archonSmokeDocument = 'preserved';
+      });
+      await input.press('Enter');
+      await expect(page).toHaveURL(`${allowedOrigin}${fixture.path}`);
+      await assertCoreLandmarks(page);
+      expect(await page.evaluate(() => document.documentElement.dataset.archonSmokeDocument)).toBe(
+        'preserved',
+      );
+      expect(requests).toHaveLength(index + 1);
+      await reconcileAndVerifySentinels(monitor, sentinels);
+      assertCleanDiagnostics(monitor);
+    }
+    expect(requests).toHaveLength(4);
   });
 });

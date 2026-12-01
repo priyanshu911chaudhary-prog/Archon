@@ -21,6 +21,7 @@ import RepoError from '@/app/repos/[repoId]/error';
 import RepoWorkspaceLoading from '@/app/repos/[repoId]/loading';
 import RepoWorkspacePage from '@/app/repos/[repoId]/page';
 import { AppShell } from '@/components/layout/app-shell';
+import { ApiSessionProvider } from '@/providers/api-session-provider';
 import { QueryProvider } from '@/providers/query-provider';
 
 const { notFoundMock } = vi.hoisted(() => ({
@@ -31,14 +32,17 @@ const { notFoundMock } = vi.hoisted(() => ({
 
 vi.mock('next/navigation', () => ({
   notFound: notFoundMock,
+  useRouter: () => ({ push: vi.fn() }),
 }));
 
 function renderHomeWithShell() {
   return render(
     <QueryProvider>
-      <AppShell>
-        <HomePage />
-      </AppShell>
+      <ApiSessionProvider>
+        <AppShell>
+          <HomePage />
+        </AppShell>
+      </ApiSessionProvider>
     </QueryProvider>,
   );
 }
@@ -84,7 +88,7 @@ describe('apps/web foundation page', () => {
     expect(main).toHaveFocus();
 
     const headings = screen.getAllByRole('heading');
-    expect(headings.map((h) => h.tagName)).toEqual(['H1', 'H2', 'H2']);
+    expect(headings.map((h) => h.tagName)).toEqual(['H1', 'H2', 'H2', 'H2']);
   });
 
   it('renders verified browser-safe shared contract values without contacting the backend', () => {
@@ -121,9 +125,9 @@ describe('apps/web foundation page', () => {
     const { container } = renderHomeWithShell();
 
     expect(container.querySelector('canvas')).toBeNull();
-    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button')).not.toBeInTheDocument();
-    expect(screen.queryByRole('form')).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'GitHub repository URL' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Analyze repository' })).toBeEnabled();
+    expect(screen.getByRole('form', { name: 'Analyze a repository' })).toBeInTheDocument();
     expect(
       screen.getByText(/planned for subsequent Phase 8 and Phase 9 batches/i),
     ).toBeInTheDocument();

@@ -3,6 +3,7 @@ import type { Metadata } from 'next';
 import type { ReactElement, ReactNode } from 'react';
 import { AppShell } from '@/components/layout/app-shell';
 import { getPublicEnv } from '@/lib/env';
+import { ApiSessionProvider } from '@/providers/api-session-provider';
 import { QueryProvider } from '@/providers/query-provider';
 import './globals.css';
 
@@ -22,7 +23,9 @@ export default function RootLayout({ children }: RootLayoutProps): ReactElement 
     <html lang="en">
       <body className="min-h-screen bg-slate-50 text-slate-900 antialiased">
         <QueryProvider>
-          <AppShell>{children}</AppShell>
+          <ApiSessionProvider>
+            <AppShell>{children}</AppShell>
+          </ApiSessionProvider>
         </QueryProvider>
       </body>
     </html>
