@@ -5,10 +5,9 @@
  * `packages/shared/dist/` (including `browser.js`, `browser.d.ts`, `index.js`, and
  * `graph-cursor.js`) are present and current.
  *
- * Scope boundary: `zod` is treated as an approved external runtime dependency boundary
- * rather than recursively AST-inspected third-party source. Real browser bundling
- * (Next.js production build) and real browser execution (Chromium) remain later Phase
- * 8.1B.2 acceptance gates.
+ * The selected Zod ESM graph is also inspected recursively. Node resolution with
+ * default and additional browser conditions is not a substitute for actual
+ * Next.js bundler resolution or Chromium execution.
  */
 import { execFileSync } from 'node:child_process';
 import {
@@ -18,6 +17,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { isBuiltin } from 'node:module';
@@ -35,8 +35,8 @@ const SHARED_PKG_JSON_PATH = path.join(SHARED_PKG_ROOT, 'package.json');
 const SHARED_DIST_DIR = path.join(SHARED_PKG_ROOT, 'dist');
 
 /**
- * Approved external runtime dependency boundary for `@archon/shared/browser`.
- * Third-party internals under `node_modules/zod` are not recursively AST-walked here.
+ * The sole approved external entry from the shared browser graph. Its selected
+ * ESM internals are checked separately with no additional bare dependencies.
  */
 const ALLOWED_EXTERNAL_PACKAGES = new Set<string>(['zod']);
 
@@ -59,7 +59,13 @@ const PROHIBITED_INTERNAL_DIST_FILES = new Set<string>([
   'risk-report-contracts.js',
 ]);
 
-const PROHIBITED_NODE_GLOBALS = new Set<string>(['Buffer', 'process']);
+const PROHIBITED_NODE_GLOBALS = new Set<string>([
+  'Buffer',
+  'process',
+  'require',
+  'module',
+  'exports',
+]);
 
 const sharedPackageManifestSchema = z.object({
   name: z.literal('@archon/shared'),
@@ -126,6 +132,7 @@ interface DependencyViolation {
 interface InspectionReport {
   readonly visitedFiles: readonly string[];
   readonly externalPackages: readonly string[];
+  readonly externalImporters: readonly string[];
   readonly violations: readonly DependencyViolation[];
 }
 
@@ -198,6 +205,17 @@ function extractCompiledModuleDependencies(
 
   const specifiers = new Set<string>();
   const violations: DependencyViolation[] = [];
+  if (
+    'parseDiagnostics' in sourceFile &&
+    Array.isArray(sourceFile.parseDiagnostics) &&
+    sourceFile.parseDiagnostics.length > 0
+  ) {
+    violations.push({
+      kind: 'unsupported_import_form',
+      file: displayLabel,
+      detail: 'Compiled JavaScript contains parse diagnostics.',
+    });
+  }
 
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node)) {
@@ -222,6 +240,12 @@ function extractCompiledModuleDependencies(
           });
         }
       }
+    } else if (ts.isImportEqualsDeclaration(node)) {
+      violations.push({
+        kind: 'unsupported_import_form',
+        file: displayLabel,
+        detail: 'TypeScript import-equals declaration in emitted JavaScript.',
+      });
     } else if (ts.isCallExpression(node)) {
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         const firstArg = node.arguments[0];
@@ -238,15 +262,27 @@ function extractCompiledModuleDependencies(
             detail: 'Computed or multi-argument dynamic import() expression.',
           });
         }
-      } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
+      } else if (
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require') ||
+        (ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === 'require' ||
+            (ts.isIdentifier(node.expression.expression) &&
+              node.expression.expression.text === 'require'))) ||
+        (ts.isElementAccessExpression(node.expression) &&
+          ts.isStringLiteralLike(node.expression.argumentExpression) &&
+          node.expression.argumentExpression.text === 'require')
+      ) {
         violations.push({
           kind: 'prohibited_cjs_require',
           file: displayLabel,
           detail: 'CommonJS require() call detected.',
         });
       } else if (
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === 'getBuiltinModule'
+        (ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === 'getBuiltinModule') ||
+        (ts.isElementAccessExpression(node.expression) &&
+          ts.isStringLiteralLike(node.expression.argumentExpression) &&
+          node.expression.argumentExpression.text === 'getBuiltinModule')
       ) {
         violations.push({
           kind: 'prohibited_get_builtin_module',
@@ -294,20 +330,48 @@ function extractCompiledModuleDependencies(
   };
 }
 
+function isEsmFileInPackage(file: string, boundary: string): boolean {
+  if (!statSync(file).isFile()) {
+    return false;
+  }
+  if (path.extname(file) === '.mjs') {
+    return true;
+  }
+  if (path.extname(file) !== '.js') {
+    return false;
+  }
+  let dir = path.dirname(file);
+  while (isInsideDirectory(boundary, dir)) {
+    const manifestPath = path.join(dir, 'package.json');
+    if (existsSync(manifestPath)) {
+      const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      return z.object({ type: z.literal('module') }).safeParse(raw).success;
+    }
+    if (dir === boundary) {
+      break;
+    }
+    dir = path.dirname(dir);
+  }
+  return false;
+}
+
 function inspectCompiledDependencyGraph(options: {
   readonly entryPath: string;
   readonly boundaryDir: string;
   readonly approvedRelativeFiles?: ReadonlySet<string>;
+  readonly thirdPartyEsm?: boolean;
 }): InspectionReport {
   const violations: DependencyViolation[] = [];
   const visitedRealPaths = new Set<string>();
   const visitedLabels: string[] = [];
   const externalPackages = new Set<string>();
+  const externalImporters = new Set<string>();
 
   if (!existsSync(options.entryPath)) {
     return {
       visitedFiles: [],
       externalPackages: [],
+      externalImporters: [],
       violations: [
         {
           kind: 'missing_entry',
@@ -342,7 +406,15 @@ function inspectCompiledDependencyGraph(options: {
     }
 
     const relLabel = toPosixRelative(boundaryRealPath, realFilePath);
-    if (PROHIBITED_INTERNAL_DIST_FILES.has(relLabel)) {
+    if (options.thirdPartyEsm && !isEsmFileInPackage(realFilePath, boundaryRealPath)) {
+      violations.push({
+        kind: 'unsupported_import_form',
+        file: relLabel,
+        detail: 'Expected an ESM JavaScript file inside the approved package.',
+      });
+      return;
+    }
+    if (!options.thirdPartyEsm && PROHIBITED_INTERNAL_DIST_FILES.has(relLabel)) {
       violations.push({
         kind: 'prohibited_internal_module',
         file: referencedFrom ?? relLabel,
@@ -371,7 +443,7 @@ function inspectCompiledDependencyGraph(options: {
     }
 
     for (const specifier of extracted.specifiers) {
-      if (isBuiltin(specifier)) {
+      if (isBuiltin(specifier) || specifier.startsWith('node:')) {
         violations.push({
           kind: 'prohibited_node_builtin',
           file: relLabel,
@@ -381,6 +453,17 @@ function inspectCompiledDependencyGraph(options: {
       }
 
       if (specifier.startsWith('./') || specifier.startsWith('../')) {
+        // Only plain, explicit relative JS paths are supported in emitted ESM.
+        // Reject URL decorations and encoded separators rather than approximating
+        // their Node resolution semantics with filesystem path normalization.
+        if (options.thirdPartyEsm && /[?#%\\]/u.test(specifier)) {
+          violations.push({
+            kind: 'unsupported_import_form',
+            file: relLabel,
+            detail: `Unsupported decorated relative specifier "${specifier}".`,
+          });
+          continue;
+        }
         const resolvedTarget = path.resolve(path.dirname(realFilePath), specifier);
         walk(resolvedTarget, relLabel);
         continue;
@@ -395,8 +478,9 @@ function inspectCompiledDependencyGraph(options: {
         continue;
       }
 
-      if (ALLOWED_EXTERNAL_PACKAGES.has(specifier)) {
+      if (!options.thirdPartyEsm && ALLOWED_EXTERNAL_PACKAGES.has(specifier)) {
         externalPackages.add(specifier);
+        externalImporters.add(realFilePath);
         continue;
       }
 
@@ -413,6 +497,7 @@ function inspectCompiledDependencyGraph(options: {
   return {
     visitedFiles: [...visitedLabels].sort(),
     externalPackages: [...externalPackages].sort(),
+    externalImporters: [...externalImporters].sort(),
     violations,
   };
 }
@@ -431,6 +516,50 @@ function resolveBrowserSubpathEntry(): {
     jsEntryPath: path.resolve(SHARED_PKG_ROOT, browserExport.default),
     dtsEntryPath: path.resolve(SHARED_PKG_ROOT, browserExport.types),
   };
+}
+
+function resolveInstalledZodEntries(
+  importers: readonly string[],
+  browserCondition: boolean,
+): string[] {
+  const script = [
+    'import { pathToFileURL } from "node:url";',
+    'const importers = JSON.parse(process.argv[1]);',
+    'console.log(JSON.stringify(importers.map((file) =>',
+    '  import.meta.resolve("zod", pathToFileURL(file).href))));',
+  ].join('\n');
+  const stdout = execFileSync(
+    process.execPath,
+    [
+      '--experimental-import-meta-resolve',
+      ...(browserCondition ? ['--conditions=browser'] : []),
+      '--input-type=module',
+      '-e',
+      script,
+      JSON.stringify(importers),
+    ],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        NODE_ENV: 'test',
+        ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+        ...(process.env.Path !== undefined ? { Path: process.env.Path } : {}),
+        ...(process.env.SYSTEMROOT !== undefined ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+        ...(process.env.SystemRoot !== undefined ? { SystemRoot: process.env.SystemRoot } : {}),
+      },
+      encoding: 'utf8',
+      timeout: 15_000,
+    },
+  );
+  const raw: unknown = JSON.parse(stdout);
+  const urls = z.array(z.string()).length(importers.length).parse(raw);
+  return urls.map((value) => {
+    const url = new URL(value);
+    if (url.protocol !== 'file:' || url.search !== '' || url.hash !== '') {
+      throw new Error(`Unexpected Zod ESM resolution: ${value}`);
+    }
+    return realpathSync(fileURLToPath(url));
+  });
 }
 
 describe('@archon/shared/browser compiled import isolation', () => {
@@ -454,7 +583,29 @@ describe('@archon/shared/browser compiled import isolation', () => {
     expect(report.violations).toEqual([]);
     expect(report.externalPackages).toEqual(['zod']);
     expect(report.visitedFiles).toEqual([...APPROVED_BROWSER_DIST_FILES].sort());
-  });
+    expect(report.externalImporters.length).toBeGreaterThan(0);
+
+    const zodRoot = realpathSync(path.join(REPO_ROOT, 'node_modules', 'zod'));
+    const rawManifest: unknown = JSON.parse(
+      readFileSync(path.join(zodRoot, 'package.json'), 'utf8'),
+    );
+    z.object({ name: z.literal('zod'), type: z.literal('module') }).parse(rawManifest);
+    for (const browserCondition of [false, true]) {
+      const entries = resolveInstalledZodEntries(report.externalImporters, browserCondition);
+      for (const entry of new Set(entries)) {
+        expect(isInsideDirectory(zodRoot, entry)).toBe(true);
+        const zodReport = inspectCompiledDependencyGraph({
+          entryPath: entry,
+          boundaryDir: zodRoot,
+          thirdPartyEsm: true,
+        });
+        expect(zodReport.violations).toEqual([]);
+        expect(zodReport.externalPackages).toEqual([]);
+        expect(zodReport.visitedFiles).toContain(toPosixRelative(zodRoot, entry));
+        expect(zodReport.visitedFiles.length).toBeGreaterThan(1);
+      }
+    }
+  }, 15_000);
 
   it('positive control: detects prohibited server modules, Node built-ins, external packages, and Buffer globals on compiled root index and graph-cursor', () => {
     const rootIndexPath = path.join(SHARED_DIST_DIR, 'index.js');
@@ -623,6 +774,65 @@ describe('@archon/shared/browser compiled import isolation', () => {
           (v) => v.kind === 'prohibited_node_global' && v.detail.includes('"process"'),
         ),
       ).toBe(true);
+      // Exercise the third-party branch itself, not only the shared-module walker.
+      const thirdPartyDir = path.join(tempParent, 'third-party');
+      mkdirSync(thirdPartyDir);
+      writeFileSync(path.join(thirdPartyDir, 'package.json'), '{"type":"module"}', 'utf8');
+      const thirdPartyEntry = path.join(thirdPartyDir, 'index.js');
+      const thirdPartyChild = path.join(thirdPartyDir, 'child.js');
+      writeFileSync(thirdPartyEntry, 'export * from "./child.js";\n', 'utf8');
+      writeFileSync(
+        thirdPartyChild,
+        [
+          'const processSchema = (schema) => schema;',
+          'export { processSchema as process };',
+          'export class Generator { process(schema) { return processSchema(schema); } }',
+          'export * from "./index.js";',
+        ].join('\n'),
+        'utf8',
+      );
+      const inspectThirdParty = (): InspectionReport =>
+        inspectCompiledDependencyGraph({
+          entryPath: thirdPartyEntry,
+          boundaryDir: thirdPartyDir,
+          thirdPartyEsm: true,
+        });
+      const safeThirdParty = inspectThirdParty();
+      expect(safeThirdParty.violations).toEqual([]);
+      expect(safeThirdParty.visitedFiles).toEqual(['child.js', 'index.js']);
+      writeFileSync(path.join(thirdPartyDir, 'bad.cjs'), 'module.exports = {};', 'utf8');
+      writeFileSync(
+        thirdPartyChild,
+        [
+          'import "node:fs";',
+          'import "zod";',
+          'import "../outside.js";',
+          'import "./absent.js";',
+          'import "./bad.cjs";',
+          'import "./index.js?query";',
+          'export const load = (name) => import(name);',
+          'export const value = globalThis.process;',
+          'export const bytes = Buffer.from("x");',
+          'export const bad = module.require("fs");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rejected = inspectThirdParty();
+      for (const kind of [
+        'prohibited_node_builtin',
+        'prohibited_external_package',
+        'escape_boundary',
+        'unresolved_relative',
+        'unsupported_import_form',
+        'prohibited_node_global',
+        'prohibited_cjs_require',
+      ] as const) {
+        expect(
+          rejected.violations.some((v) => v.kind === kind),
+          kind,
+        ).toBe(true);
+      }
+      expect(rejected.violations.some((v) => v.file === 'bad.cjs')).toBe(true);
     } finally {
       rmSync(tempParent, { recursive: true, force: true });
     }
