@@ -60,6 +60,7 @@ export function RepositorySubmission(): ReactElement {
   const [url, setUrl] = useState('');
   const [notice, setNotice] = useState<SubmissionNotice | null>(null);
   const [destination, setDestination] = useState<string | null>(null);
+  const [monitoringUnavailable, setMonitoringUnavailable] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const activeRef = useRef<AbortController | null>(null);
   const completedRef = useRef(false);
@@ -102,6 +103,22 @@ export function RepositorySubmission(): ReactElement {
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
+      // Bind the validated POST identity before the job route can start polling.
+      // A confirmed submission must never be retried because local monitoring is unavailable.
+      if (result.status !== 'ready') {
+        try {
+          session.polling.forJob(result.jobId, result.repoId);
+        } catch {
+          completedRef.current = true;
+          setMonitoringUnavailable(true);
+          setNotice({
+            text: 'Submission confirmed, but job monitoring is unavailable in this session. Open a new application session to continue.',
+            uncertain: false,
+            invalidInput: false,
+          });
+          return;
+        }
+      }
       const next = destinationFor(result);
       completedRef.current = true;
       setDestination(next);
@@ -124,7 +141,8 @@ export function RepositorySubmission(): ReactElement {
     void submit();
   };
 
-  const blocked = snapshot.pending || snapshot.cooldown.active || destination !== null;
+  const blocked =
+    snapshot.pending || snapshot.cooldown.active || destination !== null || monitoringUnavailable;
   const invalid = notice?.invalidInput ?? false;
   return (
     <section
@@ -166,7 +184,7 @@ export function RepositorySubmission(): ReactElement {
             aria-describedby={
               invalid ? 'repository-url-help submission-error' : 'repository-url-help'
             }
-            disabled={snapshot.pending || destination !== null}
+            disabled={snapshot.pending || destination !== null || monitoringUnavailable}
             className="min-w-0 flex-1 rounded-md border border-slate-400 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-800 disabled:bg-slate-100"
           />
           <button

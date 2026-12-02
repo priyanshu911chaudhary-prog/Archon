@@ -60,7 +60,8 @@ interface SyntheticSentinel {
 type RequestPolicyDecision =
   | {
       readonly allowed: true;
-      readonly category: 'app_route' | 'next_asset' | 'browser_favicon' | 'mock_submission';
+      readonly category:
+        'app_route' | 'next_asset' | 'browser_favicon' | 'mock_submission' | 'mock_job';
     }
   | {
       readonly allowed: false;
@@ -159,6 +160,8 @@ function evaluateRequestPolicy(input: {
   readonly allowedOrigin: string;
   readonly allowedAppPaths: ReadonlySet<string>;
   readonly mockApiOrigin?: string;
+  readonly mockJobOrigin?: string;
+  readonly mockJobPath?: string;
 }): RequestPolicyDecision {
   let parsed: URL;
   try {
@@ -179,6 +182,17 @@ function evaluateRequestPolicy(input: {
     return { allowed: true, category: 'mock_submission' };
   }
 
+  if (
+    input.mockJobOrigin !== undefined &&
+    parsed.origin === input.mockJobOrigin &&
+    parsed.pathname === input.mockJobPath &&
+    parsed.search === '' &&
+    parsed.hash === '' &&
+    input.method === 'GET' &&
+    input.resourceType === 'fetch'
+  ) {
+    return { allowed: true, category: 'mock_job' };
+  }
   if (parsed.origin !== input.allowedOrigin) {
     return { allowed: false, reason: 'unexpected_origin' };
   }
@@ -260,12 +274,30 @@ function classifyResponseForScan(response: Response): ScannedCategory | null {
   return null;
 }
 
+function jobMockBody(
+  status: 'parsing' | 'cloning' | 'ready' | 'failed',
+  progressPct: number,
+): string {
+  return JSON.stringify({
+    jobId: VALID_JOB_ID_LOWER,
+    repoId: VALID_REPO_ID_LOWER,
+    status,
+    progressPct,
+    stats: { fileCount: 8, skippedFilesCount: 2, emptyJsTs: false },
+  });
+}
+
 async function attachContextMonitors(
   context: BrowserContext,
   page: Page,
   options: {
     readonly allowedOrigin: string;
     readonly allowedAppPaths: readonly string[];
+    readonly mockJob?: {
+      readonly origin: string;
+      readonly path: string;
+      readonly respond: (request: Request) => string;
+    };
     readonly mockSubmission?: {
       readonly origin: string;
       readonly respond: (request: Request) => { readonly status: number; readonly body: string };
@@ -297,6 +329,8 @@ async function attachContextMonitors(
       allowedOrigin: options.allowedOrigin,
       allowedAppPaths: allowedAppPathSet,
       mockApiOrigin: options.mockSubmission?.origin,
+      mockJobOrigin: options.mockJob?.origin,
+      mockJobPath: options.mockJob?.path,
     });
 
   await context.routeWebSocket('**/*', async (socket) => {
@@ -318,6 +352,19 @@ async function attachContextMonitors(
       return;
     }
 
+    if (decision.category === 'mock_job') {
+      const mock = options.mockJob;
+      if (mock === undefined) throw new Error('Missing job mock.');
+      await route.fulfill({
+        status: 200,
+        body: mock.respond(request),
+        headers: {
+          'content-type': 'application/json',
+          'access-control-allow-origin': options.allowedOrigin,
+        },
+      });
+      return;
+    }
     if (decision.category === 'mock_submission') {
       const mock = options.mockSubmission;
       if (mock === undefined) throw new Error('Missing submission mock.');
@@ -769,6 +816,11 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     const monitor = await attachContextMonitors(context, page, {
       allowedOrigin,
       allowedAppPaths: ['/', jobPath, repoPath],
+      mockJob: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        path: `/api/v1/jobs/${VALID_JOB_ID_LOWER}`,
+        respond: () => jobMockBody('ready', 100),
+      },
     });
 
     const jobRes = await page.goto(jobPath, { waitUntil: 'load' });
@@ -778,7 +830,8 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
       page.getByRole('heading', { level: 1, name: 'Ingestion Job Progress' }),
     ).toBeVisible();
     await expect(page.getByText(VALID_JOB_ID_LOWER)).toBeVisible();
-    await expect(page.getByText(/no job existence or execution status is asserted/i)).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Open repository workspace' })).toBeVisible();
+    await expect(page.getByText(/must still verify current graph availability/i)).toBeVisible();
 
     await reconcileAndVerifySentinels(monitor, sentinels);
     const repoRes = await page.goto(repoPath, { waitUntil: 'load' });
@@ -915,6 +968,11 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     const monitor = await attachContextMonitors(context, page, {
       allowedOrigin,
       allowedAppPaths: ['/', jobPath, repoPath],
+      mockJob: {
+        origin: apiOrigin,
+        path: `/api/v1/jobs/${VALID_JOB_ID_LOWER}`,
+        respond: () => jobMockBody('ready', 100),
+      },
       mockSubmission: {
         origin: apiOrigin,
         respond: (request) => {
@@ -958,6 +1016,8 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
       });
       await input.press('Enter');
       await expect(page).toHaveURL(`${allowedOrigin}${fixture.path}`);
+      if (fixture.path === jobPath)
+        await expect(page.getByRole('link', { name: 'Open repository workspace' })).toBeVisible();
       await assertCoreLandmarks(page);
       expect(await page.evaluate(() => document.documentElement.dataset.archonSmokeDocument)).toBe(
         'preserved',
@@ -967,5 +1027,50 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
       assertCleanDiagnostics(monitor);
     }
     expect(requests).toHaveLength(4);
+  });
+  test('polls authoritative job progress including regression and stops on ready before explicit workspace navigation', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const allowedOrigin = new URL(baseURL).origin;
+    const jobPath = `/jobs/${VALID_JOB_ID_LOWER}`;
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const fixtures = [
+      jobMockBody('parsing', 65),
+      jobMockBody('cloning', 20),
+      jobMockBody('ready', 100),
+    ];
+    let requests = 0;
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/', jobPath, repoPath],
+      mockJob: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        path: `/api/v1/jobs/${VALID_JOB_ID_LOWER}`,
+        respond: () => {
+          const fixture = fixtures[requests];
+          requests += 1;
+          if (fixture === undefined) throw new Error('Unexpected poll after terminal state.');
+          return fixture;
+        },
+      },
+    });
+    await page.goto(jobPath, { waitUntil: 'load' });
+    await expect(page.getByRole('progressbar')).toHaveAttribute('value', '65');
+    await expect(page.getByRole('progressbar')).toHaveAttribute('value', '20');
+    const open = page.getByRole('link', { name: 'Open repository workspace' });
+    await expect(open).toBeVisible();
+    await expect(page.getByRole('progressbar')).toHaveAttribute('value', '100');
+    await expect(page).toHaveURL(`${allowedOrigin}${jobPath}`);
+    expect(requests).toBe(3);
+    await open.click();
+    await expect(page).toHaveURL(`${allowedOrigin}${repoPath}`);
+    await assertCoreLandmarks(page);
+    expect(requests).toBe(3);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
   });
 });

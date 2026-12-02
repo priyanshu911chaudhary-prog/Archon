@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { JobProgress } from '@/components/repositories/job-progress';
 import { RepositorySubmission } from '@/components/repositories/repository-submission';
 import { createApiClient } from '@/lib/api/client';
 import { ApiSessionProvider, createApiSession } from '@/providers/api-session-provider';
@@ -324,5 +325,40 @@ describe('apps/web repository submission', () => {
     unsubscribe();
     a.acquire()?.();
     expect(changed).toHaveBeenCalledTimes(2);
+  });
+  it('pins the submitted repository identity across navigation before the first job read', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(queuedResponse())
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            jobId: JOB,
+            repoId: '33333333-3333-4333-8333-333333333333',
+            status: 'ready',
+            progressPct: 100,
+            stats: { fileCount: 8, skippedFilesCount: 0, emptyJsTs: false },
+          },
+          200,
+        ),
+      );
+    const view = renderForm();
+    fill();
+    submit();
+    await waitFor(() => {
+      expect(push).toHaveBeenCalledExactlyOnceWith(`/jobs/${JOB}`);
+    });
+    view.rerender(
+      <ApiSessionProvider>
+        <JobProgress jobId={JOB} />
+      </ApiSessionProvider>,
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'invalid or inconsistent job response',
+    );
+    expect(
+      screen.queryByRole('link', { name: 'Open repository workspace' }),
+    ).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

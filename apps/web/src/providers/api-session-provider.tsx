@@ -3,6 +3,7 @@
 import { createContext, use, useState, type ReactElement, type ReactNode } from 'react';
 import { createApiClient, type ApiClient } from '@/lib/api/client';
 import type { CooldownSnapshot } from '@/lib/api/cooldown';
+import { createJobPollingRegistry, type JobPollingRegistry } from '@/lib/api/job-polling';
 
 interface SubmissionSnapshot {
   readonly pending: boolean;
@@ -11,6 +12,7 @@ interface SubmissionSnapshot {
 
 interface ApiSession {
   readonly client: ApiClient;
+  readonly polling: JobPollingRegistry;
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => SubmissionSnapshot;
   refresh(): void;
@@ -39,6 +41,7 @@ export function createApiSession(client: ApiClient): ApiSession {
   }
   return {
     client,
+    polling: createJobPollingRegistry(client),
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {

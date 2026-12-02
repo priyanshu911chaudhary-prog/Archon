@@ -1,11 +1,8 @@
-import {
-  TERMINAL_REPOSITORY_STATUSES,
-  getJobParamsSchema,
-  normalizeCanonicalUuid,
-} from '@archon/shared/browser';
+import { getJobParamsSchema, normalizeCanonicalUuid } from '@archon/shared/browser';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import type { ReactElement } from 'react';
+import { JobProgress } from '@/components/repositories/job-progress';
 
 export interface JobProgressPageProps {
   readonly params: Promise<{
@@ -38,33 +35,13 @@ export default async function JobProgressPage({
           Ingestion Job Progress
         </h1>
         <p className="mt-3 text-sm leading-6 text-slate-700">
-          This route reserves the job progress workspace for Phase 8.2. No backend request has been
-          issued for this identifier, and no job existence or execution status is asserted here.
+          Status is checked in the browser using the validated job identifier.
         </p>
-
-        <dl className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <dt className="text-xs font-semibold tracking-wide text-slate-700 uppercase">
-              Validated Job Identifier
-            </dt>
-            <dd className="mt-2 font-mono text-xs break-all text-slate-900">{canonicalJobId}</dd>
-          </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <dt className="text-xs font-semibold tracking-wide text-slate-700 uppercase">
-              Planned Terminal Polling States
-            </dt>
-            <dd className="mt-2 flex flex-wrap gap-2">
-              {TERMINAL_REPOSITORY_STATUSES.map((status) => (
-                <span
-                  key={status}
-                  className="rounded-md border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900"
-                >
-                  {status}
-                </span>
-              ))}
-            </dd>
-          </div>
+        <dl className="mt-5">
+          <dt className="text-sm font-medium">Validated Job Identifier</dt>
+          <dd className="mt-2 break-all font-mono text-xs">{canonicalJobId}</dd>
         </dl>
+        <JobProgress key={canonicalJobId} jobId={canonicalJobId} />
 
         <div className="mt-6">
           <Link

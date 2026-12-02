@@ -1,0 +1,182 @@
+'use client';
+
+import Link from 'next/link';
+import { useEffect, useId, useState, useSyncExternalStore, type ReactElement } from 'react';
+import type { JobPollingController, JobPollingReason } from '@/lib/api/job-polling';
+import { useApiSession } from '@/providers/api-session-provider';
+
+const reasons: Record<JobPollingReason, string> = {
+  inactive: 'Status checking is paused.',
+  unavailable: 'Status checking is paused while this page is hidden or the browser is offline.',
+  cooldown: 'The server requested a cooldown. Status checks respect the full wait.',
+  'transient-error':
+    'A temporary status-check failure occurred. Checking will retry within its limits.',
+  'time-limit': 'The status-check time limit was reached. Analysis may still be running.',
+  'request-limit': 'The status-check request limit was reached. Analysis may still be running.',
+  'failure-limit':
+    'Repeated status-check failures paused monitoring. Analysis may still be running.',
+  'not-found': 'This job was not found. It may have expired or the link may be incorrect.',
+  'invalid-response':
+    'The server returned an invalid or inconsistent job response. Monitoring stopped.',
+  'request-rejected': 'The server rejected the status request. Monitoring stopped.',
+};
+const stageNames = {
+  queued: 'Queued',
+  cloning: 'Cloning repository',
+  parsing: 'Parsing source files',
+  building_graph: 'Building dependency graph',
+  ready: 'Ready',
+  failed: 'Failed',
+  superseded: 'Superseded',
+} as const;
+
+function Monitor({ controller }: { readonly controller: JobPollingController }): ReactElement {
+  const progressId = useId();
+  const snapshot = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot,
+  );
+  const [resumeRejected, setResumeRejected] = useState(false);
+  useEffect(() => {
+    function available(): void {
+      controller.setAvailable(document.visibilityState !== 'hidden' && navigator.onLine);
+    }
+    function wake(): void {
+      available();
+      controller.wake();
+    }
+    available();
+    const release = controller.retain();
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('offline', available);
+    window.addEventListener('focus', wake);
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wake);
+      window.removeEventListener('offline', available);
+      window.removeEventListener('focus', wake);
+      release();
+    };
+  }, [controller]);
+  const { job, phase, reason } = snapshot;
+  const resumable =
+    phase === 'stopped' &&
+    (reason === 'time-limit' ||
+      reason === 'request-limit' ||
+      reason === 'failure-limit' ||
+      reason === 'cooldown');
+  const terminal = phase === 'terminal';
+  return (
+    <div className="mt-6 space-y-4">
+      {job === null && <p role="status">No job status has been confirmed yet.</p>}
+      {job !== null && (
+        <div className="space-y-3">
+          <p role="status" className="font-semibold text-slate-900">
+            {terminal ? 'Job status' : 'Last reported status'}: {stageNames[job.status]}
+          </p>
+          <label htmlFor={progressId} className="block text-sm font-medium text-slate-900">
+            Reported progress: {job.progressPct}%
+          </label>
+          <progress
+            id={progressId}
+            value={job.progressPct}
+            max={100}
+            className="h-3 w-full accent-slate-900"
+          />
+          <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
+            <div>
+              <dt>Files reported</dt>
+              <dd>{job.stats.fileCount}</dd>
+            </div>
+            <div>
+              <dt>Skipped files reported</dt>
+              <dd>{job.stats.skippedFilesCount}</dd>
+            </div>
+            <div>
+              <dt>Repository identifier</dt>
+              <dd className="break-all font-mono text-xs">{job.repoId}</dd>
+            </div>
+          </dl>
+        </div>
+      )}
+      {reason !== null && (
+        <p
+          role={phase === 'stopped' ? 'alert' : 'status'}
+          className="rounded-md border border-slate-300 p-3 text-sm"
+        >
+          {reasons[reason]}
+        </p>
+      )}
+      {phase === 'loading' && <p className="text-sm text-slate-700">Checking job status…</p>}
+      {resumable && (
+        <button
+          type="button"
+          className="rounded-md bg-slate-900 px-4 py-2 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2"
+          onClick={() => {
+            setResumeRejected(!controller.resume());
+          }}
+        >
+          Resume status checks
+        </button>
+      )}
+      {resumable && resumeRejected && (
+        <p role="status">
+          Status checks cannot resume yet. Respect the current cooldown and try again after it
+          expires.
+        </p>
+      )}
+      {terminal && job?.status === 'ready' && (
+        <div className="space-y-2">
+          {job.stats.emptyJsTs && (
+            <p>The job reports no supported JavaScript or TypeScript files.</p>
+          )}
+          <p>
+            The job reported ready. The repository workspace must still verify current graph
+            availability.
+          </p>
+          <Link
+            href={`/repos/${job.repoId}`}
+            prefetch={false}
+            className="inline-block rounded-md bg-slate-900 px-4 py-2 text-sm font-semibold text-white"
+          >
+            Open repository workspace
+          </Link>
+        </div>
+      )}
+      {terminal && job?.status === 'failed' && (
+        <p role="alert">
+          Analysis failed. Return home if you want to explicitly submit a repository again.
+        </p>
+      )}
+      {terminal && job?.status === 'superseded' && (
+        <p role="alert">
+          This job was superseded. No replacement job is assumed. Return home to submit explicitly.
+        </p>
+      )}
+      <p className="text-xs text-slate-600">
+        Status checks attempted: {snapshot.requests}. Leaving this page stops local monitoring, not
+        server-side analysis. Progress can move backwards when the worker retries.
+      </p>
+    </div>
+  );
+}
+
+export function JobProgress({ jobId }: { readonly jobId: string }): ReactElement {
+  const session = useApiSession();
+  const [controller] = useState(() => {
+    try {
+      return session.polling.forJob(jobId);
+    } catch {
+      return null;
+    }
+  });
+  if (controller === null)
+    return (
+      <p role="alert" className="mt-6">
+        Monitoring is unavailable in this application session. Open a new session to check this job.
+      </p>
+    );
+  return <Monitor controller={controller} />;
+}

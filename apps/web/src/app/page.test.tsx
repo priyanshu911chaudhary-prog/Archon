@@ -147,18 +147,21 @@ describe('apps/web App Router placeholder routes and boundaries', () => {
       const element = await JobProgressPage({
         params: Promise.resolve({ jobId: '11111111-1111-4111-8111-1111111111AA' }),
       });
-      render(<AppShell>{element}</AppShell>);
+      const view = render(
+        <ApiSessionProvider>
+          <AppShell>{element}</AppShell>
+        </ApiSessionProvider>,
+      );
 
       expect(
         screen.getByRole('heading', { level: 1, name: 'Ingestion Job Progress' }),
       ).toBeInTheDocument();
       expect(screen.getByText('11111111-1111-4111-8111-1111111111aa')).toBeInTheDocument();
-      expect(
-        screen.getByText(/no job existence or execution status is asserted/i),
-      ).toBeInTheDocument();
+      expect(screen.getByText(/No job status has been confirmed yet/i)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
       expect(screen.queryByRole('button')).not.toBeInTheDocument();
       expect(fetchSpy).not.toHaveBeenCalled();
+      view.unmount();
     } finally {
       fetchSpy.mockRestore();
     }
