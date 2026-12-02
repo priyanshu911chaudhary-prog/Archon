@@ -1,7 +1,8 @@
-import { GRAPH_ZOOM_LEVELS, normalizeCanonicalUuid } from '@archon/shared/browser';
+import { normalizeCanonicalUuid } from '@archon/shared/browser';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import type { ReactElement } from 'react';
+import { RepositoryWorkspace } from '@/components/repositories/repository-workspace';
 
 export interface RepoWorkspacePageProps {
   readonly params: Promise<{
@@ -32,35 +33,9 @@ export default async function RepoWorkspacePage({
           Repository Architecture Map
         </h1>
         <p className="mt-3 text-sm leading-6 text-slate-700">
-          This route reserves the interactive semantic-zoom architecture map planned for Phases
-          8.3–8.6 and the change-impact interface planned for Phase 9. No backend request has been
-          issued for this identifier, and no repository existence or readiness is asserted here.
+          Explore the analyzed repository snapshot. Availability is checked against the graph API.
         </p>
-
-        <dl className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <dt className="text-xs font-semibold tracking-wide text-slate-700 uppercase">
-              Validated Repository Identifier
-            </dt>
-            <dd className="mt-2 font-mono text-xs break-all text-slate-900">{canonicalRepoId}</dd>
-          </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <dt className="text-xs font-semibold tracking-wide text-slate-700 uppercase">
-              Planned Semantic Zoom Levels
-            </dt>
-            <dd className="mt-2 flex flex-wrap gap-2">
-              {GRAPH_ZOOM_LEVELS.map((level) => (
-                <span
-                  key={level}
-                  className="rounded-md border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900"
-                >
-                  {level}
-                </span>
-              ))}
-            </dd>
-          </div>
-        </dl>
-
+        <p className="mt-3 font-mono text-xs break-all">{canonicalRepoId}</p>
         <div className="mt-6">
           <Link
             href="/"
@@ -70,6 +45,7 @@ export default async function RepoWorkspacePage({
           </Link>
         </div>
       </section>
+      <RepositoryWorkspace key={canonicalRepoId} repoId={canonicalRepoId} />
     </div>
   );
 }

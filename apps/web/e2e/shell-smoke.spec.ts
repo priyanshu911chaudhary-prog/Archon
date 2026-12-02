@@ -61,7 +61,12 @@ type RequestPolicyDecision =
   | {
       readonly allowed: true;
       readonly category:
-        'app_route' | 'next_asset' | 'browser_favicon' | 'mock_submission' | 'mock_job';
+        | 'app_route'
+        | 'next_asset'
+        | 'browser_favicon'
+        | 'mock_submission'
+        | 'mock_job'
+        | 'mock_graph';
     }
   | {
       readonly allowed: false;
@@ -162,6 +167,8 @@ function evaluateRequestPolicy(input: {
   readonly mockApiOrigin?: string;
   readonly mockJobOrigin?: string;
   readonly mockJobPath?: string;
+  readonly mockGraphOrigin?: string;
+  readonly mockGraphPaths?: readonly string[];
 }): RequestPolicyDecision {
   let parsed: URL;
   try {
@@ -192,6 +199,16 @@ function evaluateRequestPolicy(input: {
     input.resourceType === 'fetch'
   ) {
     return { allowed: true, category: 'mock_job' };
+  }
+  if (
+    input.mockGraphOrigin !== undefined &&
+    parsed.origin === input.mockGraphOrigin &&
+    input.mockGraphPaths?.includes(parsed.pathname + parsed.search) === true &&
+    parsed.hash === '' &&
+    input.method === 'GET' &&
+    input.resourceType === 'fetch'
+  ) {
+    return { allowed: true, category: 'mock_graph' };
   }
   if (parsed.origin !== input.allowedOrigin) {
     return { allowed: false, reason: 'unexpected_origin' };
@@ -287,12 +304,66 @@ function jobMockBody(
   });
 }
 
+const graphPath = `/api/v1/repos/${VALID_REPO_ID_LOWER}/graph`;
+const defaultGraphPath = `${graphPath}?level=file&includeImports=true`;
+function graphMockBody(level: 'file' | 'folder' = 'file', includeImports = true): string {
+  return JSON.stringify({
+    repository: {
+      repoId: VALID_REPO_ID_LOWER,
+      owner: 'sample',
+      name: 'architecture',
+      commitSha: 'abc',
+      defaultBranch: 'main',
+      status: 'ready',
+      fileCount: 1,
+      skippedFilesCount: 2,
+      emptyJsTs: false,
+      graphPersistedAt: '2026-01-01T00:00:00.000Z',
+    },
+    view: {
+      level,
+      scopeNodeId: null,
+      scopeFilePath: null,
+      includeImports,
+      hubThreshold: 47,
+      complete: true,
+    },
+    counts: { returnedNodes: 1, returnedEdges: 0 },
+    nodes: [
+      {
+        id: '33333333-3333-4333-8333-3333333333cc',
+        nodeType: 'file',
+        name: 'a.ts',
+        qualifiedName: 'file:src/a.ts',
+        filePath: 'src/a.ts',
+        parentNodeId: null,
+        isExported: false,
+        startLine: 1,
+        endLine: 2,
+        inDegreeDistinct: 0,
+        rawIncomingEdgeCount: 0,
+        distinctImporterCount: 0,
+        distinctCallerCount: 0,
+        dependentFileCount: 0,
+        isHub: false,
+        isFileRollupHub: false,
+      },
+    ],
+    edges: [],
+  });
+}
+
 async function attachContextMonitors(
   context: BrowserContext,
   page: Page,
   options: {
     readonly allowedOrigin: string;
     readonly allowedAppPaths: readonly string[];
+    readonly mockGraph?: {
+      readonly origin: string;
+      readonly paths: readonly string[];
+      readonly respond: (request: Request) => string;
+    };
     readonly mockJob?: {
       readonly origin: string;
       readonly path: string;
@@ -331,6 +402,8 @@ async function attachContextMonitors(
       mockApiOrigin: options.mockSubmission?.origin,
       mockJobOrigin: options.mockJob?.origin,
       mockJobPath: options.mockJob?.path,
+      mockGraphOrigin: options.mockGraph?.origin,
+      mockGraphPaths: options.mockGraph?.paths,
     });
 
   await context.routeWebSocket('**/*', async (socket) => {
@@ -352,6 +425,19 @@ async function attachContextMonitors(
       return;
     }
 
+    if (decision.category === 'mock_graph') {
+      const mock = options.mockGraph;
+      if (mock === undefined) throw new Error('Missing graph mock.');
+      await route.fulfill({
+        status: 200,
+        body: mock.respond(request),
+        headers: {
+          'content-type': 'application/json',
+          'access-control-allow-origin': options.allowedOrigin,
+        },
+      });
+      return;
+    }
     if (decision.category === 'mock_job') {
       const mock = options.mockJob;
       if (mock === undefined) throw new Error('Missing job mock.');
@@ -800,7 +886,7 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     assertCleanDiagnostics(monitor);
   });
 
-  test('renders truthful job and repository placeholder routes for valid UUIDs and navigates back home', async ({
+  test('renders confirmed job and repository graph routes for valid UUIDs and navigates back home', async ({
     context,
     page,
     baseURL,
@@ -816,6 +902,11 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     const monitor = await attachContextMonitors(context, page, {
       allowedOrigin,
       allowedAppPaths: ['/', jobPath, repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: () => graphMockBody(),
+      },
       mockJob: {
         origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
         path: `/api/v1/jobs/${VALID_JOB_ID_LOWER}`,
@@ -841,7 +932,7 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
       page.getByRole('heading', { level: 1, name: 'Repository Architecture Map' }),
     ).toBeVisible();
     await expect(page.getByText(VALID_REPO_ID_LOWER)).toBeVisible();
-    await expect(page.getByText(/no repository existence or readiness is asserted/i)).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
 
     await reconcileAndVerifySentinels(monitor, sentinels);
     await page.evaluate(() => {
@@ -968,6 +1059,11 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     const monitor = await attachContextMonitors(context, page, {
       allowedOrigin,
       allowedAppPaths: ['/', jobPath, repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: () => graphMockBody(),
+      },
       mockJob: {
         origin: apiOrigin,
         path: `/api/v1/jobs/${VALID_JOB_ID_LOWER}`,
@@ -1018,6 +1114,7 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
       await expect(page).toHaveURL(`${allowedOrigin}${fixture.path}`);
       if (fixture.path === jobPath)
         await expect(page.getByRole('link', { name: 'Open repository workspace' })).toBeVisible();
+      else await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
       await assertCoreLandmarks(page);
       expect(await page.evaluate(() => document.documentElement.dataset.archonSmokeDocument)).toBe(
         'preserved',
@@ -1047,6 +1144,11 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     const monitor = await attachContextMonitors(context, page, {
       allowedOrigin,
       allowedAppPaths: ['/', jobPath, repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: () => graphMockBody(),
+      },
       mockJob: {
         origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
         path: `/api/v1/jobs/${VALID_JOB_ID_LOWER}`,
@@ -1068,8 +1170,53 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     expect(requests).toBe(3);
     await open.click();
     await expect(page).toHaveURL(`${allowedOrigin}${repoPath}`);
+    await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
     await assertCoreLandmarks(page);
     expect(requests).toBe(3);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+  test('loads validated repository graph and refetches only explicit projection and import changes', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const allowedOrigin = new URL(baseURL).origin;
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const paths = [
+      defaultGraphPath,
+      `${graphPath}?level=folder&includeImports=true`,
+      `${graphPath}?level=folder&includeImports=false`,
+    ];
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths,
+        respond: (request) => {
+          const url = new URL(request.url());
+          requests.push(url.pathname + url.search);
+          return graphMockBody(
+            url.searchParams.get('level') === 'folder' ? 'folder' : 'file',
+            url.searchParams.get('includeImports') === 'true',
+          );
+        },
+      },
+    });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    expect(requests).toEqual(paths.slice(0, 1));
+    await page.getByRole('button', { name: 'folder', exact: true }).click();
+    await expect.poll(() => requests).toEqual(paths.slice(0, 2));
+    await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    await page.getByRole('checkbox', { name: 'Include imports' }).uncheck();
+    await expect.poll(() => requests).toEqual(paths);
+    await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    await assertCoreLandmarks(page);
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);
   });

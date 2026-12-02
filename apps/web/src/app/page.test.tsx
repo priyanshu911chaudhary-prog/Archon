@@ -174,26 +174,30 @@ describe('apps/web App Router placeholder routes and boundaries', () => {
     expect(notFoundMock).toHaveBeenCalledTimes(1);
   });
 
-  it('renders truthful repository placeholder route for a valid repoId without asserting repository existence or making network requests', async () => {
+  it('renders repository route with canonical repoId and no unconfirmed availability claim', async () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
-      .mockRejectedValue(new Error('Network requests are forbidden in route placeholder tests.'));
+      .mockImplementation(() => new Promise<Response>(() => undefined));
     try {
       const element = await RepoWorkspacePage({
         params: Promise.resolve({ repoId: '22222222-2222-4222-8222-2222222222BB' }),
       });
-      render(<AppShell>{element}</AppShell>);
+      const view = render(
+        <QueryProvider>
+          <ApiSessionProvider>
+            <AppShell>{element}</AppShell>
+          </ApiSessionProvider>
+        </QueryProvider>,
+      );
 
       expect(
         screen.getByRole('heading', { level: 1, name: 'Repository Architecture Map' }),
       ).toBeInTheDocument();
       expect(screen.getByText('22222222-2222-4222-8222-2222222222bb')).toBeInTheDocument();
-      expect(
-        screen.getByText(/no repository existence or readiness is asserted/i),
-      ).toBeInTheDocument();
+      expect(screen.getByText(/Checking current graph availability/i)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
-      expect(screen.queryByRole('button')).not.toBeInTheDocument();
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: 'Refresh graph' })).toBeDisabled();
+      view.unmount();
     } finally {
       fetchSpy.mockRestore();
     }

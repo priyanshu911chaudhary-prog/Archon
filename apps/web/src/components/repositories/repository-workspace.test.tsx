@@ -1,0 +1,190 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { GraphZoomLevel, RepositoryGraphViewResponse } from '@archon/shared/browser';
+import { RepositoryWorkspace } from '@/components/repositories/repository-workspace';
+import { ApiSessionProvider } from '@/providers/api-session-provider';
+import { QueryProvider } from '@/providers/query-provider';
+
+const REPO = '22222222-2222-4222-8222-2222222222bb';
+const NODE = '33333333-3333-4333-8333-3333333333cc';
+function graph(
+  level: GraphZoomLevel = 'file',
+  includeImports = true,
+  scopeNodeId: string | null = null,
+): RepositoryGraphViewResponse {
+  return {
+    repository: {
+      repoId: REPO,
+      owner: 'sample',
+      name: 'architecture',
+      commitSha: 'abc',
+      defaultBranch: 'main',
+      status: 'ready',
+      fileCount: 1,
+      skippedFilesCount: 2,
+      emptyJsTs: false,
+      graphPersistedAt: '2026-01-01T00:00:00.000Z',
+    },
+    view: {
+      level,
+      scopeNodeId,
+      scopeFilePath: scopeNodeId === null ? null : 'src/a.ts',
+      includeImports,
+      hubThreshold: 47,
+      complete: true,
+    },
+    counts: { returnedNodes: 1, returnedEdges: 0 },
+    nodes: [
+      {
+        id: NODE,
+        nodeType: 'file',
+        name: 'a.ts',
+        qualifiedName: 'file:src/a.ts',
+        filePath: 'src/a.ts',
+        parentNodeId: null,
+        isExported: false,
+        startLine: 1,
+        endLine: 2,
+        inDegreeDistinct: 0,
+        rawIncomingEdgeCount: 0,
+        distinctImporterCount: 0,
+        distinctCallerCount: 0,
+        dependentFileCount: 0,
+        isHub: false,
+        isFileRollupHub: false,
+      },
+    ],
+    edges: [],
+  };
+}
+function response(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+function mount() {
+  return render(
+    <QueryProvider>
+      <ApiSessionProvider>
+        <RepositoryWorkspace repoId={REPO} />
+      </ApiSessionProvider>
+    </QueryProvider>,
+  );
+}
+
+describe('apps/web functional repository workspace', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('shows only confirmed persisted metadata and defaults to file projection without overriding the threshold', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(graph()));
+    mount();
+    expect(await screen.findByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    expect(screen.getByText('47')).toBeVisible();
+    expect(screen.getByText(/Showing 1 of 1 nodes/)).toBeVisible();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=file&includeImports=true`,
+    );
+    expect(fetchSpy.mock.calls[0]?.[1]?.method).toBe('GET');
+  });
+
+  it('distinguishes verified empty repositories from empty scoped projections', async () => {
+    const empty = graph();
+    const noNodes = { ...empty, counts: { returnedNodes: 0, returnedEdges: 0 }, nodes: [] };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(noNodes))
+      .mockResolvedValueOnce(
+        response({
+          ...noNodes,
+          repository: { ...empty.repository, fileCount: 0, skippedFilesCount: 0, emptyJsTs: true },
+        }),
+      );
+    mount();
+    expect(
+      await screen.findByText(/does not establish that the repository is empty/),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
+    expect(await screen.findByText(/No supported JavaScript or TypeScript files/)).toBeVisible();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('hides cached data during revalidation and after an expired repository response', async () => {
+    let resolvePending: (value: Response) => void = () => {
+      throw new Error('Deferred response not initialized.');
+    };
+    const pending = new Promise<Response>((resolve) => {
+      resolvePending = resolve;
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(graph()))
+      .mockReturnValueOnce(pending);
+    mount();
+    expect(await screen.findByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
+    expect(await screen.findByText(/Checking current graph availability/)).toBeVisible();
+    expect(screen.queryByRole('heading', { name: 'sample/architecture' })).not.toBeInTheDocument();
+    resolvePending(response({ error: { code: 'REPO_EXPIRED', message: 'RAW_SECRET' } }, 410));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/expired/i);
+    expect(screen.queryByRole('heading', { name: 'sample/architecture' })).not.toBeInTheDocument();
+    expect(screen.queryByText('RAW_SECRET')).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses explicit level and import controls and drills into the selected file scope', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(graph()))
+      .mockResolvedValueOnce(response(graph('folder')))
+      .mockResolvedValueOnce(response(graph('folder', false)))
+      .mockResolvedValueOnce(response(graph('function', false, NODE)));
+    mount();
+    await screen.findByRole('heading', { name: 'sample/architecture' });
+    fireEvent.click(screen.getByRole('button', { name: 'folder' }));
+    await screen.findByRole('button', { name: 'Explore src/a.ts' });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Include imports' }));
+    await screen.findByRole('button', { name: 'Explore src/a.ts' });
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src/a.ts' }));
+    expect(await screen.findByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    expect(screen.getByText('Scope: src/a.ts')).toBeVisible();
+    expect(fetchSpy.mock.calls.map((call) => call[0])).toEqual([
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=file&includeImports=true`,
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=folder&includeImports=true`,
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=folder&includeImports=false`,
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=function&scopeNodeId=${NODE}&includeImports=false`,
+    ]);
+  });
+
+  it('does not dispatch a second graph read while a graph cooldown is active', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      response({ error: { code: 'RATE_LIMITED', message: 'RAW_SECRET' } }, 429, {
+        'retry-after': '60',
+      }),
+    );
+    mount();
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/cooldown is active/i);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts an obsolete pending request when the workspace unmounts', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() => new Promise<Response>(() => undefined));
+    const view = mount();
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+    const signal = fetchSpy.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    view.unmount();
+    expect(signal?.aborted).toBe(true);
+  });
+});
