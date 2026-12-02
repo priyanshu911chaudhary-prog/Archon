@@ -18,6 +18,7 @@ import {
   type RepositoryGraphViewResponse,
   type RepositoryHubsResponse,
   type RepositoryStatus,
+  type RiskReportResponse,
 } from '@archon/shared/browser';
 import { createCooldownStore, type CooldownScope, type CooldownSnapshot } from '@/lib/api/cooldown';
 import {
@@ -40,6 +41,13 @@ import {
   type BlastRadiusOptions,
   type HubsOptions,
 } from '@/lib/api/graph-contracts';
+import {
+  MAX_RISK_REPORT_RESPONSE_BYTES,
+  RiskReportContractError,
+  riskReportRequest,
+  type RiskReportOptions,
+  type RiskReportSnapshot,
+} from '@/lib/api/risk-report-contracts';
 import { getPublicEnv, parsePublicEnv } from '@/lib/env';
 
 export const GET_REQUEST_TIMEOUT_MS = 12_000 as const;
@@ -50,7 +58,11 @@ export type ApiErrorKind =
   'validation' | 'cooldown' | 'cancelled' | 'timeout' | 'network' | 'protocol' | 'http';
 
 export type ValidationErrorCode =
-  'INVALID_GITHUB_URL' | 'INVALID_JOB_ID' | 'INVALID_EXPECTED_REPO_ID' | 'INVALID_GRAPH_REQUEST';
+  | 'INVALID_GITHUB_URL'
+  | 'INVALID_JOB_ID'
+  | 'INVALID_EXPECTED_REPO_ID'
+  | 'INVALID_GRAPH_REQUEST'
+  | 'INVALID_RISK_REPORT_REQUEST';
 
 export type ProtocolErrorCode =
   | 'UNEXPECTED_HTTP_STATUS'
@@ -61,7 +73,8 @@ export type ProtocolErrorCode =
   | 'INVALID_RESPONSE_SCHEMA'
   | 'CONTRADICTORY_RESPONSE_STATE'
   | 'RESPONSE_IDENTITY_MISMATCH'
-  | 'INCONSISTENT_GRAPH_RESPONSE';
+  | 'INCONSISTENT_GRAPH_RESPONSE'
+  | 'INCONSISTENT_RISK_REPORT_RESPONSE';
 
 export type KnownHttpErrorCode =
   | 'INVALID_URL'
@@ -100,7 +113,14 @@ export type KnownHttpErrorCode =
   | 'GRAPH_RESPONSE_TOO_LARGE'
   | 'GRAPH_DATA_INTEGRITY_ERROR'
   | 'GRAPH_QUERY_TIMEOUT'
-  | 'GRAPH_QUERY_CANCELED';
+  | 'GRAPH_QUERY_CANCELED'
+  | 'AI_QUOTA_EXHAUSTED'
+  | 'AI_PROVIDER_QUOTA_EXHAUSTED'
+  | 'AI_QUOTA_UNAVAILABLE'
+  | 'AI_PROVIDER_UNCONFIGURED'
+  | 'AI_PROVIDER_UNAVAILABLE'
+  | 'AI_PROVIDER_TIMEOUT'
+  | 'AI_RISK_REPORT_TIMEOUT';
 
 export interface SafeHttpErrorDetails {
   readonly sizeKb?: number;
@@ -193,6 +213,11 @@ export interface GetJobOptions {
 
 export type GraphReadOptions<T> = T & { readonly signal?: AbortSignal };
 
+export interface GenerateRiskReportOptions {
+  readonly signal?: AbortSignal;
+  readonly expectedSnapshot?: RiskReportSnapshot;
+}
+
 export interface ApiClient {
   readonly origin: string;
   submitRepository(
@@ -223,6 +248,12 @@ export interface ApiClient {
     repoId: string,
     options?: GraphReadOptions<HubsOptions>,
   ): Promise<RepositoryHubsResponse>;
+  generateRiskReport(
+    repoId: string,
+    nodeId: string,
+    body?: RiskReportOptions,
+    options?: GenerateRiskReportOptions,
+  ): Promise<RiskReportResponse>;
   getCooldownStatus(scope: CooldownScope): CooldownSnapshot;
   getAllCooldownStatuses(): Readonly<Record<CooldownScope, CooldownSnapshot>>;
 }
@@ -230,6 +261,7 @@ export interface ApiClient {
 interface KnownHttpErrorSpec {
   readonly allowedStatuses: readonly number[];
   readonly graphOnly?: true;
+  readonly riskOnly?: true;
   readonly message: string;
 }
 
@@ -394,6 +426,41 @@ const KNOWN_HTTP_ERROR_SPECS: Readonly<Record<KnownHttpErrorCode, KnownHttpError
       graphOnly: true,
       message: 'The graph query was cancelled on the server.',
     },
+    AI_QUOTA_EXHAUSTED: {
+      allowedStatuses: [429],
+      riskOnly: true,
+      message: 'The daily AI attempt quota has been reached.',
+    },
+    AI_PROVIDER_QUOTA_EXHAUSTED: {
+      allowedStatuses: [429],
+      riskOnly: true,
+      message: 'The AI provider quota has been reached.',
+    },
+    AI_QUOTA_UNAVAILABLE: {
+      allowedStatuses: [503],
+      riskOnly: true,
+      message: 'AI quota verification is temporarily unavailable.',
+    },
+    AI_PROVIDER_UNCONFIGURED: {
+      allowedStatuses: [503],
+      riskOnly: true,
+      message: 'AI risk-report generation is not configured.',
+    },
+    AI_PROVIDER_UNAVAILABLE: {
+      allowedStatuses: [503],
+      riskOnly: true,
+      message: 'The AI provider is temporarily unavailable.',
+    },
+    AI_PROVIDER_TIMEOUT: {
+      allowedStatuses: [504],
+      riskOnly: true,
+      message: 'The AI provider did not respond within its deadline.',
+    },
+    AI_RISK_REPORT_TIMEOUT: {
+      allowedStatuses: [504],
+      riskOnly: true,
+      message: 'The risk-report generation deadline was exceeded.',
+    },
     NOT_FOUND: {
       allowedStatuses: [404],
       message: 'The requested API resource could not be found.',
@@ -405,6 +472,7 @@ const VALIDATION_MESSAGES: Readonly<Record<ValidationErrorCode, string>> = Objec
   INVALID_JOB_ID: 'The analysis job identifier must be a valid UUID.',
   INVALID_EXPECTED_REPO_ID: 'The expected repository identifier must be a valid UUID.',
   INVALID_GRAPH_REQUEST: 'The graph query parameters are invalid.',
+  INVALID_RISK_REPORT_REQUEST: 'The risk-report request parameters are invalid.',
 });
 
 const PROTOCOL_MESSAGES: Readonly<Record<ProtocolErrorCode, string>> = Object.freeze({
@@ -417,6 +485,7 @@ const PROTOCOL_MESSAGES: Readonly<Record<ProtocolErrorCode, string>> = Object.fr
   CONTRADICTORY_RESPONSE_STATE: 'The server returned an inconsistent repository lifecycle state.',
   RESPONSE_IDENTITY_MISMATCH: 'The server response identity did not match the requested resource.',
   INCONSISTENT_GRAPH_RESPONSE: 'The graph response contains inconsistent data.',
+  INCONSISTENT_RISK_REPORT_RESPONSE: 'The risk report contains inconsistent evidence references.',
 });
 
 const STRUCTURED_JSON_MEDIA_TYPE_RE = /^application\/[a-z0-9][a-z0-9.+-]*\+json$/;
@@ -975,7 +1044,10 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
         const spec = KNOWN_HTTP_ERROR_SPECS[parsedEnvelopeCode];
         if (
           spec.allowedStatuses.includes(status) &&
-          (spec.graphOnly !== true || config.scope === 'graph-read')
+          (spec.graphOnly !== true ||
+            config.scope === 'graph-read' ||
+            config.scope === 'risk-report') &&
+          (spec.riskOnly !== true || config.scope === 'risk-report')
         ) {
           normalizedCode = parsedEnvelopeCode;
           userMessage = spec.message;
@@ -1249,6 +1321,47 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
       options?: GraphReadOptions<HubsOptions>,
     ): Promise<RepositoryHubsResponse> {
       return executeGraphRequest(() => hubsRequest(repoId, options), options?.signal);
+    },
+
+    generateRiskReport(
+      repoId: string,
+      nodeId: string,
+      body?: RiskReportOptions,
+      riskOptions?: GenerateRiskReportOptions,
+    ): Promise<RiskReportResponse> {
+      if (riskOptions?.signal?.aborted === true) {
+        return Promise.reject(createCancelledError(false));
+      }
+      let descriptor: ReturnType<typeof riskReportRequest>;
+      try {
+        descriptor = riskReportRequest(repoId, nodeId, body, riskOptions?.expectedSnapshot);
+      } catch {
+        return Promise.reject(createValidationError('INVALID_RISK_REPORT_REQUEST'));
+      }
+      return executeRequest({
+        method: 'POST',
+        path: descriptor.path,
+        scope: 'risk-report',
+        timeoutMs: POST_REQUEST_TIMEOUT_MS,
+        successMaxBytes: MAX_RISK_REPORT_RESPONSE_BYTES,
+        bodyJson: descriptor.bodyJson,
+        signal: riskOptions?.signal,
+        parseSuccess: (status, parsedJson) => {
+          if (status !== 200) throw createProtocolError('UNEXPECTED_HTTP_STATUS', status);
+          try {
+            return descriptor.parse(parsedJson);
+          } catch (error: unknown) {
+            if (
+              error instanceof RiskReportContractError &&
+              (error.code === 'RESPONSE_IDENTITY_MISMATCH' ||
+                error.code === 'INCONSISTENT_RISK_REPORT_RESPONSE')
+            ) {
+              throw createProtocolError(error.code, status);
+            }
+            throw createProtocolError('INVALID_RESPONSE_SCHEMA', status);
+          }
+        },
+      });
     },
 
     getCooldownStatus(scope: CooldownScope): CooldownSnapshot {

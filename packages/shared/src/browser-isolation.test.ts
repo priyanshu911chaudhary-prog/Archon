@@ -48,6 +48,8 @@ const APPROVED_BROWSER_DIST_FILES = new Set<string>([
   'api-contracts.js',
   'graph-query-contracts.js',
   'blast-radius-contracts.js',
+  'gemini-model-contract.js',
+  'risk-report-contracts.js',
 ]);
 
 const PROHIBITED_INTERNAL_DIST_FILES = new Set<string>([
@@ -56,7 +58,6 @@ const PROHIBITED_INTERNAL_DIST_FILES = new Set<string>([
   'env.js',
   'logger.js',
   'parser-ipc.js',
-  'risk-report-contracts.js',
 ]);
 
 const PROHIBITED_NODE_GLOBALS = new Set<string>([
@@ -102,6 +103,8 @@ const runtimeProbeOutputSchema = z
     jobResponseInvalidProgressSuccess: z.boolean(),
     healthResponseValidSuccess: z.boolean(),
     errorEnvelopeValidSuccess: z.boolean(),
+    riskBodyValidSuccess: z.boolean(),
+    riskBodyInvalidSuccess: z.boolean(),
     readyIsActive: z.boolean(),
     readyIsTerminal: z.boolean(),
     parsingIsTerminal: z.boolean(),
@@ -1016,6 +1019,8 @@ describe('@archon/shared/browser compiled import isolation', () => {
       '  jobResponseInvalidProgressSuccess: jobResponseInvalidProgressRes.success,',
       '  healthResponseValidSuccess: healthResponseValidRes.success,',
       '  errorEnvelopeValidSuccess: errorEnvelopeValidRes.success,',
+      '  riskBodyValidSuccess: mod.riskReportRequestBodySchema.safeParse({}).success,',
+      '  riskBodyInvalidSuccess: mod.riskReportRequestBodySchema.safeParse({ maxDepth: 4 }).success,',
       '  readyIsActive: mod.isActiveRepositoryStatus("ready"),',
       '  readyIsTerminal: mod.isTerminalRepositoryStatus("ready"),',
       '  parsingIsTerminal: mod.isTerminalRepositoryStatus("parsing"),',
@@ -1086,6 +1091,8 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'NODE_TYPES',
       'NODE_TYPE_SORT_RANK',
       'REPOSITORY_STATUSES',
+      'RISK_REPORT_MAX_IMPACTED_NODE_CANDIDATES',
+      'RISK_REPORT_MAX_MODEL_EVIDENCE_UTF8_BYTES',
       'TERMINAL_REPOSITORY_STATUSES',
       'apiErrorEnvelopeSchema',
       'blastRadiusCallSiteSchema',
@@ -1129,6 +1136,9 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'repositoryGraphViewResponseSchema',
       'repositoryHubsResponseSchema',
       'repositoryStatusSchema',
+      'riskReportRequestBodySchema',
+      'riskReportRequestParamsSchema',
+      'riskReportResponseSchema',
       'safeParseGitHubRepoUrl',
       'sortBlastRadiusReasonsCanonical',
       'sortEdgeTypesCanonical',
@@ -1152,6 +1162,8 @@ describe('@archon/shared/browser compiled import isolation', () => {
     expect(probe.jobResponseInvalidProgressSuccess).toBe(false);
     expect(probe.healthResponseValidSuccess).toBe(true);
     expect(probe.errorEnvelopeValidSuccess).toBe(true);
+    expect(probe.riskBodyValidSuccess).toBe(true);
+    expect(probe.riskBodyInvalidSuccess).toBe(false);
     expect(probe.readyIsActive).toBe(true);
     expect(probe.readyIsTerminal).toBe(true);
     expect(probe.parsingIsTerminal).toBe(false);

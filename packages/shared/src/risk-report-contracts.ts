@@ -16,7 +16,7 @@ import {
   blastRadiusPropagationModelSchema,
   type BlastRadiusResponse,
 } from './blast-radius-contracts.js';
-import { geminiModelIdentifierSchema } from './env.js';
+import { geminiModelIdentifierSchema } from './gemini-model-contract.js';
 import {
   MAX_GRAPH_FILE_PATH_CHARS,
   MAX_HUB_THRESHOLD,
@@ -378,7 +378,7 @@ const qualifiedNameSchema = z
   .string()
   .min(1)
   .refine(
-    (val) => Buffer.byteLength(val, 'utf8') <= RISK_REPORT_MAX_QUALIFIED_NAME_UTF8_BYTES,
+    (val) => new TextEncoder().encode(val).byteLength <= RISK_REPORT_MAX_QUALIFIED_NAME_UTF8_BYTES,
     `qualifiedName must not exceed ${String(RISK_REPORT_MAX_QUALIFIED_NAME_UTF8_BYTES)} UTF-8 bytes.`,
   );
 
@@ -1071,7 +1071,7 @@ export const riskReportModelEvidencePayloadSchema = z
       });
     }
 
-    const utf8Bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+    const utf8Bytes = new TextEncoder().encode(JSON.stringify(payload)).byteLength;
     if (utf8Bytes > RISK_REPORT_MAX_MODEL_EVIDENCE_UTF8_BYTES) {
       ctx.addIssue({
         code: 'custom',
