@@ -276,3 +276,58 @@ describe('deterministic architecture graph layout', () => {
     expect(JSON.stringify(original)).toBe(before);
   });
 });
+
+describe('explicit graph layout direction', () => {
+  it('ranks a directed chain vertically without reversing dependencies or changing node dimensions', () => {
+    const graph = response([node(1), node(2), node(3)], [edge(1, 2), edge(2, 3)]);
+    const before = structuredClone(graph);
+    const vertical = buildArchitectureGraph(graph, 'TB');
+    const horizontal = buildArchitectureGraph(graph, 'LR');
+    expect(vertical.direction).toBe('TB');
+    expect(vertical.layoutMode).toBe('dagre');
+    expect(vertical.nodes[0]?.position.y).toBeLessThan(vertical.nodes[1]?.position.y ?? -1);
+    expect(vertical.nodes[1]?.position.y).toBeLessThan(vertical.nodes[2]?.position.y ?? -1);
+    expect(vertical.edges).toEqual(horizontal.edges);
+    expectFiniteNonOverlapping(vertical);
+    expect(graph).toEqual(before);
+  });
+  it('preserves cyclic and recursive topology and is deterministic across vertical input permutations', () => {
+    const nodes = [node(1), node(2), node(3)];
+    const edges = [edge(1, 1), edge(1, 2), edge(2, 1), edge(2, 3)];
+    const model = buildArchitectureGraph(response(nodes, edges), 'TB');
+    expect(model.layoutMode).toBe('dagre');
+    expect(model.edges.map((e) => [e.source, e.target])).toEqual([
+      [id(1), id(1)],
+      [id(1), id(2)],
+      [id(2), id(1)],
+      [id(2), id(3)],
+    ]);
+    expect(model).toEqual(
+      buildArchitectureGraph(response([...nodes].reverse(), [...edges].reverse()), 'TB'),
+    );
+    expectFiniteNonOverlapping(model);
+  });
+  it('retains all nodes and edges in the vertical grid fallback', () => {
+    const nodes = Array.from({ length: 500 }, (_, i) => node(i + 1));
+    const edges = nodes.flatMap((_, i) => [
+      edge(i + 1, ((i + 1) % 500) + 1),
+      edge(i + 1, ((i + 2) % 500) + 1),
+    ]);
+    const graph = response(nodes, edges);
+    const vertical = buildArchitectureGraph(graph, 'TB');
+    const horizontal = buildArchitectureGraph(graph);
+    expect(vertical.layoutMode).toBe('grid-budget');
+    expect(vertical.direction).toBe('TB');
+    expect(vertical.nodes).toHaveLength(500);
+    expect(vertical.edges).toEqual(horizontal.edges);
+    expect(vertical.nodes[1]?.position.x).toBe(vertical.nodes[0]?.position.x);
+    expect(vertical.nodes[1]?.position.y).toBeGreaterThan(vertical.nodes[0]?.position.y ?? -1);
+    expect(new Set(vertical.nodes.map((n) => `${n.position.x}:${n.position.y}`)).size).toBe(500);
+    for (const n of vertical.nodes) {
+      expect((n.position.x - 64) % (GRAPH_NODE_WIDTH + 64)).toBe(0);
+      expect((n.position.y - 64) % (GRAPH_NODE_HEIGHT + 64)).toBe(0);
+      expect(n.width).toBe(GRAPH_NODE_WIDTH);
+      expect(n.height).toBe(GRAPH_NODE_HEIGHT);
+    }
+  });
+});

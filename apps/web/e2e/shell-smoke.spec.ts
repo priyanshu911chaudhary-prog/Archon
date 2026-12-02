@@ -1644,4 +1644,218 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);
   });
+  test('selects graph nodes by pointer and keyboard, paginates details, preserves selection on layout changes and clears on navigation', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const first = initial.nodes[0];
+    if (first === undefined) throw new Error('Missing graph fixture.');
+    const a = {
+      ...first,
+      inDegreeDistinct: 1,
+      rawIncomingEdgeCount: 1,
+      distinctImporterCount: 1,
+      dependentFileCount: 1,
+    };
+    const b = {
+      ...a,
+      id: '44444444-4444-4444-8444-4444444444dd',
+      name: 'b.ts',
+      qualifiedName: 'file:src/b.ts',
+      filePath: 'src/b.ts',
+    };
+    const edge = (
+      sourceNodeId: string,
+      targetNodeId: string,
+    ): RepositoryGraphViewResponse['edges'][number] => ({
+      sourceNodeId,
+      targetNodeId,
+      edgeTypes: ['IMPORTS'],
+      importEdgeCount: 1,
+      callEdgeCount: 0,
+      distinctCallPairs: 0,
+      minCallSiteLine: null,
+      isSelfEdge: false,
+    });
+    const fixture = repositoryGraphViewResponseSchema.parse({
+      ...initial,
+      repository: { ...initial.repository, fileCount: 2 },
+      counts: { returnedNodes: 2, returnedEdges: 2 },
+      nodes: [a, b],
+      edges: [edge(a.id, b.id), edge(b.id, a.id)],
+    });
+    const filtered = repositoryGraphViewResponseSchema.parse({
+      ...fixture,
+      view: { ...fixture.view, includeImports: false },
+      counts: { returnedNodes: 2, returnedEdges: 0 },
+      edges: [],
+    });
+    const detailPath = (id: string) =>
+      `/api/v1/repos/${VALID_REPO_ID_LOWER}/nodes/${id}?hubThreshold=47&childrenLimit=20`;
+    const secondPage = `${detailPath(a.id)}&childrenCursor=page2`;
+    const filteredPath = `${graphPath}?level=file&includeImports=false`;
+    const child = (index: number) => ({
+      ...first,
+      id: `55555555-5555-4555-8555-${String(index).padStart(12, '0')}`,
+      nodeType: 'function' as const,
+      name: `child-${index}`,
+      qualifiedName: `function:src/a.ts:child-${index}`,
+      parentNodeId: a.id,
+      dependentFileCount: null,
+      isFileRollupHub: null,
+    });
+    const detail = (
+      node: typeof a,
+      items: RepositoryGraphViewResponse['nodes'],
+      totalCount: number,
+      nextCursor: string | null,
+    ) => ({
+      node: {
+        id: node.id,
+        repoId: VALID_REPO_ID_LOWER,
+        nodeType: node.nodeType,
+        name: node.name,
+        qualifiedName: node.qualifiedName,
+        filePath: node.filePath,
+        parentNodeId: node.parentNodeId,
+        isExported: node.isExported,
+        startLine: node.startLine,
+        endLine: node.endLine,
+        contentHash: null,
+        snippet: 'ARCHON_INSPECTOR_SNIPPET_NOT_RENDERED',
+      },
+      ancestors: [],
+      degree: {
+        inDegreeDistinct: 1,
+        rawIncomingEdgeCount: 1,
+        outDegreeDistinct: 1,
+        rawOutgoingEdgeCount: 1,
+        distinctImporterCount: 1,
+        distinctCallerCount: 0,
+        dependentFileCount: 1,
+        hubThreshold: 47,
+        isHub: false,
+        isFileRollupHub: false,
+      },
+      children: {
+        items,
+        totalCount,
+        page: { limit: 20, hasMore: nextCursor !== null, nextCursor },
+      },
+    });
+    const responses = new Map<string, string>([
+      [defaultGraphPath, JSON.stringify(fixture)],
+      [
+        detailPath(a.id),
+        JSON.stringify(
+          detail(
+            a,
+            Array.from({ length: 20 }, (_, i) => child(i + 1)),
+            21,
+            'page2',
+          ),
+        ),
+      ],
+      [secondPage, JSON.stringify(detail(a, [child(21)], 21, null))],
+      [detailPath(b.id), JSON.stringify(detail(b, [], 0, null))],
+      [filteredPath, JSON.stringify(filtered)],
+    ]);
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [...responses.keys()],
+        respond: (request) => {
+          const url = new URL(request.url());
+          const key = url.pathname + url.search;
+          requests.push(key);
+          const body = responses.get(key);
+          if (body === undefined) throw new Error('Unexpected selection request.');
+          return body;
+        },
+      },
+    });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const canvas = page.getByRole('region', { name: 'Interactive dependency graph' });
+    const inspector = page.getByRole('region', { name: 'Node inspector' });
+    const selectA = canvas.getByRole('button', {
+      name: 'Select file:src/a.ts on graph',
+      exact: true,
+    });
+    const selectB = canvas.getByRole('button', {
+      name: 'Select file:src/b.ts on graph',
+      exact: true,
+    });
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    await expect(canvas.locator('.react-flow__edge-path')).toHaveCount(2);
+    await expect(inspector).toHaveCount(0);
+    await selectA.click();
+    await expect(selectA).toHaveAttribute('aria-pressed', 'true');
+    await expect(
+      canvas.getByText('Visible direct neighbors: 1 incoming · 1 outgoing · 0 self edges.', {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      canvas.locator('.react-flow__node [data-selection-role="reciprocal"]'),
+    ).toHaveCount(1);
+    await expect(canvas.locator('.react-flow__edge g[data-selection-role="incoming"]')).toHaveCount(
+      1,
+    );
+    await expect(canvas.locator('.react-flow__edge g[data-selection-role="outgoing"]')).toHaveCount(
+      1,
+    );
+    await expect(inspector.getByText('Showing children 1–20 of 21.')).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Select file:src/a.ts from preview' }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('ARCHON_INSPECTOR_SNIPPET_NOT_RENDERED')).toHaveCount(0);
+    await inspector.getByRole('button', { name: 'Next children page' }).click();
+    await expect(inspector.getByText('Showing children 21–21 of 21.')).toBeVisible();
+    const paths = canvas.locator('.react-flow__edge-path');
+    const before = await paths.evaluateAll((elements) =>
+      elements.map((element) => element.getAttribute('d')),
+    );
+    await page.getByRole('button', { name: 'Top to bottom', exact: true }).click();
+    await expect
+      .poll(() =>
+        paths.evaluateAll((elements) => elements.map((element) => element.getAttribute('d'))),
+      )
+      .not.toEqual(before);
+    await expect(selectA).toHaveAttribute('aria-pressed', 'true');
+    await expect(inspector.getByText('Showing children 21–21 of 21.')).toBeVisible();
+    expect(requests).toEqual([defaultGraphPath, detailPath(a.id), secondPage]);
+    await canvas.getByRole('button', { name: 'Clear graph selection' }).click();
+    await expect(inspector).toHaveCount(0);
+    await expect(selectA).toHaveAttribute('aria-pressed', 'false');
+    await selectB.focus();
+    await expect(selectB).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(selectB).toHaveAttribute('aria-pressed', 'true');
+    await expect(inspector.getByRole('heading', { name: 'b.ts', exact: true })).toBeVisible();
+    await expect(inspector.getByText('No direct children.')).toBeVisible();
+    await page.getByRole('checkbox', { name: 'Include imports' }).uncheck();
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    await expect(canvas.locator('.react-flow__edge-path')).toHaveCount(0);
+    await expect(selectA).toHaveAttribute('aria-pressed', 'false');
+    await expect(selectB).toHaveAttribute('aria-pressed', 'false');
+    await expect(inspector).toHaveCount(0);
+    expect(requests).toEqual([
+      defaultGraphPath,
+      detailPath(a.id),
+      secondPage,
+      detailPath(b.id),
+      filteredPath,
+    ]);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
 });

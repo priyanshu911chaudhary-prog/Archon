@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { Position, ReactFlow } from '@xyflow/react';
+import { Handle, Position, ReactFlow } from '@xyflow/react';
 import type * as ReactFlowModule from '@xyflow/react';
 import type { GraphAggregatedEdge, GraphNodeSummary } from '@archon/shared/browser';
 import {
@@ -8,6 +8,7 @@ import {
   GraphCanvas,
   architectureEdgePath,
   dependencyAppearance,
+  highlightedDependencyAppearance,
 } from './graph-canvas';
 import type { ArchitectureGraph, ArchitectureNode } from './graph-layout';
 
@@ -17,7 +18,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     ...actual,
     ReactFlow: vi.fn(() => <div data-testid="flow-renderer" />),
     Background: () => null,
-    Handle: () => null,
+    Handle: vi.fn(() => null),
     Controls: () => null,
   };
 });
@@ -326,5 +327,226 @@ describe('explicit graph semantic activation', () => {
     fireEvent.click(button);
     expect(onExplore).toHaveBeenCalledTimes(1);
     expect(ancestorClick).not.toHaveBeenCalled();
+  });
+});
+
+describe('controlled graph selection presentation', () => {
+  function selectionModel(): ArchitectureGraph {
+    const graph = explorableModel();
+    const pairs = [
+      [folderSummary.id, summary.id],
+      [summary.id, folderSummary.id],
+      [summary.id, functionSummary.id],
+      [summary.id, summary.id],
+      [folderSummary.id, functionSummary.id],
+    ] as const;
+    return {
+      ...graph,
+      edges: pairs.map(([source, target]) => ({
+        id: `${source}:${target}`,
+        type: 'archon-dependency',
+        source,
+        target,
+        data: {
+          summary: {
+            ...edge,
+            sourceNodeId: source,
+            targetNodeId: target,
+            isSelfEdge: source === target,
+          },
+        },
+      })),
+    };
+  }
+
+  it('renders selected reciprocal and outgoing roles with exact visible neighbor counts', () => {
+    const graph = selectionModel();
+    const snapshot = structuredClone(graph);
+    renderNodeViewsOnce();
+    render(
+      <GraphCanvas model={graph} selection={{ selectedNodeId: summary.id, onSelect: vi.fn() }} />,
+    );
+    const selected = screen.getByRole('button', {
+      name: `Select ${summary.qualifiedName} on graph`,
+    });
+    expect(selected.getAttribute('aria-pressed')).toBe('true');
+    expect(selected.closest('[data-selection-role]')?.getAttribute('data-selection-role')).toBe(
+      'selected',
+    );
+    expect(screen.getByText('Both directions')).toBeTruthy();
+    expect(screen.getByText('Outgoing')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe(
+      'Visible direct neighbors: 1 incoming · 2 outgoing · 1 self edges.',
+    );
+    expect(graph).toEqual(snapshot);
+    const props = vi.mocked(ReactFlow).mock.lastCall?.[0];
+    expect(props?.nodes).toBe(graph.nodes);
+    expect(props?.edges).toBe(graph.edges);
+  });
+
+  it('dispatches exact selection and clear intents independently of semantic exploration', () => {
+    const onSelect = vi.fn();
+    const onExplore = vi.fn();
+    renderNodeViewsOnce();
+    render(
+      <GraphCanvas
+        model={selectionModel()}
+        selection={{ selectedNodeId: summary.id, onSelect }}
+        navigation={{ nodeIds: new Set([summary.id]), onExplore }}
+      />,
+    );
+    const select = screen.getByRole('button', {
+      name: `Select ${functionSummary.qualifiedName} on graph`,
+    });
+    select.focus();
+    expect(document.activeElement).toBe(select);
+    expect(select.style.pointerEvents).toBe('auto');
+    expect(select.classList.contains('nodrag')).toBe(true);
+    expect(select.classList.contains('nopan')).toBe(true);
+    fireEvent.click(select);
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src/index.ts on graph' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear graph selection' }));
+    expect(onSelect.mock.calls).toEqual([[functionSummary.id], [null]]);
+    expect(onExplore.mock.calls).toEqual([[summary.id]]);
+    expect(vi.mocked(ReactFlow).mock.lastCall?.[0]).toMatchObject({
+      nodesDraggable: false,
+      nodesConnectable: false,
+      elementsSelectable: false,
+      deleteKeyCode: null,
+    });
+  });
+
+  it('reclassifies on controlled selection changes and neutralizes absent identities', () => {
+    const graph = selectionModel();
+    const onSelect = vi.fn();
+    renderNodeViewsOnce();
+    const { rerender } = render(
+      <GraphCanvas model={graph} selection={{ selectedNodeId: summary.id, onSelect }} />,
+    );
+    renderNodeViewsOnce();
+    rerender(
+      <GraphCanvas model={graph} selection={{ selectedNodeId: functionSummary.id, onSelect }} />,
+    );
+    expect(screen.getByText('Selected')).toBeTruthy();
+    expect(
+      screen
+        .getByRole('button', { name: `Select ${summary.qualifiedName} on graph` })
+        .getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      screen
+        .getByRole('button', { name: `Select ${functionSummary.qualifiedName} on graph` })
+        .getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(screen.getByRole('status').textContent).toContain('2 incoming · 0 outgoing');
+    renderNodeViewsOnce();
+    rerender(<GraphCanvas model={graph} selection={{ selectedNodeId: 'absent', onSelect }} />);
+    expect(screen.queryByRole('button', { name: 'Clear graph selection' })).toBeNull();
+    expect(screen.getByRole('status').textContent).toContain('Select a node');
+    expect(
+      screen
+        .getAllByRole('button')
+        .every((button) => button.getAttribute('aria-pressed') === 'false'),
+    ).toBe(true);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('keeps selection native and isolates its clicks from ancestor handlers', () => {
+    const onSelect = vi.fn();
+    const onExplore = vi.fn();
+    const ancestor = vi.fn();
+    render(
+      <div onClick={ancestor}>
+        <ArchitectureNodeCard
+          summary={summary}
+          onExplore={onExplore}
+          onSelect={onSelect}
+          selectionRole="selected"
+        />
+      </div>,
+    );
+    const button = screen.getByRole('button', { name: `Select ${summary.qualifiedName} on graph` });
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.getAttribute('type')).toBe('button');
+    fireEvent.click(button);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onExplore).not.toHaveBeenCalled();
+    expect(ancestor).not.toHaveBeenCalled();
+  });
+
+  it('emphasizes incident edges without changing dependency kinds or their dash patterns', () => {
+    const imports: GraphAggregatedEdge = {
+      ...edge,
+      edgeTypes: ['IMPORTS'],
+      importEdgeCount: 1,
+      callEdgeCount: 0,
+    };
+    const mixed: GraphAggregatedEdge = {
+      ...edge,
+      edgeTypes: ['IMPORTS', 'CALLS'],
+      importEdgeCount: 1,
+    };
+    for (const summary of [edge, imports, mixed]) {
+      const base = dependencyAppearance(summary);
+      expect(highlightedDependencyAppearance(summary, 'neutral')).toEqual(base);
+      expect(highlightedDependencyAppearance(summary, 'unrelated')).toEqual({
+        ...base,
+        opacity: 0.3,
+      });
+      for (const role of ['incoming', 'outgoing', 'self'] as const) {
+        expect(highlightedDependencyAppearance(summary, role)).toEqual({
+          ...base,
+          strokeWidth: base.strokeWidth + 1,
+        });
+      }
+    }
+  });
+});
+
+describe('direction-aware canvas geometry', () => {
+  it('uses bottom and top ports while keeping native selection and exploration', () => {
+    const graph: ArchitectureGraph = { ...explorableModel(), direction: 'TB' };
+    const onSelect = vi.fn();
+    const onExplore = vi.fn();
+    vi.mocked(Handle).mockClear();
+    renderNodeViewsOnce();
+    render(
+      <GraphCanvas
+        model={graph}
+        selection={{ selectedNodeId: summary.id, onSelect }}
+        navigation={{ nodeIds: new Set([summary.id]), onExplore }}
+      />,
+    );
+    const ports = vi.mocked(Handle).mock.calls.map(([props]) => [props.type, props.position]);
+    expect(ports).toEqual(
+      Array.from({ length: graph.nodes.length }, () => [
+        ['target', Position.Top],
+        ['source', Position.Bottom],
+      ]).flat(),
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: `Select ${summary.qualifiedName} on graph` }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src/index.ts on graph' }));
+    expect(onSelect.mock.calls).toEqual([[summary.id]]);
+    expect(onExplore.mock.calls).toEqual([[summary.id]]);
+  });
+  it('routes vertical forward reverse and recursive edges with distinct directed paths', () => {
+    const vertical = {
+      sourceX: 120,
+      sourceY: 88,
+      targetX: 120,
+      targetY: 0,
+      sourcePosition: Position.Bottom,
+      targetPosition: Position.Top,
+    };
+    const loop = architectureEdgePath(vertical, true);
+    expect(loop).toBe('M 120 88 Q 120 112 96 112 L -24 112 L -24 -24 L 96 -24 Q 120 -24 120 0');
+    const forward = architectureEdgePath({ ...vertical, targetY: 184 }, false);
+    const reverse = architectureEdgePath({ ...vertical, sourceY: 272 }, false);
+    expect(forward).toMatch(/^M/);
+    expect(reverse).toBe('M 120 272 Q 120 296 96 296 L -24 296 L -24 -24 L 96 -24 Q 120 -24 120 0');
+    expect(new Set([forward, reverse, loop]).size).toBe(3);
+    expect(forward).not.toMatch(/NaN|Infinity/);
   });
 });

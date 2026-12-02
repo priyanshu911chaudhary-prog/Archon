@@ -27,21 +27,33 @@ interface EdgeData extends Record<string, unknown> {
 }
 export type ArchitectureNode = Node<NodeData, 'archon-node'>;
 export type ArchitectureEdge = Edge<EdgeData, 'archon-dependency'> & { data: EdgeData };
+export type LayoutDirection = 'LR' | 'TB';
 export type LayoutMode = 'empty' | 'dagre' | 'grid-budget' | 'grid-layout-error';
 export interface ArchitectureGraph {
   nodes: ArchitectureNode[];
   edges: ArchitectureEdge[];
   layoutMode: LayoutMode;
+  /** Omitted for the legacy left-to-right model. */
+  direction?: LayoutDirection;
 }
 
-function gridPositions(nodes: readonly GraphNodeSummary[]): Map<string, GraphPoint> {
+function gridPositions(
+  nodes: readonly GraphNodeSummary[],
+  direction: LayoutDirection,
+): Map<string, GraphPoint> {
   const columns = Math.max(1, Math.ceil(Math.sqrt(nodes.length)));
   return new Map(
     nodes.map((node, index) => [
       node.id,
       {
-        x: GAP + (index % columns) * (GRAPH_NODE_WIDTH + GAP),
-        y: GAP + Math.floor(index / columns) * (GRAPH_NODE_HEIGHT + GAP),
+        x:
+          GAP +
+          (direction === 'LR' ? index % columns : Math.floor(index / columns)) *
+            (GRAPH_NODE_WIDTH + GAP),
+        y:
+          GAP +
+          (direction === 'LR' ? Math.floor(index / columns) : index % columns) *
+            (GRAPH_NODE_HEIGHT + GAP),
       },
     ]),
   );
@@ -50,6 +62,7 @@ function gridPositions(nodes: readonly GraphNodeSummary[]): Map<string, GraphPoi
 function dagrePositions(
   nodes: readonly GraphNodeSummary[],
   edges: readonly GraphAggregatedEdge[],
+  direction: LayoutDirection,
 ): Map<string, GraphPoint> {
   const graph = new Graph<GraphLabel, NodeLabel, EdgeLabel>({
     directed: true,
@@ -57,7 +70,7 @@ function dagrePositions(
     compound: false,
   });
   graph.setGraph({
-    rankdir: 'LR',
+    rankdir: direction,
     ranker: 'longest-path',
     nodesep: GAP,
     ranksep: 96,
@@ -94,7 +107,10 @@ function dagrePositions(
 }
 
 /** Input has already passed the graph HTTP contract. Recheck topology before layout. */
-export function buildArchitectureGraph(response: RepositoryGraphViewResponse): ArchitectureGraph {
+export function buildArchitectureGraph(
+  response: RepositoryGraphViewResponse,
+  direction: LayoutDirection = 'LR',
+): ArchitectureGraph {
   const nodes = [...response.nodes].sort(compareGraphNodeSummaries);
   const edges = response.edges
     .map((edge) => ({ ...edge, edgeTypes: sortEdgeTypesCanonical(edge.edgeTypes) }))
@@ -120,23 +136,30 @@ export function buildArchitectureGraph(response: RepositoryGraphViewResponse): A
     }
     pairs.add(id);
   }
-  if (nodes.length === 0) return { nodes: [], edges: [], layoutMode: 'empty' };
+  if (nodes.length === 0)
+    return {
+      nodes: [],
+      edges: [],
+      layoutMode: 'empty',
+      ...(direction === 'TB' ? { direction } : {}),
+    };
   let positions: Map<string, GraphPoint>;
   let layoutMode: LayoutMode;
   if (nodes.length > DAGRE_NODE_LIMIT || edges.length > DAGRE_EDGE_LIMIT) {
-    positions = gridPositions(nodes);
+    positions = gridPositions(nodes, direction);
     layoutMode = 'grid-budget';
   } else {
     try {
-      positions = dagrePositions(nodes, edges);
+      positions = dagrePositions(nodes, edges, direction);
       layoutMode = 'dagre';
     } catch {
-      positions = gridPositions(nodes);
+      positions = gridPositions(nodes, direction);
       layoutMode = 'grid-layout-error';
     }
   }
   return {
     layoutMode,
+    ...(direction === 'TB' ? { direction } : {}),
     nodes: nodes.map((node): ArchitectureNode => {
       const position = positions.get(node.id);
       if (position === undefined) throw new Error('Missing graph layout position.');

@@ -2,11 +2,11 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GRAPH_ZOOM_LEVELS, type RepositoryGraphViewResponse } from '@archon/shared/browser';
-import { useMemo, useReducer, useRef, type ReactElement } from 'react';
+import { useMemo, useReducer, useRef, useState, type ReactElement } from 'react';
 import { ApiClientError } from '@/lib/api/client';
 import { repositoryGraphQuery } from '@/lib/api/graph-queries';
 import { GraphCanvas } from '@/lib/graph/graph-canvas';
-import { buildArchitectureGraph } from '@/lib/graph/graph-layout';
+import { buildArchitectureGraph, type LayoutDirection } from '@/lib/graph/graph-layout';
 import {
   canDrillGraphNode,
   createGraphNavigation,
@@ -18,6 +18,8 @@ import {
   type GraphNavigationState,
 } from '@/lib/graph/graph-navigation';
 import { useApiSession } from '@/providers/api-session-provider';
+import { NodeInspector } from '@/components/repositories/node-inspector';
+import type { GraphCanvasSelection } from '@/lib/graph/graph-canvas';
 
 const PREVIEW_LIMIT = 100;
 const buttonClass =
@@ -27,24 +29,68 @@ function ConfirmedGraphCanvas({
   graph,
   nodeIds,
   onDrill,
+  selection,
 }: {
   readonly graph: RepositoryGraphViewResponse;
   readonly nodeIds: ReadonlySet<string>;
   readonly onDrill: (nodeId: string) => void;
+  readonly selection: GraphCanvasSelection;
 }): ReactElement {
-  const model = useMemo(() => buildArchitectureGraph(graph), [graph]);
-  return <GraphCanvas model={model} navigation={{ nodeIds, onExplore: onDrill }} />;
+  const [direction, setDirection] = useState<LayoutDirection>('LR');
+  const model = useMemo(() => buildArchitectureGraph(graph, direction), [graph, direction]);
+  return (
+    <>
+      <fieldset className="flex flex-wrap items-center gap-2">
+        <legend className="text-sm font-semibold">Layout direction</legend>
+        <button
+          type="button"
+          className={buttonClass}
+          aria-pressed={direction === 'LR'}
+          onClick={() => {
+            setDirection('LR');
+          }}
+        >
+          Left to right
+        </button>
+        <button
+          type="button"
+          className={buttonClass}
+          aria-pressed={direction === 'TB'}
+          onClick={() => {
+            setDirection('TB');
+          }}
+        >
+          Top to bottom
+        </button>
+      </fieldset>
+      <GraphCanvas
+        model={model}
+        navigation={{ nodeIds, onExplore: onDrill }}
+        selection={selection}
+      />
+    </>
+  );
 }
 
 function GraphSummary({
   graph,
   state,
   onDrill,
+  isCurrent,
 }: {
   readonly graph: RepositoryGraphViewResponse;
   readonly state: GraphNavigationState;
   readonly onDrill: (nodeId: string) => void;
+  readonly isCurrent: () => boolean;
 }): ReactElement {
+  const [requestedNodeId, setRequestedNodeId] = useState<string | null>(null);
+  const visibleIds = useMemo(() => new Set(graph.nodes.map((node) => node.id)), [graph]);
+  const selectedNodeId =
+    requestedNodeId !== null && visibleIds.has(requestedNodeId) ? requestedNodeId : null;
+  function select(nodeId: string | null): void {
+    if (!isCurrent() || (nodeId !== null && !visibleIds.has(nodeId))) return;
+    setRequestedNodeId(nodeId);
+  }
   const nodeIds = useMemo(
     () =>
       new Set(
@@ -95,12 +141,25 @@ function GraphSummary({
         <p>No nodes in this graph view. This does not establish that the repository is empty.</p>
       ) : (
         <>
-          <ConfirmedGraphCanvas graph={graph} nodeIds={nodeIds} onDrill={onDrill} />
+          <ConfirmedGraphCanvas
+            graph={graph}
+            nodeIds={nodeIds}
+            onDrill={onDrill}
+            selection={{ selectedNodeId, onSelect: select }}
+          />
+          {selectedNodeId !== null && (
+            <NodeInspector
+              repoId={graph.repository.repoId}
+              nodeId={selectedNodeId}
+              hubThreshold={graph.view.hubThreshold}
+            />
+          )}
           <section aria-label="Graph node preview" className="space-y-2">
             <h3 className="font-semibold">Graph node preview</h3>
             <p className="text-sm">
               Showing {Math.min(PREVIEW_LIMIT, graph.nodes.length)} of {graph.nodes.length} nodes in
-              the complete API view. Use this list to explore folder or file scopes.
+              the complete API view. Select a node to inspect its metadata, or explore a folder or
+              file scope.
             </p>
             <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
               {graph.nodes.slice(0, PREVIEW_LIMIT).map((node) => (
@@ -111,6 +170,17 @@ function GraphSummary({
                       ({node.nodeType}) · {node.filePath}
                     </span>
                   </span>
+                  <button
+                    type="button"
+                    className={buttonClass}
+                    aria-label={`Select ${node.qualifiedName} from preview`}
+                    aria-pressed={selectedNodeId === node.id}
+                    onClick={() => {
+                      select(node.id);
+                    }}
+                  >
+                    Select
+                  </button>
                   {nodeIds.has(node.id) && (
                     <button
                       type="button"
@@ -143,15 +213,17 @@ function GraphView({
   const queryClient = useQueryClient();
   const options = repositoryGraphQuery(client, state.repoId, navigationGraphOptions(state));
   const query = useQuery(options);
-  function drill(graph: RepositoryGraphViewResponse, nodeId: string): void {
+  function isCurrent(graph: RepositoryGraphViewResponse, updatedAt: number): boolean {
     const current = queryClient.getQueryState(options.queryKey);
-    if (
-      current?.status !== 'success' ||
-      current.fetchStatus !== 'idle' ||
-      current.data !== graph ||
-      !canDrillGraphNode(state, graph, nodeId)
-    )
-      return;
+    return (
+      current?.status === 'success' &&
+      current.fetchStatus === 'idle' &&
+      current.data === graph &&
+      current.dataUpdatedAt === updatedAt
+    );
+  }
+  function drill(graph: RepositoryGraphViewResponse, nodeId: string): void {
+    if (!isCurrent(graph, query.dataUpdatedAt) || !canDrillGraphNode(state, graph, nodeId)) return;
     onNavigate({ type: 'drill', revision: state.revision, graph, nodeId });
   }
   return (
@@ -185,8 +257,10 @@ function GraphView({
         </div>
       ) : (
         <GraphSummary
+          key={JSON.stringify([client.origin, query.dataUpdatedAt])}
           graph={query.data}
           state={state}
+          isCurrent={() => isCurrent(query.data, query.dataUpdatedAt)}
           onDrill={(nodeId) => {
             drill(query.data, nodeId);
           }}
