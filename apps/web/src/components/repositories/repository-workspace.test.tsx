@@ -1,13 +1,20 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GraphZoomLevel, RepositoryGraphViewResponse } from '@archon/shared/browser';
+import type { GraphCanvasNavigation } from '@/lib/graph/graph-canvas';
 import type { ArchitectureGraph } from '@/lib/graph/graph-layout';
 import { RepositoryWorkspace } from '@/components/repositories/repository-workspace';
 import { ApiSessionProvider } from '@/providers/api-session-provider';
 import { QueryProvider } from '@/providers/query-provider';
 
 vi.mock('@/lib/graph/graph-canvas', () => ({
-  GraphCanvas: ({ model }: { readonly model: ArchitectureGraph }) => (
+  GraphCanvas: ({
+    model,
+    navigation,
+  }: {
+    readonly model: ArchitectureGraph;
+    readonly navigation?: GraphCanvasNavigation;
+  }) => (
     <section aria-label="Interactive dependency graph">
       <p>
         {model.nodes.length} nodes · {model.edges.length} directed aggregated edges
@@ -15,6 +22,16 @@ vi.mock('@/lib/graph/graph-canvas', () => ({
       {model.nodes.map((node) => (
         <span key={node.id} data-testid="canvas-node">
           {node.data.summary.qualifiedName}
+          {navigation?.nodeIds.has(node.id) && (
+            <button
+              type="button"
+              onClick={() => {
+                navigation.onExplore(node.id);
+              }}
+            >
+              Explore {node.data.summary.filePath} on graph
+            </button>
+          )}
         </span>
       ))}
       {model.edges.map((edge) => (
@@ -264,5 +281,84 @@ describe('apps/web functional repository workspace', () => {
     expect(screen.getByTestId('canvas-edge')).toHaveTextContent(`${NODE}:${secondId}`);
     expect(screen.getByText(/Showing 2 of 2 nodes/)).toBeVisible();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('semantic workspace navigation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('drills through graph activation and restores visited views with the current import filter', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(graph()))
+      .mockResolvedValueOnce(response(graph('function', true, NODE)))
+      .mockResolvedValueOnce(response(graph('function', false, NODE)))
+      .mockResolvedValueOnce(response(graph('file', false)));
+    mount();
+    expect(screen.getByRole('button', { name: 'Back to previous view' })).toBeDisabled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Explore src/a.ts on graph' }));
+    expect(screen.getByRole('heading', { name: 'Graph navigation' })).toHaveFocus();
+    await screen.findByRole('heading', { name: 'sample/architecture' });
+    expect(screen.getByText('Scope: src/a.ts')).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: 'Explore src/a.ts on graph' }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Include imports' }));
+    await screen.findByRole('heading', { name: 'sample/architecture' });
+    fireEvent.click(screen.getByRole('button', { name: 'Back to previous view' }));
+    expect(await screen.findByRole('button', { name: 'Explore src/a.ts on graph' })).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Include imports' })).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Back to previous view' })).toBeDisabled();
+    expect(fetchSpy.mock.calls.map((call) => call[0])).toEqual([
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=file&includeImports=true`,
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=function&scopeNodeId=${NODE}&includeImports=true`,
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=function&scopeNodeId=${NODE}&includeImports=false`,
+      `http://localhost:4000/api/v1/repos/${REPO}/graph?level=file&includeImports=false`,
+    ]);
+  });
+
+  it('restores a specific historical visit and removes intervening visits', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(graph()))
+      .mockResolvedValueOnce(response(graph('folder')))
+      .mockResolvedValueOnce(response(graph('function', true, NODE)))
+      .mockResolvedValueOnce(response(graph()));
+    mount();
+    await screen.findByRole('button', { name: 'Explore src/a.ts on graph' });
+    fireEvent.click(screen.getByRole('button', { name: 'folder' }));
+    await screen.findByRole('button', { name: 'Explore src/a.ts on graph' });
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src/a.ts' }));
+    await screen.findByRole('heading', { name: 'sample/architecture' });
+    fireEvent.click(screen.getByRole('button', { name: 'Return to visit 1: All files' }));
+    expect(await screen.findByRole('button', { name: 'Explore src/a.ts on graph' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Back to previous view' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /Return to visit/ })).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('removes both activation paths during refresh and after an unavailable graph response', async () => {
+    let settle: (value: Response) => void = () => {
+      throw new Error('Deferred response not initialized.');
+    };
+    const pending = new Promise<Response>((resolve) => {
+      settle = resolve;
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(graph()))
+      .mockReturnValueOnce(pending);
+    mount();
+    await screen.findByRole('button', { name: 'Explore src/a.ts on graph' });
+    expect(screen.getByRole('button', { name: 'Explore src/a.ts' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
+    await screen.findByText(/Checking current graph availability/);
+    expect(screen.queryByRole('button', { name: /^Explore/ })).not.toBeInTheDocument();
+    settle(response({ error: { code: 'REPO_EXPIRED', message: 'RAW_SECRET' } }, 410));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/expired/i);
+    expect(screen.queryByRole('button', { name: /^Explore/ })).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

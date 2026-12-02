@@ -12,7 +12,7 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import type { GraphNodeSummary, GraphAggregatedEdge } from '@archon/shared/browser';
-import type { ReactElement } from 'react';
+import { createContext, use, type ReactElement } from 'react';
 import {
   GRAPH_NODE_HEIGHT,
   type ArchitectureGraph,
@@ -21,11 +21,20 @@ import {
 } from './graph-layout';
 import '@xyflow/react/style.css';
 
+export interface GraphCanvasNavigation {
+  readonly nodeIds: ReadonlySet<string>;
+  readonly onExplore: (nodeId: string) => void;
+}
+
+const GraphNavigationContext = createContext<GraphCanvasNavigation | null>(null);
+
 /** Keep the complete authoritative name available even when the fixed-size card truncates it. */
 export function ArchitectureNodeCard({
   summary,
+  onExplore,
 }: {
   readonly summary: GraphNodeSummary;
+  readonly onExplore?: (() => void) | undefined;
 }): ReactElement {
   return (
     <div
@@ -39,7 +48,29 @@ export function ArchitectureNodeCard({
           <span className="rounded bg-violet-100 px-1 text-violet-900">File hub</span>
         )}
       </div>
-      <div className="truncate text-sm font-semibold">{summary.name}</div>
+      {onExplore !== undefined && (summary.nodeType === 'folder' || summary.nodeType === 'file') ? (
+        <button
+          type="button"
+          className="nodrag nopan w-full truncate rounded text-left text-sm font-semibold text-blue-800 underline decoration-blue-400 underline-offset-2 focus-visible:outline-2 focus-visible:outline-blue-800"
+          style={{ pointerEvents: 'auto' }}
+          aria-label={`Explore ${summary.filePath} on graph`}
+          title={summary.qualifiedName}
+          onClick={(event) => {
+            event.stopPropagation();
+            onExplore();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+          }}
+          onKeyUp={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+          }}
+        >
+          Explore {summary.name}
+        </button>
+      ) : (
+        <div className="truncate text-sm font-semibold">{summary.name}</div>
+      )}
       <div className="truncate text-xs text-slate-600" title={summary.filePath}>
         {summary.filePath}
       </div>
@@ -48,10 +79,16 @@ export function ArchitectureNodeCard({
 }
 
 function ArchitectureNodeView({ data }: NodeProps<ArchitectureNode>): ReactElement {
+  const navigation = use(GraphNavigationContext);
+  const onExplore = navigation?.nodeIds.has(data.summary.id)
+    ? () => {
+        navigation.onExplore(data.summary.id);
+      }
+    : undefined;
   return (
     <>
       <Handle type="target" position={Position.Left} isConnectable={false} />
-      <ArchitectureNodeCard summary={data.summary} />
+      <ArchitectureNodeCard summary={data.summary} onExplore={onExplore} />
       <Handle type="source" position={Position.Right} isConnectable={false} />
     </>
   );
@@ -114,7 +151,13 @@ const edgeTypes = { 'archon-dependency': ArchitectureDependency };
 const fitOptions = { padding: '15%' as const, duration: 0 };
 
 /** Read-only renderer; its parent owns authoritative query lifecycle and projection changes. */
-export function GraphCanvas({ model }: { readonly model: ArchitectureGraph }): ReactElement {
+export function GraphCanvas({
+  model,
+  navigation,
+}: {
+  readonly model: ArchitectureGraph;
+  readonly navigation?: GraphCanvasNavigation;
+}): ReactElement {
   if (model.nodes.length === 0) return <p role="status">No nodes to display in this graph view.</p>;
   return (
     <section aria-label="Interactive dependency graph" className="min-w-0 space-y-3">
@@ -123,6 +166,12 @@ export function GraphCanvas({ model }: { readonly model: ArchitectureGraph }): R
         {model.nodes.length} nodes · {model.edges.length} directed aggregated edges. Pan or use the
         zoom and fit controls to explore.
       </p>
+      {navigation !== undefined && navigation.nodeIds.size > 0 && (
+        <p className="text-sm text-slate-600">
+          Use an Explore button on a folder or file to open its next semantic view. Viewport zoom
+          does not change the graph scope.
+        </p>
+      )}
       {model.layoutMode === 'grid-budget' && (
         <p role="status" className="text-sm">
           Grid layout used for this larger graph. All nodes and edges are retained.
@@ -161,39 +210,43 @@ export function GraphCanvas({ model }: { readonly model: ArchitectureGraph }): R
         </li>
       </ul>
       <div className="h-[520px] w-full min-w-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-50 sm:h-[620px]">
-        <ReactFlow<ArchitectureNode, ArchitectureEdge>
-          nodes={model.nodes}
-          edges={model.edges}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          fitView
-          fitViewOptions={fitOptions}
-          minZoom={0.005}
-          maxZoom={2}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          edgesReconnectable={false}
-          elementsSelectable={false}
-          deleteKeyCode={null}
-          selectionKeyCode={null}
-          multiSelectionKeyCode={null}
-          connectOnClick={false}
-          nodesFocusable
-          edgesFocusable
-          panOnDrag
-          zoomOnScroll={false}
-          zoomOnDoubleClick={false}
-          preventScrolling={false}
-          forceColorMode="light"
-          aria-label="Repository architecture map"
-        >
-          <Background gap={24} />
-          <Controls
-            showInteractive={false}
+        <GraphNavigationContext value={navigation ?? null}>
+          <ReactFlow<ArchitectureNode, ArchitectureEdge>
+            nodes={model.nodes}
+            edges={model.edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            fitView
             fitViewOptions={fitOptions}
-            aria-label="Graph viewport controls"
-          />
-        </ReactFlow>
+            minZoom={0.005}
+            maxZoom={2}
+            noDragClassName="nodrag"
+            noPanClassName="nopan"
+            nodesDraggable={false}
+            nodesConnectable={false}
+            edgesReconnectable={false}
+            elementsSelectable={false}
+            deleteKeyCode={null}
+            selectionKeyCode={null}
+            multiSelectionKeyCode={null}
+            connectOnClick={false}
+            nodesFocusable
+            edgesFocusable
+            panOnDrag
+            zoomOnScroll={false}
+            zoomOnDoubleClick={false}
+            preventScrolling={false}
+            forceColorMode="light"
+            aria-label="Repository architecture map"
+          >
+            <Background gap={24} />
+            <Controls
+              showInteractive={false}
+              fitViewOptions={fitOptions}
+              aria-label="Graph viewport controls"
+            />
+          </ReactFlow>
+        </GraphNavigationContext>
       </div>
     </section>
   );

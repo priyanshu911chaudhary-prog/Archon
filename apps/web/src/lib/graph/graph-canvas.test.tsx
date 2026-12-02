@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { Position, ReactFlow } from '@xyflow/react';
 import type * as ReactFlowModule from '@xyflow/react';
@@ -9,7 +9,7 @@ import {
   architectureEdgePath,
   dependencyAppearance,
 } from './graph-canvas';
-import type { ArchitectureGraph } from './graph-layout';
+import type { ArchitectureGraph, ArchitectureNode } from './graph-layout';
 
 vi.mock('@xyflow/react', async (importOriginal) => {
   const actual = await importOriginal<typeof ReactFlowModule>();
@@ -17,6 +17,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     ...actual,
     ReactFlow: vi.fn(() => <div data-testid="flow-renderer" />),
     Background: () => null,
+    Handle: () => null,
     Controls: () => null,
   };
 });
@@ -170,5 +171,160 @@ describe('read-only architecture graph canvas', () => {
     expect(forward).not.toMatch(/NaN|Infinity/);
     expect(reverse).toBe('M 576 44 Q 600 44 600 20 L 600 -24 L -24 -24 L -24 20 Q -24 44 0 44');
     expect(reverse).not.toBe(forward);
+  });
+});
+
+const folderSummary: GraphNodeSummary = {
+  ...summary,
+  id: '00000000-0000-4000-8000-000000000002',
+  nodeType: 'folder',
+  name: 'src',
+  qualifiedName: 'src',
+  filePath: 'src',
+  dependentFileCount: null,
+  isFileRollupHub: null,
+};
+const functionSummary: GraphNodeSummary = {
+  ...summary,
+  id: '00000000-0000-4000-8000-000000000003',
+  nodeType: 'function',
+  name: 'run',
+  qualifiedName: 'src/index.ts::run',
+  startLine: 1,
+  endLine: 3,
+  dependentFileCount: null,
+  isFileRollupHub: null,
+};
+
+function renderNodeViewsOnce(): void {
+  vi.mocked(ReactFlow).mockImplementationOnce(({ nodes, nodeTypes }) => {
+    const View = nodeTypes?.['archon-node'];
+    if (View === undefined) throw new Error('Missing architecture node view.');
+    return (
+      <div data-testid="flow-renderer">
+        {nodes?.map((node) => (
+          <View
+            key={node.id}
+            id={node.id}
+            data={node.data}
+            type="archon-node"
+            dragging={false}
+            zIndex={0}
+            selectable={false}
+            deletable={false}
+            selected={false}
+            draggable={false}
+            isConnectable={false}
+            positionAbsoluteX={node.position.x}
+            positionAbsoluteY={node.position.y}
+          />
+        ))}
+      </div>
+    );
+  });
+}
+
+function explorableModel(): ArchitectureGraph {
+  const nodes = [summary, folderSummary, functionSummary].map((item, index): ArchitectureNode => ({
+    id: item.id,
+    type: 'archon-node',
+    data: { summary: item },
+    position: { x: index * 336, y: 0 },
+    width: 240,
+    height: 88,
+  }));
+  return { nodes, edges: [], layoutMode: 'dagre' };
+}
+
+describe('explicit graph semantic activation', () => {
+  it('exposes no semantic actions unless navigation is supplied', () => {
+    renderNodeViewsOnce();
+    render(<GraphCanvas model={explorableModel()} />);
+    expect(screen.getByText('index.ts')).toBeTruthy();
+    expect(screen.getAllByText('src')).toHaveLength(2);
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+  it('forwards exact allowed folder and file node identities without mutating the model', () => {
+    const graph = explorableModel();
+    const snapshot = structuredClone(graph);
+    const onExplore = vi.fn();
+    renderNodeViewsOnce();
+    render(
+      <GraphCanvas
+        model={graph}
+        navigation={{ nodeIds: new Set([summary.id, folderSummary.id]), onExplore }}
+      />,
+    );
+    expect(screen.getAllByRole('button')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src on graph' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src/index.ts on graph' }));
+    expect(onExplore.mock.calls).toEqual([[folderSummary.id], [summary.id]]);
+    expect(graph).toEqual(snapshot);
+    const props = vi.mocked(ReactFlow).mock.lastCall?.[0];
+    expect(props?.nodes).toBe(graph.nodes);
+    expect(props?.edges).toBe(graph.edges);
+    expect(props).toMatchObject({
+      elementsSelectable: false,
+      nodesDraggable: false,
+      nodesConnectable: false,
+      deleteKeyCode: null,
+      zoomOnDoubleClick: false,
+    });
+  });
+  it('does not expose callable nodes even when explicitly listed as targets', () => {
+    const onExplore = vi.fn();
+    renderNodeViewsOnce();
+    render(
+      <GraphCanvas
+        model={explorableModel()}
+        navigation={{ nodeIds: new Set([functionSummary.id]), onExplore }}
+      />,
+    );
+    expect(screen.getByText('run')).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(onExplore).not.toHaveBeenCalled();
+  });
+  it('replaces permitted activation controls when the allowed targets change', () => {
+    const graph = explorableModel();
+    const previous = vi.fn();
+    const current = vi.fn();
+    renderNodeViewsOnce();
+    const { rerender } = render(
+      <GraphCanvas
+        model={graph}
+        navigation={{ nodeIds: new Set([summary.id]), onExplore: previous }}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Explore src/index.ts on graph' })).toBeTruthy();
+    renderNodeViewsOnce();
+    rerender(
+      <GraphCanvas
+        model={graph}
+        navigation={{ nodeIds: new Set([folderSummary.id]), onExplore: current }}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Explore src/index.ts on graph' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Explore src on graph' }));
+    expect(previous).not.toHaveBeenCalled();
+    expect(current.mock.calls).toEqual([[folderSummary.id]]);
+  });
+  it('uses a native focusable button and isolates activation from ancestor click handling', () => {
+    const onExplore = vi.fn();
+    const ancestorClick = vi.fn();
+    render(
+      <div onClick={ancestorClick}>
+        <ArchitectureNodeCard summary={summary} onExplore={onExplore} />
+      </div>,
+    );
+    const button = screen.getByRole('button', { name: 'Explore src/index.ts on graph' });
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.getAttribute('type')).toBe('button');
+    expect(button.classList.contains('nodrag')).toBe(true);
+    expect(button.classList.contains('nopan')).toBe(true);
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    expect(onExplore).toHaveBeenCalledTimes(1);
+    expect(ancestorClick).not.toHaveBeenCalled();
   });
 });

@@ -1514,4 +1514,134 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);
   });
+  test('explores folder and file scopes by graph controls and restores visited views', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const first = initial.nodes[0];
+    if (first === undefined) throw new Error('Missing file fixture.');
+    const folder = {
+      ...first,
+      id: '44444444-4444-4444-8444-4444444444dd',
+      nodeType: 'folder' as const,
+      name: 'src',
+      qualifiedName: 'folder:src',
+      filePath: 'src',
+      startLine: null,
+      endLine: null,
+      dependentFileCount: null,
+      isFileRollupHub: null,
+    };
+    const file = { ...first, parentNodeId: folder.id };
+    const callable = {
+      ...file,
+      id: '55555555-5555-4555-8555-5555555555ee',
+      nodeType: 'function' as const,
+      name: 'run',
+      qualifiedName: 'function:src/a.ts:run',
+      parentNodeId: file.id,
+      dependentFileCount: null,
+      isFileRollupHub: null,
+    };
+    const fixture = (
+      level: RepositoryGraphViewResponse['view']['level'],
+      nodes: RepositoryGraphViewResponse['nodes'],
+      includeImports: boolean,
+      scopeNodeId: string | null = null,
+      scopeFilePath: string | null = null,
+    ): RepositoryGraphViewResponse =>
+      repositoryGraphViewResponseSchema.parse({
+        ...initial,
+        view: { ...initial.view, level, scopeNodeId, scopeFilePath, includeImports },
+        nodes,
+        counts: { returnedNodes: nodes.length, returnedEdges: 0 },
+      });
+    const folderPath = `${graphPath}?level=folder&includeImports=true`;
+    const scopedFilePath = `${graphPath}?level=file&scopeNodeId=${folder.id}&includeImports=true`;
+    const functionPath = `${graphPath}?level=function&scopeNodeId=${file.id}&includeImports=true`;
+    const filteredFunctionPath = `${graphPath}?level=function&scopeNodeId=${file.id}&includeImports=false`;
+    const filteredFilePath = `${graphPath}?level=file&scopeNodeId=${folder.id}&includeImports=false`;
+    const unscopedFilteredPath = `${graphPath}?level=file&includeImports=false`;
+    const responses = new Map<string, RepositoryGraphViewResponse>([
+      [defaultGraphPath, fixture('file', [file], true)],
+      [folderPath, fixture('folder', [folder], true)],
+      [scopedFilePath, fixture('file', [file], true, folder.id)],
+      [functionPath, fixture('function', [file, callable], true, file.id, file.filePath)],
+      [filteredFunctionPath, fixture('function', [file, callable], false, file.id, file.filePath)],
+      [filteredFilePath, fixture('file', [file], false, folder.id)],
+      [unscopedFilteredPath, fixture('file', [file], false)],
+    ]);
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [...responses.keys()],
+        respond: (request) => {
+          const url = new URL(request.url());
+          const key = url.pathname + url.search;
+          requests.push(key);
+          const body = responses.get(key);
+          if (body === undefined) throw new Error('Unexpected navigation request.');
+          return JSON.stringify(body);
+        },
+      },
+    });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const canvas = page.getByRole('region', { name: 'Interactive dependency graph' });
+    const heading = page.getByRole('heading', { name: 'Graph navigation' });
+    const back = page.getByRole('button', { name: 'Back to previous view' });
+    const fileExplore = canvas.getByRole('button', {
+      name: 'Explore src/a.ts on graph',
+      exact: true,
+    });
+    await expect(fileExplore).toBeVisible();
+    await expect(back).toBeDisabled();
+    await page.getByRole('button', { name: 'folder', exact: true }).click();
+    const folderExplore = canvas.getByRole('button', { name: 'Explore src on graph', exact: true });
+    await expect(folderExplore).toBeVisible();
+    await folderExplore.focus();
+    await expect(folderExplore).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(heading).toBeFocused();
+    await expect(page.getByText('Scope: src', { exact: true })).toBeVisible();
+    await expect(fileExplore).toBeVisible();
+    await fileExplore.click();
+    await expect(heading).toBeFocused();
+    await expect(page.getByText('Scope: src/a.ts', { exact: true })).toBeVisible();
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    await expect(canvas.getByRole('button', { name: /^Explore / })).toHaveCount(0);
+    await page.getByRole('checkbox', { name: 'Include imports' }).uncheck();
+    await expect
+      .poll(() => requests)
+      .toEqual([defaultGraphPath, folderPath, scopedFilePath, functionPath, filteredFunctionPath]);
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    await back.click();
+    await expect(page.getByText('Scope: src', { exact: true })).toBeVisible();
+    await expect(fileExplore).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Include imports' })).not.toBeChecked();
+    await page.getByRole('button', { name: 'Return to visit 1: All files', exact: true }).click();
+    await expect(fileExplore).toBeVisible();
+    await expect(back).toBeDisabled();
+    await expect(page.getByRole('button', { name: /^Return to visit/ })).toHaveCount(0);
+    await expect(page.getByText('Scope: src', { exact: true })).toHaveCount(0);
+    expect(requests).toEqual([
+      defaultGraphPath,
+      folderPath,
+      scopedFilePath,
+      functionPath,
+      filteredFunctionPath,
+      filteredFilePath,
+      unscopedFilteredPath,
+    ]);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
 });

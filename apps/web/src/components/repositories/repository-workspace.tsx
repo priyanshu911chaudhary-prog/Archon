@@ -1,44 +1,59 @@
 'use client';
 
-import { useQuery } from '@tanstack/react-query';
-import {
-  GRAPH_ZOOM_LEVELS,
-  type GraphZoomLevel,
-  type GraphNodeSummary,
-  type RepositoryGraphViewResponse,
-} from '@archon/shared/browser';
-import { useMemo, useState, type ReactElement } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { GRAPH_ZOOM_LEVELS, type RepositoryGraphViewResponse } from '@archon/shared/browser';
+import { useMemo, useReducer, useRef, type ReactElement } from 'react';
 import { ApiClientError } from '@/lib/api/client';
 import { repositoryGraphQuery } from '@/lib/api/graph-queries';
 import { GraphCanvas } from '@/lib/graph/graph-canvas';
 import { buildArchitectureGraph } from '@/lib/graph/graph-layout';
+import {
+  canDrillGraphNode,
+  createGraphNavigation,
+  navigationGraphOptions,
+  navigationViewKey,
+  reduceGraphNavigation,
+  type GraphLocation,
+  type GraphNavigationAction,
+  type GraphNavigationState,
+} from '@/lib/graph/graph-navigation';
 import { useApiSession } from '@/providers/api-session-provider';
 
 const PREVIEW_LIMIT = 100;
 const buttonClass =
   'rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900';
 
-interface WorkspaceScope {
-  readonly id: string;
-  readonly label: string;
-}
-
 function ConfirmedGraphCanvas({
   graph,
+  nodeIds,
+  onDrill,
 }: {
   readonly graph: RepositoryGraphViewResponse;
+  readonly nodeIds: ReadonlySet<string>;
+  readonly onDrill: (nodeId: string) => void;
 }): ReactElement {
   const model = useMemo(() => buildArchitectureGraph(graph), [graph]);
-  return <GraphCanvas model={model} />;
+  return <GraphCanvas model={model} navigation={{ nodeIds, onExplore: onDrill }} />;
 }
 
 function GraphSummary({
   graph,
+  state,
   onDrill,
 }: {
   readonly graph: RepositoryGraphViewResponse;
-  readonly onDrill: (node: GraphNodeSummary) => void;
+  readonly state: GraphNavigationState;
+  readonly onDrill: (nodeId: string) => void;
 }): ReactElement {
+  const nodeIds = useMemo(
+    () =>
+      new Set(
+        graph.nodes
+          .filter((node) => canDrillGraphNode(state, graph, node.id))
+          .map((node) => node.id),
+      ),
+    [graph, state],
+  );
   return (
     <div className="space-y-4">
       <h2 className="text-xl font-semibold break-all">
@@ -80,7 +95,7 @@ function GraphSummary({
         <p>No nodes in this graph view. This does not establish that the repository is empty.</p>
       ) : (
         <>
-          <ConfirmedGraphCanvas graph={graph} />
+          <ConfirmedGraphCanvas graph={graph} nodeIds={nodeIds} onDrill={onDrill} />
           <section aria-label="Graph node preview" className="space-y-2">
             <h3 className="font-semibold">Graph node preview</h3>
             <p className="text-sm">
@@ -96,12 +111,12 @@ function GraphSummary({
                       ({node.nodeType}) · {node.filePath}
                     </span>
                   </span>
-                  {(node.nodeType === 'folder' || node.nodeType === 'file') && (
+                  {nodeIds.has(node.id) && (
                     <button
                       type="button"
                       className={buttonClass}
                       onClick={() => {
-                        onDrill(node);
+                        onDrill(node.id);
                       }}
                     >
                       Explore {node.filePath}
@@ -118,26 +133,27 @@ function GraphSummary({
 }
 
 function GraphView({
-  repoId,
-  level,
-  includeImports,
-  scope,
-  onDrill,
+  state,
+  onNavigate,
 }: {
-  readonly repoId: string;
-  readonly level: GraphZoomLevel;
-  readonly includeImports: boolean;
-  readonly scope: WorkspaceScope | null;
-  readonly onDrill: (node: GraphNodeSummary) => void;
+  readonly state: GraphNavigationState;
+  readonly onNavigate: (action: GraphNavigationAction) => void;
 }): ReactElement {
   const { client } = useApiSession();
-  const query = useQuery(
-    repositoryGraphQuery(client, repoId, {
-      level,
-      includeImports,
-      ...(scope === null ? {} : { scopeNodeId: scope.id }),
-    }),
-  );
+  const queryClient = useQueryClient();
+  const options = repositoryGraphQuery(client, state.repoId, navigationGraphOptions(state));
+  const query = useQuery(options);
+  function drill(graph: RepositoryGraphViewResponse, nodeId: string): void {
+    const current = queryClient.getQueryState(options.queryKey);
+    if (
+      current?.status !== 'success' ||
+      current.fetchStatus !== 'idle' ||
+      current.data !== graph ||
+      !canDrillGraphNode(state, graph, nodeId)
+    )
+      return;
+    onNavigate({ type: 'drill', revision: state.revision, graph, nodeId });
+  }
   return (
     <section
       aria-label="Repository graph results"
@@ -168,23 +184,93 @@ function GraphView({
           </p>
         </div>
       ) : (
-        <GraphSummary graph={query.data} onDrill={onDrill} />
+        <GraphSummary
+          graph={query.data}
+          state={state}
+          onDrill={(nodeId) => {
+            drill(query.data, nodeId);
+          }}
+        />
       )}
     </section>
   );
 }
 
-export function RepositoryWorkspace({ repoId }: { readonly repoId: string }): ReactElement {
-  const [level, setLevel] = useState<GraphZoomLevel>('file');
-  const [includeImports, setIncludeImports] = useState(true);
-  const [scope, setScope] = useState<WorkspaceScope | null>(null);
-  function drill(node: GraphNodeSummary): void {
-    if (node.nodeType !== 'folder' && node.nodeType !== 'file') return;
-    setScope({ id: node.id, label: node.filePath });
-    setLevel(node.nodeType === 'folder' ? 'file' : 'function');
+function locationLabel(location: GraphLocation): string {
+  return location.scope === null
+    ? `All ${location.level}s`
+    : `${location.level}: ${location.scope.label}`;
+}
+
+function NavigationWorkspace({ repoId }: { readonly repoId: string }): ReactElement {
+  const [state, dispatch] = useReducer(reduceGraphNavigation, repoId, createGraphNavigation);
+  const navigationHeadingRef = useRef<HTMLHeadingElement>(null);
+  const { level, scope } = state.location;
+  function navigate(action: GraphNavigationAction): void {
+    dispatch(action);
+    if (
+      action.type === 'drill' ||
+      action.type === 'back' ||
+      action.type === 'history' ||
+      action.type === 'clear-scope'
+    )
+      navigationHeadingRef.current?.focus();
   }
   return (
     <div className="space-y-4">
+      <nav
+        aria-label="Graph navigation history"
+        className="space-y-2 rounded-xl border border-slate-200 bg-white p-4"
+      >
+        <h2
+          ref={navigationHeadingRef}
+          tabIndex={-1}
+          className="font-semibold focus-visible:outline-2 focus-visible:outline-offset-2"
+        >
+          Graph navigation
+        </h2>
+        <p className="text-sm text-slate-600">Visited graph views, not repository ancestry.</p>
+        <button
+          type="button"
+          className={buttonClass}
+          disabled={state.history.length === 0}
+          onClick={() => {
+            navigate({ type: 'back' });
+          }}
+        >
+          Back to previous view
+        </button>
+        <ol className="flex flex-wrap items-center gap-2 text-sm">
+          {state.history.map((location, index) => {
+            const occurrence = state.history
+              .slice(0, index)
+              .filter(
+                (previous) =>
+                  previous.level === location.level && previous.scope?.id === location.scope?.id,
+              ).length;
+            return (
+              <li
+                key={JSON.stringify([location.level, location.scope?.id ?? null, occurrence])}
+                className="min-w-0"
+              >
+                <button
+                  type="button"
+                  className={`${buttonClass} break-all`}
+                  aria-label={`Return to visit ${index + 1}: ${locationLabel(location)}`}
+                  onClick={() => {
+                    navigate({ type: 'history', index });
+                  }}
+                >
+                  {locationLabel(location)}
+                </button>
+              </li>
+            );
+          })}
+          <li aria-current="location" className="break-all font-semibold">
+            {locationLabel(state.location)}
+          </li>
+        </ol>
+      </nav>
       <fieldset className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-4">
         <legend className="font-semibold">Graph view</legend>
         {GRAPH_ZOOM_LEVELS.map((value) => (
@@ -194,8 +280,7 @@ export function RepositoryWorkspace({ repoId }: { readonly repoId: string }): Re
             aria-pressed={level === value}
             className={buttonClass}
             onClick={() => {
-              setLevel(value);
-              setScope(null);
+              navigate({ type: 'projection', level: value });
             }}
           >
             {value}
@@ -204,9 +289,9 @@ export function RepositoryWorkspace({ repoId }: { readonly repoId: string }): Re
         <label className="flex items-center gap-2">
           <input
             type="checkbox"
-            checked={includeImports}
+            checked={state.includeImports}
             onChange={(event) => {
-              setIncludeImports(event.currentTarget.checked);
+              navigate({ type: 'imports', value: event.currentTarget.checked });
             }}
           />{' '}
           Include imports
@@ -218,7 +303,7 @@ export function RepositoryWorkspace({ repoId }: { readonly repoId: string }): Re
               type="button"
               className={buttonClass}
               onClick={() => {
-                setScope(null);
+                navigate({ type: 'clear-scope' });
               }}
             >
               Clear scope
@@ -227,13 +312,14 @@ export function RepositoryWorkspace({ repoId }: { readonly repoId: string }): Re
         )}
       </fieldset>
       <GraphView
-        key={JSON.stringify([repoId, level, includeImports, scope?.id ?? null])}
-        repoId={repoId}
-        level={level}
-        includeImports={includeImports}
-        scope={scope}
-        onDrill={drill}
+        key={`${navigationViewKey(state)}:${state.revision}`}
+        state={state}
+        onNavigate={navigate}
       />
     </div>
   );
+}
+
+export function RepositoryWorkspace({ repoId }: { readonly repoId: string }): ReactElement {
+  return <NavigationWorkspace key={repoId} repoId={repoId} />;
 }
