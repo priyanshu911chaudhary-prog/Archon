@@ -2,14 +2,24 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GRAPH_ZOOM_LEVELS, type RepositoryGraphViewResponse } from '@archon/shared/browser';
-import { useMemo, useReducer, useRef, useState, type ReactElement } from 'react';
+import {
+  useCallback,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type ReactElement,
+  type RefObject,
+} from 'react';
 import { ApiClientError } from '@/lib/api/client';
+import { graphRecoveryGuidance } from '@/lib/api/graph-recovery';
 import { repositoryGraphQuery } from '@/lib/api/graph-queries';
 import { GraphCanvas } from '@/lib/graph/graph-canvas';
 import { buildArchitectureGraph, type LayoutDirection } from '@/lib/graph/graph-layout';
 import {
   canDrillGraphNode,
   createGraphNavigation,
+  deriveDrillableNodeIds,
   navigationGraphOptions,
   navigationViewKey,
   reduceGraphNavigation,
@@ -38,6 +48,7 @@ function ConfirmedGraphCanvas({
 }): ReactElement {
   const [direction, setDirection] = useState<LayoutDirection>('LR');
   const model = useMemo(() => buildArchitectureGraph(graph, direction), [graph, direction]);
+  const navigation = useMemo(() => ({ nodeIds, onExplore: onDrill }), [nodeIds, onDrill]);
   return (
     <>
       <fieldset className="flex flex-wrap items-center gap-2">
@@ -63,12 +74,134 @@ function ConfirmedGraphCanvas({
           Top to bottom
         </button>
       </fieldset>
-      <GraphCanvas
-        model={model}
-        navigation={{ nodeIds, onExplore: onDrill }}
-        selection={selection}
-      />
+      <GraphCanvas model={model} navigation={navigation} selection={selection} />
     </>
+  );
+}
+
+function GraphNodePreview({
+  graph,
+  nodeIds,
+  selectedNodeId,
+  onSelect,
+  onDrill,
+  searchRef,
+}: {
+  readonly graph: RepositoryGraphViewResponse;
+  readonly nodeIds: ReadonlySet<string>;
+  readonly selectedNodeId: string | null;
+  readonly onSelect: (nodeId: string) => void;
+  readonly onDrill: (nodeId: string) => void;
+  readonly searchRef: RefObject<HTMLInputElement | null>;
+}): ReactElement {
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const query = search.trim().toLowerCase();
+  const matches = useMemo(() => {
+    if (query === '') return graph.nodes;
+    return graph.nodes.filter((node) =>
+      [node.name, node.filePath, node.qualifiedName, node.nodeType].some((value) =>
+        value.toLowerCase().includes(query),
+      ),
+    );
+  }, [graph.nodes, query]);
+  const pageCount = Math.max(1, Math.ceil(matches.length / PREVIEW_LIMIT));
+  const currentPage = Math.min(page, pageCount - 1);
+  const first = currentPage * PREVIEW_LIMIT;
+  const visible = matches.slice(first, first + PREVIEW_LIMIT);
+  return (
+    <section aria-label="Graph node preview" className="min-w-0 space-y-3">
+      <h3 className="font-semibold">Graph node preview</h3>
+      <label className="block space-y-1 text-sm font-medium">
+        <span>Search graph nodes</span>
+        <input
+          ref={searchRef}
+          type="search"
+          value={search}
+          className="block w-full min-w-0 rounded-md border border-slate-400 px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2"
+          placeholder="Name, path, qualified name or type"
+          onChange={(event) => {
+            setSearch(event.currentTarget.value);
+            setPage(0);
+          }}
+        />
+      </label>
+      <p className="text-sm text-slate-600">
+        Search and page through the confirmed graph locally. The canvas and selection are unchanged.
+      </p>
+      <p aria-live="polite" aria-atomic="true" className="text-sm">
+        Showing {visible.length} of {matches.length} nodes
+        {query === ''
+          ? ' in the complete API view.'
+          : ` matching the search (${String(graph.nodes.length)} total in the complete API view).`}{' '}
+        Select a node to inspect its metadata, or explore a folder or file scope.
+      </p>
+      {matches.length === 0 ? (
+        <p>No graph nodes match your search.</p>
+      ) : (
+        <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
+          {visible.map((node) => (
+            <li key={node.id} className="flex flex-wrap items-center justify-between gap-2 p-3">
+              <span className="min-w-0 flex-1 break-all">
+                {node.name}{' '}
+                <span className="text-sm text-slate-600">
+                  ({node.nodeType}) · {node.filePath}
+                </span>
+              </span>
+              <button
+                type="button"
+                className={buttonClass}
+                aria-label={`Select ${node.qualifiedName} from preview`}
+                aria-pressed={selectedNodeId === node.id}
+                onClick={() => {
+                  onSelect(node.id);
+                }}
+              >
+                Select
+              </button>
+              {nodeIds.has(node.id) && (
+                <button
+                  type="button"
+                  className={`${buttonClass} max-w-full break-all`}
+                  onClick={() => {
+                    onDrill(node.id);
+                  }}
+                >
+                  Explore {node.filePath}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {pageCount > 1 && (
+        <nav aria-label="Graph node preview pages" className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={buttonClass}
+            disabled={currentPage === 0}
+            onClick={() => {
+              setPage(currentPage - 1);
+            }}
+          >
+            Previous nodes page
+          </button>
+          <span aria-live="polite" aria-atomic="true">
+            Page {currentPage + 1} of {pageCount}
+          </span>
+          <button
+            type="button"
+            className={buttonClass}
+            disabled={currentPage + 1 === pageCount}
+            onClick={() => {
+              setPage(currentPage + 1);
+            }}
+          >
+            Next nodes page
+          </button>
+        </nav>
+      )}
+    </section>
   );
 }
 
@@ -83,23 +216,20 @@ function GraphSummary({
   readonly onDrill: (nodeId: string) => void;
   readonly isCurrent: () => boolean;
 }): ReactElement {
+  const searchRef = useRef<HTMLInputElement>(null);
   const [requestedNodeId, setRequestedNodeId] = useState<string | null>(null);
   const visibleIds = useMemo(() => new Set(graph.nodes.map((node) => node.id)), [graph]);
   const selectedNodeId =
     requestedNodeId !== null && visibleIds.has(requestedNodeId) ? requestedNodeId : null;
-  function select(nodeId: string | null): void {
-    if (!isCurrent() || (nodeId !== null && !visibleIds.has(nodeId))) return;
-    setRequestedNodeId(nodeId);
-  }
-  const nodeIds = useMemo(
-    () =>
-      new Set(
-        graph.nodes
-          .filter((node) => canDrillGraphNode(state, graph, node.id))
-          .map((node) => node.id),
-      ),
-    [graph, state],
+  const select = useCallback(
+    (nodeId: string | null): void => {
+      if (!isCurrent() || (nodeId !== null && !visibleIds.has(nodeId))) return;
+      setRequestedNodeId(nodeId);
+    },
+    [isCurrent, visibleIds],
   );
+  const selection = useMemo(() => ({ selectedNodeId, onSelect: select }), [selectedNodeId, select]);
+  const nodeIds = useMemo(() => deriveDrillableNodeIds(state, graph), [graph, state]);
   return (
     <div className="space-y-4">
       <h2 className="text-xl font-semibold break-all">
@@ -141,11 +271,20 @@ function GraphSummary({
         <p>No nodes in this graph view. This does not establish that the repository is empty.</p>
       ) : (
         <>
+          <button
+            type="button"
+            className={buttonClass}
+            onClick={() => {
+              searchRef.current?.focus();
+            }}
+          >
+            Browse nodes without using the canvas
+          </button>
           <ConfirmedGraphCanvas
             graph={graph}
             nodeIds={nodeIds}
             onDrill={onDrill}
-            selection={{ selectedNodeId, onSelect: select }}
+            selection={selection}
           />
           {selectedNodeId !== null && (
             <NodeInspector
@@ -154,48 +293,14 @@ function GraphSummary({
               hubThreshold={graph.view.hubThreshold}
             />
           )}
-          <section aria-label="Graph node preview" className="space-y-2">
-            <h3 className="font-semibold">Graph node preview</h3>
-            <p className="text-sm">
-              Showing {Math.min(PREVIEW_LIMIT, graph.nodes.length)} of {graph.nodes.length} nodes in
-              the complete API view. Select a node to inspect its metadata, or explore a folder or
-              file scope.
-            </p>
-            <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
-              {graph.nodes.slice(0, PREVIEW_LIMIT).map((node) => (
-                <li key={node.id} className="flex flex-wrap items-center justify-between gap-2 p-3">
-                  <span className="min-w-0 break-all">
-                    {node.name}{' '}
-                    <span className="text-sm text-slate-600">
-                      ({node.nodeType}) · {node.filePath}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className={buttonClass}
-                    aria-label={`Select ${node.qualifiedName} from preview`}
-                    aria-pressed={selectedNodeId === node.id}
-                    onClick={() => {
-                      select(node.id);
-                    }}
-                  >
-                    Select
-                  </button>
-                  {nodeIds.has(node.id) && (
-                    <button
-                      type="button"
-                      className={buttonClass}
-                      onClick={() => {
-                        onDrill(node.id);
-                      }}
-                    >
-                      Explore {node.filePath}
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </section>
+          <GraphNodePreview
+            graph={graph}
+            nodeIds={nodeIds}
+            selectedNodeId={selectedNodeId}
+            onSelect={select}
+            onDrill={onDrill}
+            searchRef={searchRef}
+          />
         </>
       )}
     </div>
@@ -251,9 +356,9 @@ function GraphView({
               : 'Unable to verify the repository graph.'}
           </p>
           <p>
-            Current graph availability could not be confirmed. Choose a narrower view or refresh
-            when appropriate. No repository submission was made.
+            Current graph availability could not be confirmed. No repository submission was made.
           </p>
+          <p>{graphRecoveryGuidance(query.error, 'graph')}</p>
         </div>
       ) : (
         <GraphSummary

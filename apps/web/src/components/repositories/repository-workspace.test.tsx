@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   GraphZoomLevel,
@@ -707,5 +707,141 @@ describe('confirmed workspace selection lifecycle', () => {
       `http://localhost:4000/api/v1/repos/${OTHER_REPO}/graph?level=file&includeImports=true`,
       detailUrl(NODE, OTHER_REPO),
     ]);
+  });
+});
+
+function manyNodes(): RepositoryGraphViewResponse {
+  const first = graph();
+  const node = first.nodes[0];
+  if (node === undefined) throw new Error('Missing fixture node.');
+  const nodes = [
+    node,
+    ...Array.from({ length: 104 }, (_, index) => {
+      const name = `item-${String(index + 1).padStart(3, '0')}.ts`;
+      return {
+        ...node,
+        id: `55555555-5555-4555-8555-${String(index + 1).padStart(12, '0')}`,
+        name,
+        filePath: `src/${name}`,
+        qualifiedName: `file:src/${name}`,
+      };
+    }),
+  ];
+  return {
+    ...first,
+    repository: { ...first.repository, fileCount: nodes.length },
+    counts: { returnedNodes: nodes.length, returnedEdges: 0 },
+    nodes,
+  };
+}
+
+describe('accessible local graph node browsing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  it('focuses the local node search without making another request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(graph()));
+    mount();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Browse nodes without using the canvas' }),
+    );
+    expect(screen.getByRole('searchbox', { name: 'Search graph nodes' })).toHaveFocus();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+  it('pages all confirmed nodes without changing the graph or recalculating layout', async () => {
+    const layoutSpy = vi.spyOn(graphLayout, 'buildArchitectureGraph');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(manyNodes()));
+    mount();
+    const preview = within(await screen.findByRole('region', { name: 'Graph node preview' }));
+    const layoutCalls = layoutSpy.mock.calls.length;
+    expect(preview.getAllByRole('listitem')).toHaveLength(100);
+    expect(preview.getByRole('button', { name: 'Previous nodes page' })).toBeDisabled();
+    fireEvent.click(preview.getByRole('button', { name: 'Next nodes page' }));
+    expect(preview.getAllByRole('listitem')).toHaveLength(5);
+    expect(preview.getByText('Page 2 of 2')).toBeVisible();
+    expect(preview.getByRole('button', { name: 'Next nodes page' })).toBeDisabled();
+    expect(screen.getAllByTestId('canvas-node')).toHaveLength(105);
+    fireEvent.click(preview.getByRole('button', { name: 'Previous nodes page' }));
+    expect(preview.getAllByRole('listitem')).toHaveLength(100);
+    expect(layoutSpy.mock.calls).toHaveLength(layoutCalls);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+  it('searches beyond the first page and preserves selection when filtered out', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(manyNodes()))
+      .mockResolvedValueOnce(response(selectionDetail()));
+    mount();
+    await screen.findByRole('button', { name: 'Select file:src/a.ts on graph' });
+    selectFirst();
+    await screen.findByRole('heading', { name: 'a.ts' });
+    const preview = within(screen.getByRole('region', { name: 'Graph node preview' }));
+    const search = preview.getByRole('searchbox', { name: 'Search graph nodes' });
+    fireEvent.change(search, { target: { value: '  ITEM-104.TS  ' } });
+    expect(preview.getAllByRole('listitem')).toHaveLength(1);
+    expect(
+      preview.getByRole('button', { name: 'Select file:src/item-104.ts from preview' }),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Select file:src/a.ts on graph' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByRole('region', { name: 'Node inspector' })).toBeVisible();
+    fireEvent.change(search, { target: { value: 'no-such-node' } });
+    expect(preview.getByText('No graph nodes match your search.')).toBeVisible();
+    expect(preview.queryByRole('listitem')).toBeNull();
+    fireEvent.change(search, { target: { value: '' } });
+    expect(
+      preview.getByRole('button', { name: 'Select file:src/a.ts from preview' }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+  it('resets search and page on a confirmed view change', async () => {
+    const initial = manyNodes();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(initial))
+      .mockResolvedValueOnce(
+        response({ ...initial, view: { ...initial.view, includeImports: false } }),
+      );
+    mount();
+    const preview = within(await screen.findByRole('region', { name: 'Graph node preview' }));
+    fireEvent.click(preview.getByRole('button', { name: 'Next nodes page' }));
+    expect(preview.getByText('Page 2 of 2')).toBeVisible();
+    fireEvent.change(preview.getByRole('searchbox', { name: 'Search graph nodes' }), {
+      target: { value: 'item-104' },
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Include imports' }));
+    const next = within(await screen.findByRole('region', { name: 'Graph node preview' }));
+    expect(next.getByRole('searchbox', { name: 'Search graph nodes' })).toHaveValue('');
+    expect(next.getByText('Page 1 of 2')).toBeVisible();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('workspace recovery guidance', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  it('guides scope recovery without automatic requests or exposing rejected data', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        response({ error: { code: 'GRAPH_SCOPE_REQUIRED', message: 'RAW_SECRET' } }, 422),
+      )
+      .mockResolvedValueOnce(response(graph('folder')));
+    mount();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Choose a coarser projection or narrower scope',
+    );
+    expect(screen.queryByText('RAW_SECRET')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: 'Interactive dependency graph' }),
+    ).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'folder' }));
+    expect(await screen.findByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

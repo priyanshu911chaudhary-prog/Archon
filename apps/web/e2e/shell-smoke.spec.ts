@@ -1858,4 +1858,130 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);
   });
+
+  test('browses all confirmed nodes by keyboard and search on a narrow screen and recovers explicitly from an invalid response', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    test.setTimeout(90000);
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const first = initial.nodes[0];
+    if (first === undefined) throw new Error('Missing graph fixture node.');
+    const count = 150;
+    const idFor = (index: number): string =>
+      `55555555-5555-4555-8555-${index.toString(16).padStart(12, '0')}`;
+    const nodes = Array.from({ length: count }, (_, index) => ({
+      ...first,
+      id: idFor(index),
+      name: `file-${index}.ts`,
+      qualifiedName: `file:src/file-${index}.ts`,
+      filePath: `src/file-${index}.ts`,
+      inDegreeDistinct: 2,
+      rawIncomingEdgeCount: 2,
+      distinctImporterCount: 2,
+      dependentFileCount: 2,
+    }));
+    const edges: RepositoryGraphViewResponse['edges'] = nodes.flatMap((node, index) =>
+      [1, 2].map((offset): RepositoryGraphViewResponse['edges'][number] => ({
+        sourceNodeId: node.id,
+        targetNodeId: idFor((index + offset) % count),
+        edgeTypes: ['IMPORTS'],
+        importEdgeCount: 1,
+        callEdgeCount: 0,
+        distinctCallPairs: 0,
+        minCallSiteLine: null,
+        isSelfEdge: false,
+      })),
+    );
+    const fixture = repositoryGraphViewResponseSchema.parse({
+      ...initial,
+      repository: { ...initial.repository, fileCount: count },
+      counts: { returnedNodes: count, returnedEdges: edges.length },
+      nodes,
+      edges,
+    });
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: (request) => {
+          const url = new URL(request.url());
+          requests.push(url.pathname + url.search);
+          return requests.length === 2
+            ? JSON.stringify({ unexpected: 'ARCHON_INVALID_RESPONSE_MARKER' })
+            : JSON.stringify(fixture);
+        },
+      },
+    });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const canvas = page.getByRole('region', { name: 'Interactive dependency graph' });
+    const preview = page.getByRole('region', { name: 'Graph node preview' });
+    const search = preview.getByRole('searchbox', { name: 'Search graph nodes' });
+    const bypass = page.getByRole('button', { name: 'Browse nodes without using the canvas' });
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(count, { timeout: 20000 });
+    await expect(canvas.locator('.react-flow__edge-path')).toHaveCount(edges.length, {
+      timeout: 20000,
+    });
+    await expect(preview.getByRole('listitem')).toHaveCount(100);
+    await bypass.focus();
+    await expect(bypass).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(search).toBeFocused();
+    const next = preview.getByRole('button', { name: 'Next nodes page' });
+    await next.click();
+    await expect(preview.getByRole('listitem')).toHaveCount(50);
+    await expect(preview.getByText('Page 2 of 2', { exact: true })).toBeVisible();
+    await expect(next).toBeDisabled();
+    await expect(
+      preview.getByRole('button', {
+        name: 'Select file:src/file-149.ts from preview',
+        exact: true,
+      }),
+    ).toBeVisible();
+    await search.fill('FILE-149.TS');
+    await expect(preview.getByRole('listitem')).toHaveCount(1);
+    await expect(
+      preview.getByRole('button', {
+        name: 'Select file:src/file-149.ts from preview',
+        exact: true,
+      }),
+    ).toBeVisible();
+    await search.fill('no-match-archon');
+    await expect(preview.getByText('No graph nodes match your search.')).toBeVisible();
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(count);
+    await expect(canvas.locator('.react-flow__edge-path')).toHaveCount(edges.length);
+    expect(requests).toEqual([defaultGraphPath]);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.getByRole('button', { name: 'Refresh graph', exact: true }).click();
+    const alert = page
+      .getByRole('alert')
+      .filter({ hasText: 'The response could not be verified.' });
+    await expect(alert).toBeVisible();
+    await expect(canvas).toHaveCount(0);
+    await expect(preview).toHaveCount(0);
+    await expect(page.getByText('ARCHON_INVALID_RESPONSE_MARKER', { exact: false })).toHaveCount(0);
+    expect(requests).toEqual([defaultGraphPath, defaultGraphPath]);
+    await page.getByRole('button', { name: 'Refresh graph', exact: true }).click();
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(count, { timeout: 20000 });
+    await expect(search).toHaveValue('');
+    await expect(preview.getByRole('listitem')).toHaveCount(100);
+    await expect(alert).toHaveCount(0);
+    expect(requests).toEqual([defaultGraphPath, defaultGraphPath, defaultGraphPath]);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
 });

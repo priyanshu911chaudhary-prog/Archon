@@ -1,4 +1,8 @@
-import type { GraphZoomLevel, RepositoryGraphViewResponse } from '@archon/shared/browser';
+import type {
+  GraphNodeSummary,
+  GraphZoomLevel,
+  RepositoryGraphViewResponse,
+} from '@archon/shared/browser';
 import type { GraphViewOptions } from '@/lib/api/graph-contracts';
 
 export const NAVIGATION_HISTORY_LIMIT = 32;
@@ -85,25 +89,47 @@ function restore(state: GraphNavigationState, index: number): GraphNavigationSta
   };
 }
 
+function matchesGraphView(
+  state: GraphNavigationState,
+  graph: RepositoryGraphViewResponse,
+): boolean {
+  return (
+    graph.repository.repoId === state.repoId &&
+    graph.view.level === state.location.level &&
+    graph.view.scopeNodeId === (state.location.scope?.id ?? null) &&
+    graph.view.includeImports === state.includeImports
+  );
+}
+
+function isDrillableNode(state: GraphNavigationState, node: GraphNodeSummary): boolean {
+  return (
+    (node.nodeType === 'folder' && state.location.level === 'folder') ||
+    (node.nodeType === 'file' && state.location.level !== 'function')
+  );
+}
+
 /** Only the current confirmed response can supply a drill target. Callers must gate pending/error states. */
 export function canDrillGraphNode(
   state: GraphNavigationState,
   graph: RepositoryGraphViewResponse,
   nodeId: string,
 ): boolean {
-  if (
-    graph.repository.repoId !== state.repoId ||
-    graph.view.level !== state.location.level ||
-    graph.view.scopeNodeId !== (state.location.scope?.id ?? null) ||
-    graph.view.includeImports !== state.includeImports
-  )
-    return false;
+  if (!matchesGraphView(state, graph)) return false;
   const node = graph.nodes.find((item) => item.id === nodeId);
-  if (node === undefined) return false;
-  return (
-    (node.nodeType === 'folder' && state.location.level === 'folder') ||
-    (node.nodeType === 'file' && state.location.level !== 'function')
-  );
+  return node !== undefined && isDrillableNode(state, node);
+}
+
+/** Linear-time derivation for the validated graph's unique node identities. */
+export function deriveDrillableNodeIds(
+  state: GraphNavigationState,
+  graph: RepositoryGraphViewResponse,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (!matchesGraphView(state, graph)) return ids;
+  for (const node of graph.nodes) {
+    if (isDrillableNode(state, node)) ids.add(node.id);
+  }
+  return ids;
 }
 
 export function reduceGraphNavigation(

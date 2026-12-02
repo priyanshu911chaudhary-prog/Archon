@@ -228,3 +228,31 @@ describe('node inspector', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(20);
   });
 });
+
+describe('node inspector recovery guidance', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  it('guides invalid cursor recovery through an explicit restart', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(detail(children(1, 20), 21, 'page2')))
+      .mockResolvedValueOnce(
+        response({ error: { code: 'INVALID_CURSOR', message: 'RAW_SECRET' } }, 400),
+      )
+      .mockResolvedValueOnce(response(detail(children(1, 20), 21, 'page2')));
+    render(view());
+    await screen.findByText('Showing children 1–20 of 21.');
+    next();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Use Restart inspection to return to the first children page.',
+    );
+    expect(screen.queryByText('RAW_SECRET')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'a.ts' })).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Restart inspection' }));
+    expect(await screen.findByText('Showing children 1–20 of 21.')).toBeVisible();
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(fetchSpy.mock.calls[2]?.[0]).toBe(fetchSpy.mock.calls[0]?.[0]);
+  });
+});

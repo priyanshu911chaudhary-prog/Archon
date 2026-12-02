@@ -4,6 +4,7 @@ import { useState, type ReactElement } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { NodeDetailResponse } from '@archon/shared/browser';
 import { ApiClientError, type ApiClient } from '@/lib/api/client';
+import { graphRecoveryGuidance } from '@/lib/api/graph-recovery';
 import {
   nodeDetailQuery,
   recordGraphPage,
@@ -79,11 +80,14 @@ function InspectorPage({
   if (query.isError)
     return (
       <div className="space-y-2">
-        <p role="alert">
-          {query.error instanceof ApiClientError
-            ? query.error.message
-            : 'Unable to verify node details.'}
-        </p>
+        <div role="alert" className="space-y-2">
+          <p>
+            {query.error instanceof ApiClientError
+              ? query.error.message
+              : 'Unable to verify node details.'}
+          </p>
+          <p>{graphRecoveryGuidance(query.error, 'node')}</p>
+        </div>
         <button
           type="button"
           className={buttonClass}

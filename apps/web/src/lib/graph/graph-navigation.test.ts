@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { GraphNodeSummary, RepositoryGraphViewResponse } from '@archon/shared/browser';
 import {
   createGraphNavigation,
@@ -6,6 +6,7 @@ import {
   navigationGraphOptions,
   navigationViewKey,
   canDrillGraphNode,
+  deriveDrillableNodeIds,
   NAVIGATION_HISTORY_LIMIT,
   type GraphNavigationState,
 } from './graph-navigation';
@@ -226,5 +227,49 @@ describe('semantic graph navigation', () => {
         navigationViewKey(reduceGraphNavigation(state, { type: 'imports', value: false })),
       ]).size,
     ).toBe(4);
+  });
+});
+
+describe('linear drill target derivation', () => {
+  it('matches single-target eligibility across projections and scope and filter changes', () => {
+    const start = createGraphNavigation(repoId);
+    const folderState = folderView();
+    const scoped = drill(folderState, folder);
+    const functions = drill(scoped, file);
+    const filtered = reduceGraphNavigation(scoped, { type: 'imports', value: false });
+    const nodes = [folder, file, node(3, { nodeType: 'function' })];
+    for (const state of [start, folderState, scoped, functions, filtered]) {
+      const response = graph(state, nodes);
+      expect([...deriveDrillableNodeIds(state, response)]).toEqual(
+        nodes.filter((item) => canDrillGraphNode(state, response, item.id)).map((item) => item.id),
+      );
+    }
+  });
+  it('rejects mismatched repository projection scope and import filter before scanning nodes', () => {
+    const state = folderView();
+    const response = graph(state, [folder, file]);
+    const mismatches = [
+      { ...response, repository: { ...response.repository, repoId: id(9001) } },
+      { ...response, view: { ...response.view, level: 'file' as const } },
+      { ...response, view: { ...response.view, scopeNodeId: file.id } },
+      { ...response, view: { ...response.view, includeImports: false } },
+    ];
+    for (const mismatch of mismatches) {
+      expect(deriveDrillableNodeIds(state, mismatch).size).toBe(0);
+    }
+  });
+  it('derives all 500 drillable file identities without repeated node searches', () => {
+    const state = createGraphNavigation(repoId);
+    const nodes = Array.from({ length: 500 }, (_, index) => node(index + 1));
+    const response = graph(state, nodes);
+    const snapshot = structuredClone(response);
+    const find = vi.spyOn(nodes, 'find');
+    try {
+      expect([...deriveDrillableNodeIds(state, response)]).toEqual(nodes.map((item) => item.id));
+      expect(find).not.toHaveBeenCalled();
+    } finally {
+      find.mockRestore();
+    }
+    expect(response).toEqual(snapshot);
   });
 });
