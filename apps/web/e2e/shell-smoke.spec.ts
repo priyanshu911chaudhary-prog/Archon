@@ -26,6 +26,8 @@ import {
   REPOSITORY_STATUSES,
   isTerminalRepositoryStatus,
   sortEdgeTypesCanonical,
+  repositoryGraphViewResponseSchema,
+  type RepositoryGraphViewResponse,
 } from '@archon/shared/browser';
 import {
   expect,
@@ -1216,6 +1218,298 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     await page.getByRole('checkbox', { name: 'Include imports' }).uncheck();
     await expect.poll(() => requests).toEqual(paths);
     await expect(page.getByRole('heading', { name: 'sample/architecture' })).toBeVisible();
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+  test('renders a real directed graph and changes viewport without graph mutation or network requests', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const allowedOrigin = new URL(baseURL).origin;
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const first = initial.nodes[0];
+    if (first === undefined) throw new Error('Missing graph fixture node.');
+    const second = {
+      ...first,
+      id: '44444444-4444-4444-8444-4444444444dd',
+      name: 'b.ts',
+      qualifiedName: 'file:src/b.ts',
+      filePath: 'src/b.ts',
+      inDegreeDistinct: 1,
+      rawIncomingEdgeCount: 1,
+      distinctImporterCount: 1,
+      dependentFileCount: 1,
+    };
+    const fixture: RepositoryGraphViewResponse = {
+      ...initial,
+      repository: { ...initial.repository, fileCount: 2 },
+      counts: { returnedNodes: 2, returnedEdges: 1 },
+      nodes: [first, second],
+      edges: [
+        {
+          sourceNodeId: first.id,
+          targetNodeId: second.id,
+          edgeTypes: ['IMPORTS'],
+          importEdgeCount: 1,
+          callEdgeCount: 0,
+          distinctCallPairs: 0,
+          minCallSiteLine: null,
+          isSelfEdge: false,
+        },
+      ],
+    };
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: (request) => {
+          const url = new URL(request.url());
+          requests.push(url.pathname + url.search);
+          return JSON.stringify(fixture);
+        },
+      },
+    });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const canvas = page.getByRole('region', { name: 'Interactive dependency graph' });
+    await expect(canvas).toBeVisible();
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    const edge = canvas.locator('.react-flow__edge-path');
+    await expect(edge).toHaveCount(1);
+    await expect(edge).toHaveAttribute('d', /^M/);
+    await expect(edge).toHaveAttribute('marker-end', /url/);
+    await expect(edge).toHaveCSS('stroke-dasharray', /^5px,?\s+4px$/);
+    const viewport = canvas.locator('.react-flow__viewport');
+    await expect(viewport).toHaveCSS('transform', /matrix/);
+    const before = await viewport.evaluate((element) => getComputedStyle(element).transform);
+    await canvas.getByRole('button', { name: /zoom out/i }).click();
+    await expect
+      .poll(() => viewport.evaluate((element) => getComputedStyle(element).transform))
+      .not.toBe(before);
+    const zoomed = await viewport.evaluate((element) => getComputedStyle(element).transform);
+    await canvas.getByRole('button', { name: /fit view/i }).click();
+    await expect
+      .poll(() => viewport.evaluate((element) => getComputedStyle(element).transform))
+      .not.toBe(zoomed);
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    await expect(edge).toHaveCount(1);
+    expect(requests).toEqual([defaultGraphPath]);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+  test('retains a complete 500-file graph through bounded grid layout and viewport interaction', async ({
+    context,
+    page,
+    baseURL,
+  }, testInfo) => {
+    test.setTimeout(90000);
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const first = initial.nodes[0];
+    if (first === undefined) throw new Error('Missing graph fixture node.');
+    const count = 500;
+    const idFor = (index: number): string =>
+      `55555555-5555-4555-8555-${index.toString(16).padStart(12, '0')}`;
+    const nodes = Array.from({ length: count }, (_, index) => ({
+      ...first,
+      id: idFor(index),
+      name: `file-${index}.ts`,
+      qualifiedName: `file:src/file-${index}.ts`,
+      filePath: `src/file-${index}.ts`,
+      inDegreeDistinct: 2,
+      rawIncomingEdgeCount: 2,
+      distinctImporterCount: 2,
+      dependentFileCount: 2,
+    }));
+    const edges: RepositoryGraphViewResponse['edges'] = nodes.flatMap((node, index) =>
+      [1, 2].map((offset): RepositoryGraphViewResponse['edges'][number] => ({
+        sourceNodeId: node.id,
+        targetNodeId: idFor((index + offset) % count),
+        edgeTypes: ['IMPORTS'],
+        importEdgeCount: 1,
+        callEdgeCount: 0,
+        distinctCallPairs: 0,
+        minCallSiteLine: null,
+        isSelfEdge: false,
+      })),
+    );
+    const fixture = repositoryGraphViewResponseSchema.parse({
+      ...initial,
+      repository: { ...initial.repository, fileCount: count },
+      counts: { returnedNodes: count, returnedEdges: edges.length },
+      nodes,
+      edges,
+    });
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: (request) => {
+          const url = new URL(request.url());
+          requests.push(url.pathname + url.search);
+          return JSON.stringify(fixture);
+        },
+      },
+    });
+    const start = performance.now();
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const canvas = page.getByRole('region', { name: 'Interactive dependency graph' });
+    await expect(
+      canvas.getByText('Grid layout used for this larger graph. All nodes and edges are retained.'),
+    ).toBeVisible({ timeout: 20000 });
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(count, { timeout: 20000 });
+    await expect(canvas.locator('.react-flow__edge-path')).toHaveCount(edges.length, {
+      timeout: 20000,
+    });
+    const renderMs = performance.now() - start;
+    const renderedNodeIds = await canvas
+      .locator('.react-flow__node')
+      .evaluateAll((elements) => elements.map((element) => element.getAttribute('data-id')).sort());
+    expect(renderedNodeIds).toEqual(nodes.map((node) => node.id).sort());
+    const renderedEdgeIds = await canvas
+      .locator('.react-flow__edge')
+      .evaluateAll((elements) => elements.map((element) => element.getAttribute('data-id')).sort());
+    expect(renderedEdgeIds).toEqual(
+      edges.map((edge) => `${edge.sourceNodeId}:${edge.targetNodeId}`).sort(),
+    );
+    const viewport = canvas.locator('.react-flow__viewport');
+    const before = await viewport.evaluate((element) => getComputedStyle(element).transform);
+    const zoomStart = performance.now();
+    await canvas.getByRole('button', { name: /zoom in/i }).click();
+    await expect
+      .poll(() => viewport.evaluate((element) => getComputedStyle(element).transform), {
+        timeout: 10000,
+      })
+      .not.toBe(before);
+    const zoomMs = performance.now() - zoomStart;
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(count);
+    await expect(canvas.locator('.react-flow__edge-path')).toHaveCount(edges.length);
+    expect(requests).toEqual([defaultGraphPath]);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+    await testInfo.attach('graph-performance.json', {
+      body: JSON.stringify({
+        nodes: count,
+        edges: edges.length,
+        navigationToCompleteDomMs: renderMs,
+        zoomToTransformMs: zoomMs,
+      }),
+      contentType: 'application/json',
+    });
+  });
+
+  test('supports keyboard viewport controls and reciprocal graph edges on a narrow screen', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const first = initial.nodes[0];
+    if (first === undefined) throw new Error('Missing graph fixture node.');
+    const a = {
+      ...first,
+      inDegreeDistinct: 1,
+      rawIncomingEdgeCount: 1,
+      distinctImporterCount: 1,
+      dependentFileCount: 1,
+    };
+    const b = {
+      ...a,
+      id: '44444444-4444-4444-8444-4444444444dd',
+      name: 'b.ts',
+      qualifiedName: 'file:src/b.ts',
+      filePath: 'src/b.ts',
+    };
+    const edges: RepositoryGraphViewResponse['edges'] = [
+      {
+        sourceNodeId: a.id,
+        targetNodeId: b.id,
+        edgeTypes: ['IMPORTS'],
+        importEdgeCount: 1,
+        callEdgeCount: 0,
+        distinctCallPairs: 0,
+        minCallSiteLine: null,
+        isSelfEdge: false,
+      },
+      {
+        sourceNodeId: b.id,
+        targetNodeId: a.id,
+        edgeTypes: ['IMPORTS'],
+        importEdgeCount: 1,
+        callEdgeCount: 0,
+        distinctCallPairs: 0,
+        minCallSiteLine: null,
+        isSelfEdge: false,
+      },
+    ];
+    const fixture = repositoryGraphViewResponseSchema.parse({
+      ...initial,
+      repository: { ...initial.repository, fileCount: 2 },
+      counts: { returnedNodes: 2, returnedEdges: 2 },
+      nodes: [a, b],
+      edges,
+    });
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [defaultGraphPath],
+        respond: (request) => {
+          const url = new URL(request.url());
+          requests.push(url.pathname + url.search);
+          return JSON.stringify(fixture);
+        },
+      },
+    });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const canvas = page.getByRole('region', { name: 'Interactive dependency graph' });
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    const paths = canvas.locator('.react-flow__edge-path');
+    await expect(paths).toHaveCount(2);
+    const geometries = await paths.evaluateAll((elements) =>
+      elements.map((element) => element.getAttribute('d')),
+    );
+    expect(new Set(geometries).size).toBe(2);
+    for (const geometry of geometries) expect(geometry).toMatch(/^M/);
+    const zoomIn = canvas.getByRole('button', { name: /zoom in/i });
+    const zoomOut = canvas.getByRole('button', { name: /zoom out/i });
+    await zoomIn.focus();
+    await expect(zoomIn).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(zoomOut).toBeFocused();
+    const viewport = canvas.locator('.react-flow__viewport');
+    const before = await viewport.evaluate((element) => getComputedStyle(element).transform);
+    await page.keyboard.press('Enter');
+    await expect
+      .poll(() => viewport.evaluate((element) => getComputedStyle(element).transform))
+      .not.toBe(before);
+    await page.keyboard.press('Delete');
+    await expect(canvas.locator('.react-flow__node')).toHaveCount(2);
+    await expect(paths).toHaveCount(2);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    expect(requests).toEqual([defaultGraphPath]);
     await assertCoreLandmarks(page);
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);

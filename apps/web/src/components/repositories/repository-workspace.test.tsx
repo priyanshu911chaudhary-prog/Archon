@@ -1,9 +1,30 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GraphZoomLevel, RepositoryGraphViewResponse } from '@archon/shared/browser';
+import type { ArchitectureGraph } from '@/lib/graph/graph-layout';
 import { RepositoryWorkspace } from '@/components/repositories/repository-workspace';
 import { ApiSessionProvider } from '@/providers/api-session-provider';
 import { QueryProvider } from '@/providers/query-provider';
+
+vi.mock('@/lib/graph/graph-canvas', () => ({
+  GraphCanvas: ({ model }: { readonly model: ArchitectureGraph }) => (
+    <section aria-label="Interactive dependency graph">
+      <p>
+        {model.nodes.length} nodes · {model.edges.length} directed aggregated edges
+      </p>
+      {model.nodes.map((node) => (
+        <span key={node.id} data-testid="canvas-node">
+          {node.data.summary.qualifiedName}
+        </span>
+      ))}
+      {model.edges.map((edge) => (
+        <span key={edge.id} data-testid="canvas-edge">
+          {edge.id}
+        </span>
+      ))}
+    </section>
+  ),
+}));
 
 const REPO = '22222222-2222-4222-8222-2222222222bb';
 const NODE = '33333333-3333-4333-8333-3333333333cc';
@@ -84,6 +105,7 @@ describe('apps/web functional repository workspace', () => {
     expect(await screen.findByRole('heading', { name: 'sample/architecture' })).toBeVisible();
     expect(screen.getByText('47')).toBeVisible();
     expect(screen.getByText(/Showing 1 of 1 nodes/)).toBeVisible();
+    expect(screen.getByRole('region', { name: 'Interactive dependency graph' })).toBeVisible();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy.mock.calls[0]?.[0]).toBe(
       `http://localhost:4000/api/v1/repos/${REPO}/graph?level=file&includeImports=true`,
@@ -107,8 +129,14 @@ describe('apps/web functional repository workspace', () => {
     expect(
       await screen.findByText(/does not establish that the repository is empty/),
     ).toBeVisible();
+    expect(
+      screen.queryByRole('region', { name: 'Interactive dependency graph' }),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
     expect(await screen.findByText(/No supported JavaScript or TypeScript files/)).toBeVisible();
+    expect(
+      screen.queryByRole('region', { name: 'Interactive dependency graph' }),
+    ).not.toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
@@ -128,9 +156,15 @@ describe('apps/web functional repository workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
     expect(await screen.findByText(/Checking current graph availability/)).toBeVisible();
     expect(screen.queryByRole('heading', { name: 'sample/architecture' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: 'Interactive dependency graph' }),
+    ).not.toBeInTheDocument();
     resolvePending(response({ error: { code: 'REPO_EXPIRED', message: 'RAW_SECRET' } }, 410));
     expect(await screen.findByRole('alert')).toHaveTextContent(/expired/i);
     expect(screen.queryByRole('heading', { name: 'sample/architecture' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: 'Interactive dependency graph' }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText('RAW_SECRET')).not.toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -186,5 +220,49 @@ describe('apps/web functional repository workspace', () => {
     expect(signal?.aborted).toBe(false);
     view.unmount();
     expect(signal?.aborted).toBe(true);
+  });
+  it('passes complete confirmed dependency topology to the canvas without additional requests', async () => {
+    const first = graph();
+    const secondId = '44444444-4444-4444-8444-4444444444dd';
+    const firstNode = first.nodes[0];
+    if (firstNode === undefined) throw new Error('Missing fixture node.');
+    const second = {
+      ...firstNode,
+      id: secondId,
+      name: 'b.ts',
+      qualifiedName: 'file:src/b.ts',
+      filePath: 'src/b.ts',
+      inDegreeDistinct: 1,
+      rawIncomingEdgeCount: 1,
+      distinctImporterCount: 1,
+      dependentFileCount: 1,
+    };
+    const confirmed: RepositoryGraphViewResponse = {
+      ...first,
+      repository: { ...first.repository, fileCount: 2 },
+      counts: { returnedNodes: 2, returnedEdges: 1 },
+      nodes: [...first.nodes, second],
+      edges: [
+        {
+          sourceNodeId: NODE,
+          targetNodeId: secondId,
+          edgeTypes: ['IMPORTS'],
+          importEdgeCount: 1,
+          callEdgeCount: 0,
+          distinctCallPairs: 0,
+          minCallSiteLine: null,
+          isSelfEdge: false,
+        },
+      ],
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(confirmed));
+    mount();
+    expect(
+      await screen.findByRole('region', { name: 'Interactive dependency graph' }),
+    ).toBeVisible();
+    expect(screen.getAllByTestId('canvas-node')).toHaveLength(2);
+    expect(screen.getByTestId('canvas-edge')).toHaveTextContent(`${NODE}:${secondId}`);
+    expect(screen.getByText(/Showing 2 of 2 nodes/)).toBeVisible();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

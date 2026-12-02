@@ -7,9 +7,11 @@ import {
   type GraphNodeSummary,
   type RepositoryGraphViewResponse,
 } from '@archon/shared/browser';
-import { useState, type ReactElement } from 'react';
+import { useMemo, useState, type ReactElement } from 'react';
 import { ApiClientError } from '@/lib/api/client';
 import { repositoryGraphQuery } from '@/lib/api/graph-queries';
+import { GraphCanvas } from '@/lib/graph/graph-canvas';
+import { buildArchitectureGraph } from '@/lib/graph/graph-layout';
 import { useApiSession } from '@/providers/api-session-provider';
 
 const PREVIEW_LIMIT = 100;
@@ -19,6 +21,15 @@ const buttonClass =
 interface WorkspaceScope {
   readonly id: string;
   readonly label: string;
+}
+
+function ConfirmedGraphCanvas({
+  graph,
+}: {
+  readonly graph: RepositoryGraphViewResponse;
+}): ReactElement {
+  const model = useMemo(() => buildArchitectureGraph(graph), [graph]);
+  return <GraphCanvas model={model} />;
 }
 
 function GraphSummary({
@@ -68,36 +79,39 @@ function GraphSummary({
       ) : graph.nodes.length === 0 ? (
         <p>No nodes in this graph view. This does not establish that the repository is empty.</p>
       ) : (
-        <section aria-label="Graph node preview" className="space-y-2">
-          <h3 className="font-semibold">Graph node preview</h3>
-          <p className="text-sm">
-            Showing {Math.min(PREVIEW_LIMIT, graph.nodes.length)} of {graph.nodes.length} nodes in
-            the complete API view. Interactive graph rendering is not yet available.
-          </p>
-          <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
-            {graph.nodes.slice(0, PREVIEW_LIMIT).map((node) => (
-              <li key={node.id} className="flex flex-wrap items-center justify-between gap-2 p-3">
-                <span className="min-w-0 break-all">
-                  {node.name}{' '}
-                  <span className="text-sm text-slate-600">
-                    ({node.nodeType}) · {node.filePath}
+        <>
+          <ConfirmedGraphCanvas graph={graph} />
+          <section aria-label="Graph node preview" className="space-y-2">
+            <h3 className="font-semibold">Graph node preview</h3>
+            <p className="text-sm">
+              Showing {Math.min(PREVIEW_LIMIT, graph.nodes.length)} of {graph.nodes.length} nodes in
+              the complete API view. Use this list to explore folder or file scopes.
+            </p>
+            <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
+              {graph.nodes.slice(0, PREVIEW_LIMIT).map((node) => (
+                <li key={node.id} className="flex flex-wrap items-center justify-between gap-2 p-3">
+                  <span className="min-w-0 break-all">
+                    {node.name}{' '}
+                    <span className="text-sm text-slate-600">
+                      ({node.nodeType}) · {node.filePath}
+                    </span>
                   </span>
-                </span>
-                {(node.nodeType === 'folder' || node.nodeType === 'file') && (
-                  <button
-                    type="button"
-                    className={buttonClass}
-                    onClick={() => {
-                      onDrill(node);
-                    }}
-                  >
-                    Explore {node.filePath}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
+                  {(node.nodeType === 'folder' || node.nodeType === 'file') && (
+                    <button
+                      type="button"
+                      className={buttonClass}
+                      onClick={() => {
+                        onDrill(node);
+                      }}
+                    >
+                      Explore {node.filePath}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        </>
       )}
     </div>
   );
