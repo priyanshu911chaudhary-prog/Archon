@@ -20,9 +20,11 @@ Archon is built incrementally. The following sections distinguish implemented ca
 
 - **Citation-grounded AI risk reports (Phase 7):** `POST /api/v1/repos/:repoId/nodes/:nodeId/risk-report` combines deterministic blast-radius facts with bounded, redacted, provenance-checked source evidence. Gemini generates structured analysis; the server validates citation identities and resolves source coordinates. Independent quota, rate limiting, admission, deadline and cache controls protect the inference path. See the [Phase 7 AI Risk Reports](docs/phase-7-ai-risk-reports.md).
 
+- **Interactive architecture workspace (Phase 8):** Next.js App Router, React, TanStack Query, React Flow and Dagre provide repository submission, bounded job polling, folder/file/function navigation, viewport controls, selection, dependency highlighting, node inspection, and local node browsing with search and pagination. See the [frontend report](docs/phase-8-frontend.md).
+
 ### Planned / Not Yet Integrated
 
-- **Interactive architecture visualization:** Next.js dependency graph inspector.
+- **Change-impact workspace:** Blast-radius visualization, source snippets, hub views and risk-report presentation. The backend APIs already exist.
 - **Semantic search:** Vector embeddings and keyword fallback.
 - **Cloud deployment:** Hosted production deployment and verification remain planned.
 
@@ -32,7 +34,8 @@ Archon is built incrementally. The following sections distinguish implemented ca
 archon/
 |-- apps/
 |   |-- api/          # Fastify API and embedded worker integration
-|   `-- worker/       # Ingestion, parser child, runner and lifecycle
+|   |-- worker/       # Ingestion, parser child, runner and lifecycle
+|   `-- web/          # Next.js architecture workspace
 |-- packages/
 |   |-- core/         # Deterministic static analysis
 |   |-- db/           # PostgreSQL schema, migrations, graph persistence and repositories
@@ -101,7 +104,7 @@ Phase 6.5 validated all five HTTP graph endpoints under `512 MiB` (`memory.swap.
 - **Automated baseline:** 469 unit tests across 52 suites and 79 integration tests across 14 suites, totaling **548 passing tests across 66 suites**. The full integration count includes 13 risk-report route tests using an owned, disposable Redis instance.
 - **Final live synthetic run:** 5/5 scenarios passed automated validation using `gemini-3.5-flash-lite`, with three provider reservations and no corrective retries. Cold report latency was 2.65–4.03 s (three observations); exact cache replay took 55.86 ms without extending the TTL or consuming quota.
 - **Memory:** 85.40 MiB peak (16.68% of 512 MiB), 865 samples, zero swap/OOM/restarts, graceful exit and verified disposable-resource cleanup.
-- **Review scope:** Accepted with minor semantic wording caveats. The fixture contains nine files, not a real-repository ingestion workload. Live Gemini validation on the three frozen public repositories is deferred to Phase 7.9 after the Phase 7 merge. These observations do not establish p95 latency or combined ingestion/inference capacity.
+- **Review scope:** Accepted with minor semantic wording caveats. The fixture contains nine files, not a real-repository ingestion workload. The later Phase 7.9 real-repository evaluation is a separate, technically accepted but semantically qualified workload. These observations do not establish p95 latency or combined ingestion/inference capacity.
 
 See [the Phase 7 validation report](docs/phase-7-ai-risk-reports.md) for evidence provenance, API contracts and reproduction limits.
 
@@ -121,8 +124,9 @@ if (-not (Test-Path .env)) {
     Copy-Item .env.example .env
 }
 
-npm install
+npm ci
 npm run docker:up
+npm run db:migrate
 npm run format:check
 npm run lint
 npm run typecheck
@@ -130,20 +134,40 @@ npm test
 npm run build
 ```
 
-Run the existing integration suite with the local PostgreSQL and Redis containers healthy:
+Start the compiled API and embedded worker in one PowerShell terminal (configure a read-only GitHub token in `.env` first):
+
+```powershell
+$env:RUN_EMBEDDED_WORKER = 'true'
+$env:WEB_ORIGIN = 'http://localhost:3000'
+$env:PORT = '4000'
+npm -w @archon/api run start
+```
+
+In another terminal, start the frontend from the repository root:
+
+```powershell
+$env:NEXT_PUBLIC_API_BASE_URL = 'http://localhost:4000'
+npm -w @archon/web run dev
+```
+
+Open `http://localhost:3000`, submit a public JS/TS repository and wait for the confirmed graph. Keep the API on a trusted development network. Configure connection URLs and ports consistently with Docker Compose; the example Redis port is 6379 and the verified Windows development setup uses 6380.
+
+For integration testing, use isolated disposable PostgreSQL and Redis resources rather than the development database:
 
 ```powershell
 docker compose ps
 npm run test:integration
 ```
 
-Local Docker endpoints use PostgreSQL at `127.0.0.1:5432` and Redis at `127.0.0.1:6380`. The integration tests use the configured local environment rather than a production database. The risk-report route integration suite additionally requires its own disposable Redis instance and matching ownership marker; a plain integration run can skip those tests. See [Phase 7 integration requirements](docs/phase-7-ai-risk-reports.md#4-automated-verification).
+The integration tests use the configured environment. Never point them at shared or production services. The risk-report route integration suite additionally requires its own disposable Redis instance and matching ownership marker; a plain integration run can skip those tests. See [Phase 7 integration requirements](docs/phase-7-ai-risk-reports.md#4-automated-verification).
 
-For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). Phase 6 is merged (PR #14). Phase 7 implementation and controlled synthetic acceptance are complete on `feat/phase-7-ai-risk-reports`, with final Git/CI acceptance pending at the time of this report. Next: Phase 7.9 real-repository validation, then Phase 8 semantic-zoom UI.
+For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). The Phase 8 implementation checkpoint has 736 unit, 79 integration and 13 Chromium tests passing (828 total), plus a separate live full-stack browser scenario. Phase 8 release CI and merge remain pending at this checkpoint; Phase 9 is the change-impact interface.
 
 <!-- CI bootstrap verified -->
 
 ## Development and Project Handoff
+
+- [Phase 8 Frontend](docs/phase-8-frontend.md) — architecture, interaction contracts, performance and live full-stack acceptance.
 
 - [Contributing and Development Workflow](CONTRIBUTING.md) — development standards, incremental Git checkpoints, verification requirements, and contribution rules.
 - [Phase 7 AI Risk Reports](docs/phase-7-ai-risk-reports.md) — API, evidence provenance, provider isolation, cache, quota and controlled live acceptance.

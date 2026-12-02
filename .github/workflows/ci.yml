@@ -88,3 +88,133 @@ jobs:
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  integration:
+    name: Integration (PostgreSQL and Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: archon
+          POSTGRES_PASSWORD: ci_dummy_pass
+          POSTGRES_DB: archon_test
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U archon -d archon_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      riskredis:
+        image: redis:7-alpine
+        ports: ['127.0.0.1:6381:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      NODE_ENV: test
+      LOG_LEVEL: silent
+      DATABASE_URL: postgresql://archon:ci_dummy_pass@127.0.0.1:5432/archon_test?sslmode=disable
+      REDIS_URL: redis://127.0.0.1:6379/0
+      ARCHON_RISK_REPORT_TEST_REDIS_URL: redis://127.0.0.1:6381/15
+      GITHUB_TOKEN: ''
+      GEMINI_API_KEY: ''
+      GEMINI_MODEL: ''
+      RUN_EMBEDDED_WORKER: 'false'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: npm
+      - run: npm ci
+      - run: npm run build:backend
+      - name: Establish isolated risk Redis ownership
+        env:
+          RISK_REDIS_CONTAINER: ${{ job.services.riskredis.id }}
+        run: |
+          set -euo pipefail
+          [[ "$RISK_REDIS_CONTAINER" =~ ^[a-f0-9]{64}$ ]]
+          test "$(docker exec "$RISK_REDIS_CONTAINER" redis-cli -n 15 DBSIZE)" = 0
+          owner=$(node -p "require('node:crypto').randomBytes(32).toString('hex')")
+          test "$(docker exec "$RISK_REDIS_CONTAINER" redis-cli -n 15 SET archon:test-infra:disposable-owner:v1 "$owner" NX)" = OK
+          test "$(docker exec "$RISK_REDIS_CONTAINER" redis-cli -n 15 GET archon:test-infra:disposable-owner:v1)" = "$owner"
+          printf 'ARCHON_RISK_REPORT_TEST_REDIS_OWNER_TOKEN=%s\n' "$owner" >> "$GITHUB_ENV"
+      - name: Run complete integration suite and reject skipped tests
+        run: |
+          npm run test:integration -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/archon-integration.json"
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict');
+          const report = require(process.env.RUNNER_TEMP + '/archon-integration.json');
+          assert.equal(report.success, true);
+          assert.ok(report.numTotalTests >= 79);
+          assert.equal(report.numPassedTests, report.numTotalTests);
+          assert.equal(report.numFailedTests, 0);
+          assert.equal(report.numPendingTests, 0);
+          assert.ok(report.testResults.length >= 14);
+          for (const file of report.testResults) {
+            assert.equal(file.status, 'passed');
+            for (const test of file.assertionResults) assert.equal(test.status, 'passed');
+          }
+          NODE
+      - name: Verify risk Redis cleanup
+        env:
+          RISK_REDIS_CONTAINER: ${{ job.services.riskredis.id }}
+        run: |
+          test "$(docker exec "$RISK_REDIS_CONTAINER" redis-cli -n 15 GET archon:test-infra:disposable-owner:v1)" = "$ARCHON_RISK_REPORT_TEST_REDIS_OWNER_TOKEN"
+          test "$(docker exec "$RISK_REDIS_CONTAINER" redis-cli -n 15 DBSIZE)" = 1
+
+  chromium:
+    name: Production Chromium Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:4400
+      NEXT_TELEMETRY_DISABLED: '1'
+      ARCHON_SMOKE_SENTINEL_GITHUB: archon-ci-synthetic-github-marker
+      ARCHON_SMOKE_SENTINEL_GEMINI: archon-ci-synthetic-gemini-marker
+      ARCHON_SMOKE_SENTINEL_POSTGRES: archon-ci-synthetic-postgres-marker
+      ARCHON_SMOKE_SENTINEL_REDIS: archon-ci-synthetic-redis-marker
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: npm
+      - run: npm ci
+      - name: Build production workspace
+        run: npm run build
+        env:
+          NODE_ENV: production
+      - name: Install locked Playwright Chromium
+        run: npm exec --workspace @archon/web -- playwright install --with-deps chromium
+      - name: Run production browser smoke and reject skipped or flaky tests
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/archon-chromium.json
+        run: |
+          npm -w @archon/web run test:e2e:smoke -- --reporter=list,json
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict');
+          const report = require(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE);
+          assert.ok(report.stats.expected >= 13);
+          for (const key of ['unexpected', 'flaky', 'skipped']) assert.equal(report.stats[key], 0);
+          assert.deepEqual(report.errors, []);
+          function walk(suites) {
+            for (const suite of suites) {
+              for (const spec of suite.specs ?? []) {
+                assert.equal(spec.ok, true);
+                assert.equal(spec.tests.length, 1);
+                assert.equal(spec.tests[0].projectName, 'chromium');
+                assert.equal(spec.tests[0].results.length, 1);
+                assert.equal(spec.tests[0].results[0].status, 'passed');
+              }
+              walk(suite.suites ?? []);
+            }
+          }
+          walk(report.suites);
+          NODE

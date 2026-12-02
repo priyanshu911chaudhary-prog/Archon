@@ -1,6 +1,6 @@
 # Contributing to Archon
 
-This document defines the permanent development workflow, verification standards, and collaboration rules for Archon. It applies to solo development, AI-assisted implementation, and any future external contributions.
+This document defines the permanent development workflow, verification standards, and collaboration rules for Archon. It applies to project maintenance and all contributions.
 
 **Conventions used in this guide:**
 
@@ -44,8 +44,8 @@ Do not accumulate an entire development phase as uncommitted local work. Every c
 4. **Explicit staging allowlist:** Stage only the exact intended file paths.
 5. **Staged-content & security review:** Run `git diff --cached --check` and inspect staged changes for unintended artifacts or secrets.
 6. **Conventional Commit:** After review and developer authorization, commit with an accurate Conventional Commit message.
-7. **Push:** Push the checkpoint commit to the active feature branch.
-8. **Review gate:** Wait for checkpoint review and confirmation before starting the next batch.
+7. **Push:** Push reviewed release checkpoints to the active feature branch; local intermediate checkpoints may remain unpushed.
+8. **Review gate:** Confirm the checkpoint and its evidence before starting the next batch.
 
 **When to create a checkpoint:**
 
@@ -87,7 +87,8 @@ Before merging a PR into `main`, complete the required verification below. Docum
 - Full typecheck (`npm run typecheck`).
 - Full unit test suite (`npm test`).
 - Full workspace build (`npm run build`).
-- Relevant real-service integration tests (`npm run test:integration` with local Docker services healthy).
+- Full real-service integration tests using isolated PostgreSQL and Redis resources, including a separately owned risk-report Redis instance. Verify that no tests were skipped.
+- Production Chromium smoke tests (`npm -w @archon/web run test:e2e:smoke`) with the required synthetic sentinel variables; see the workflow and frontend report.
 - Required GitHub Actions CI checks, dependency audit, and secret-scanning policies.
 
 ### Benchmarks & Reporting Honesty
@@ -122,37 +123,17 @@ Local development runs on Windows using native **Windows PowerShell 5.1** while 
 
 ---
 
-## 7. AI-Assisted Development Workflow
+## 7. Implementation and Review
 
-Archon uses a structured multi-role workflow:
+- Define the intended scope, contracts, acceptance tests, and resource ownership before implementation.
+- Review the actual diff and current source, including error handling, security boundaries and regression coverage.
+- Record observed results separately from expected results. Preserve benchmark inputs, failures and limitations.
+- Keep credentials and raw local evidence outside Git. Use explicit staging and normal hooks.
 
-- **Gemini (Implementation Partner):** Produces scoped implementation proposals, source code, focused tests, PowerShell-compatible execution commands, and explicit Git checkpoint instructions.
-- **ChatGPT (Independent Reviewer):** Performs independent architecture, correctness, security, and resource-ownership review; verifies actual execution evidence; and accepts or rejects completed batches.
-- **Developer (Owner & Operator):** Executes commands locally, reviews and authorizes all changes, supplies actual terminal output, and retains sole control over Git and GitHub operations.
+## 8. Source and Evidence Freshness
 
-**Hard rule for AI assistants:** AI assistants must never claim to have executed commands, observed terminal output, or inspected files that were not actually accessible in their context.
+Verify the current branch, commit, working tree and relevant source before changing the implementation. Tie test and benchmark evidence to an exact revision or a verified source inventory. Do not substitute stale design notes for current code.
 
----
+## 9. Project Handoff
 
-## 8. Source-Context Freshness
-
-- **Identify revisions:** Every supplied source snapshot should identify its Git commit revision where possible.
-- **Avoid stale assumptions:** Historical conversations and previously uploaded snapshots become stale after new commits. Refresh relevant source files after implementation checkpoints.
-- **Request exact files:** If an exact current file is required, request that specific file rather than reconstructing it from memory.
-- **Environment-specific transfer:** In this Gemini environment, prefer targeted plain-text source bundles or explicit read-only terminal excerpts. Do not assume ZIP entry listings establish readable source access, and do not assume native GitHub repository imports automatically synchronize new commits.
-
----
-
-## 9. Phase Handoff Policy
-
-At the end of each major phase, update the durable project handoff documentation (`docs/project-handoff.md`) with:
-
-- Completed capabilities.
-- Verified Git revision and merged PR number.
-- Current automated test baseline.
-- Important architectural decisions.
-- Known limitations and outstanding technical debt.
-- Next approved implementation scope.
-- References to preserved evaluation and benchmark evidence.
-
-Start a fresh AI conversation when an existing thread becomes unwieldy, seeding it from the durable handoff document and current plain-text source files.
+Update the project handoff at each major milestone with implemented capabilities, verified revision, test baseline, architecture decisions, limitations, remaining scope and evidence references. Record merge and CI status only after verification.
