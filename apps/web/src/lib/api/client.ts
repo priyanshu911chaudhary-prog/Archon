@@ -4,11 +4,20 @@ import {
   createRepoResponseSchema,
   getJobParamsSchema,
   getJobResponseSchema,
+  graphZoomLevelSchema,
+  repositoryStatusSchema,
   isActiveRepositoryStatus,
   normalizeCanonicalUuid,
   safeParseGitHubRepoUrl,
   type CreateRepoResponse,
   type GetJobResponse,
+  type BlastRadiusResponse,
+  type GraphZoomLevel,
+  type NodeDetailResponse,
+  type NodeEdgesResponse,
+  type RepositoryGraphViewResponse,
+  type RepositoryHubsResponse,
+  type RepositoryStatus,
 } from '@archon/shared/browser';
 import { createCooldownStore, type CooldownScope, type CooldownSnapshot } from '@/lib/api/cooldown';
 import {
@@ -16,6 +25,21 @@ import {
   resolveRetryGuidance,
   type RetryGuidance,
 } from '@/lib/api/retry-after';
+import {
+  GraphContractError,
+  MAX_GRAPH_RESPONSE_BYTES,
+  graphViewRequest,
+  nodeDetailRequest,
+  nodeEdgesRequest,
+  blastRadiusRequest,
+  hubsRequest,
+  type GraphRequest,
+  type GraphViewOptions,
+  type NodeDetailOptions,
+  type NodeEdgesOptions,
+  type BlastRadiusOptions,
+  type HubsOptions,
+} from '@/lib/api/graph-contracts';
 import { getPublicEnv, parsePublicEnv } from '@/lib/env';
 
 export const GET_REQUEST_TIMEOUT_MS = 12_000 as const;
@@ -26,7 +50,7 @@ export type ApiErrorKind =
   'validation' | 'cooldown' | 'cancelled' | 'timeout' | 'network' | 'protocol' | 'http';
 
 export type ValidationErrorCode =
-  'INVALID_GITHUB_URL' | 'INVALID_JOB_ID' | 'INVALID_EXPECTED_REPO_ID';
+  'INVALID_GITHUB_URL' | 'INVALID_JOB_ID' | 'INVALID_EXPECTED_REPO_ID' | 'INVALID_GRAPH_REQUEST';
 
 export type ProtocolErrorCode =
   | 'UNEXPECTED_HTTP_STATUS'
@@ -36,7 +60,8 @@ export type ProtocolErrorCode =
   | 'INVALID_JSON'
   | 'INVALID_RESPONSE_SCHEMA'
   | 'CONTRADICTORY_RESPONSE_STATE'
-  | 'RESPONSE_IDENTITY_MISMATCH';
+  | 'RESPONSE_IDENTITY_MISMATCH'
+  | 'INCONSISTENT_GRAPH_RESPONSE';
 
 export type KnownHttpErrorCode =
   | 'INVALID_URL'
@@ -59,7 +84,23 @@ export type KnownHttpErrorCode =
   | 'NOT_FOUND'
   | 'GRAPH_QUERY_BUSY'
   | 'AI_RISK_REPORT_BUSY'
-  | 'SERVICE_UNAVAILABLE';
+  | 'SERVICE_UNAVAILABLE'
+  | 'INVALID_CURSOR'
+  | 'REPO_NOT_FOUND'
+  | 'NODE_NOT_FOUND'
+  | 'GRAPH_NOT_READY'
+  | 'LEGACY_GRAPH_UNAVAILABLE'
+  | 'REPO_INGESTION_FAILED'
+  | 'REPO_SUPERSEDED'
+  | 'REPO_EXPIRED'
+  | 'INVALID_SCOPE_NODE'
+  | 'GRAPH_SCOPE_REQUIRED'
+  | 'GRAPH_BUDGET_EXCEEDED'
+  | 'BLAST_RADIUS_BUDGET_EXCEEDED'
+  | 'GRAPH_RESPONSE_TOO_LARGE'
+  | 'GRAPH_DATA_INTEGRITY_ERROR'
+  | 'GRAPH_QUERY_TIMEOUT'
+  | 'GRAPH_QUERY_CANCELED';
 
 export interface SafeHttpErrorDetails {
   readonly sizeKb?: number;
@@ -68,6 +109,9 @@ export interface SafeHttpErrorDetails {
   readonly maxSupportedFiles?: number;
   readonly truncated?: boolean;
   readonly retryAfterSec?: number;
+  readonly status?: RepositoryStatus;
+  readonly suggestedLevel?: GraphZoomLevel;
+  readonly maxResponseBytes?: number;
 }
 
 export type ApiClientErrorDetail =
@@ -147,6 +191,8 @@ export interface GetJobOptions {
   readonly expectedRepoId?: string;
 }
 
+export type GraphReadOptions<T> = T & { readonly signal?: AbortSignal };
+
 export interface ApiClient {
   readonly origin: string;
   submitRepository(
@@ -154,12 +200,36 @@ export interface ApiClient {
     options?: SubmitRepositoryOptions,
   ): Promise<CreateRepoResponse>;
   getJob(jobId: string, options?: GetJobOptions): Promise<GetJobResponse>;
+  getRepositoryGraph(
+    repoId: string,
+    options?: GraphReadOptions<GraphViewOptions>,
+  ): Promise<RepositoryGraphViewResponse>;
+  getNodeDetail(
+    repoId: string,
+    nodeId: string,
+    options?: GraphReadOptions<NodeDetailOptions>,
+  ): Promise<NodeDetailResponse>;
+  getNodeEdges(
+    repoId: string,
+    nodeId: string,
+    options?: GraphReadOptions<NodeEdgesOptions>,
+  ): Promise<NodeEdgesResponse>;
+  getBlastRadius(
+    repoId: string,
+    nodeId: string,
+    options?: GraphReadOptions<BlastRadiusOptions>,
+  ): Promise<BlastRadiusResponse>;
+  getRepositoryHubs(
+    repoId: string,
+    options?: GraphReadOptions<HubsOptions>,
+  ): Promise<RepositoryHubsResponse>;
   getCooldownStatus(scope: CooldownScope): CooldownSnapshot;
   getAllCooldownStatuses(): Readonly<Record<CooldownScope, CooldownSnapshot>>;
 }
 
 interface KnownHttpErrorSpec {
   readonly allowedStatuses: readonly number[];
+  readonly graphOnly?: true;
   readonly message: string;
 }
 
@@ -244,6 +314,86 @@ const KNOWN_HTTP_ERROR_SPECS: Readonly<Record<KnownHttpErrorCode, KnownHttpError
       allowedStatuses: [503],
       message: 'The service is temporarily unavailable.',
     },
+    INVALID_CURSOR: {
+      allowedStatuses: [400],
+      graphOnly: true,
+      message: 'The pagination cursor is invalid. Return to the first page.',
+    },
+    REPO_NOT_FOUND: {
+      allowedStatuses: [404],
+      graphOnly: true,
+      message: 'The requested repository could not be found.',
+    },
+    NODE_NOT_FOUND: {
+      allowedStatuses: [404],
+      graphOnly: true,
+      message: 'The requested node could not be found in the repository.',
+    },
+    GRAPH_NOT_READY: {
+      allowedStatuses: [409],
+      graphOnly: true,
+      message: 'The repository graph is not ready yet.',
+    },
+    LEGACY_GRAPH_UNAVAILABLE: {
+      allowedStatuses: [409],
+      graphOnly: true,
+      message: 'This repository graph is unavailable and requires re-ingestion.',
+    },
+    REPO_INGESTION_FAILED: {
+      allowedStatuses: [409],
+      graphOnly: true,
+      message: 'Repository analysis failed.',
+    },
+    REPO_SUPERSEDED: {
+      allowedStatuses: [409],
+      graphOnly: true,
+      message: 'This repository snapshot has been superseded.',
+    },
+    REPO_EXPIRED: {
+      allowedStatuses: [410],
+      graphOnly: true,
+      message: 'This repository snapshot has expired and requires re-ingestion.',
+    },
+    INVALID_SCOPE_NODE: {
+      allowedStatuses: [422],
+      graphOnly: true,
+      message: 'The selected node is not a valid scope for this graph level.',
+    },
+    GRAPH_SCOPE_REQUIRED: {
+      allowedStatuses: [422],
+      graphOnly: true,
+      message: 'The graph is too large for this view. Narrow the scope.',
+    },
+    GRAPH_BUDGET_EXCEEDED: {
+      allowedStatuses: [422],
+      graphOnly: true,
+      message: 'The graph query exceeded its processing budget. Narrow the scope.',
+    },
+    BLAST_RADIUS_BUDGET_EXCEEDED: {
+      allowedStatuses: [422],
+      graphOnly: true,
+      message: 'The impact query exceeded its budget. Reduce the traversal depth.',
+    },
+    GRAPH_RESPONSE_TOO_LARGE: {
+      allowedStatuses: [422],
+      graphOnly: true,
+      message: 'The graph response exceeds the server size limit. Narrow the scope.',
+    },
+    GRAPH_DATA_INTEGRITY_ERROR: {
+      allowedStatuses: [500],
+      graphOnly: true,
+      message: 'The stored graph failed integrity validation.',
+    },
+    GRAPH_QUERY_TIMEOUT: {
+      allowedStatuses: [504],
+      graphOnly: true,
+      message: 'The graph query timed out on the server.',
+    },
+    GRAPH_QUERY_CANCELED: {
+      allowedStatuses: [503],
+      graphOnly: true,
+      message: 'The graph query was cancelled on the server.',
+    },
     NOT_FOUND: {
       allowedStatuses: [404],
       message: 'The requested API resource could not be found.',
@@ -254,6 +404,7 @@ const VALIDATION_MESSAGES: Readonly<Record<ValidationErrorCode, string>> = Objec
   INVALID_GITHUB_URL: 'Enter a valid public GitHub repository URL (https://github.com/owner/repo).',
   INVALID_JOB_ID: 'The analysis job identifier must be a valid UUID.',
   INVALID_EXPECTED_REPO_ID: 'The expected repository identifier must be a valid UUID.',
+  INVALID_GRAPH_REQUEST: 'The graph query parameters are invalid.',
 });
 
 const PROTOCOL_MESSAGES: Readonly<Record<ProtocolErrorCode, string>> = Object.freeze({
@@ -265,6 +416,7 @@ const PROTOCOL_MESSAGES: Readonly<Record<ProtocolErrorCode, string>> = Object.fr
   INVALID_RESPONSE_SCHEMA: 'The server response did not match the expected contract.',
   CONTRADICTORY_RESPONSE_STATE: 'The server returned an inconsistent repository lifecycle state.',
   RESPONSE_IDENTITY_MISMATCH: 'The server response identity did not match the requested resource.',
+  INCONSISTENT_GRAPH_RESPONSE: 'The graph response contains inconsistent data.',
 });
 
 const STRUCTURED_JSON_MEDIA_TYPE_RE = /^application\/[a-z0-9][a-z0-9.+-]*\+json$/;
@@ -325,6 +477,29 @@ function extractSafeHttpErrorDetails(
       ...(truncated !== undefined ? { truncated } : {}),
       ...(supportedFileCount !== undefined ? { supportedFileCount } : {}),
       ...(maxSupportedFiles !== undefined ? { maxSupportedFiles } : {}),
+    });
+  }
+
+  if (code === 'GRAPH_NOT_READY') {
+    const status = repositoryStatusSchema.safeParse(rawDetails.status);
+    if (status.success && status.data !== 'ready' && isActiveRepositoryStatus(status.data)) {
+      return Object.freeze({ status: status.data });
+    }
+    return undefined;
+  }
+
+  if (
+    code === 'GRAPH_SCOPE_REQUIRED' ||
+    code === 'GRAPH_BUDGET_EXCEEDED' ||
+    code === 'GRAPH_RESPONSE_TOO_LARGE'
+  ) {
+    const level = graphZoomLevelSchema.safeParse(rawDetails.suggestedLevel);
+    const bytes = readPositiveSafeInt(rawDetails.maxResponseBytes);
+    const maxResponseBytes = bytes !== undefined && bytes <= 16 * 1024 * 1024 ? bytes : undefined;
+    if (!level.success && maxResponseBytes === undefined) return undefined;
+    return Object.freeze({
+      ...(level.success ? { suggestedLevel: level.data } : {}),
+      ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
     });
   }
 
@@ -586,6 +761,7 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
     readonly path: string;
     readonly scope: CooldownScope;
     readonly timeoutMs: number;
+    readonly successMaxBytes?: number;
     readonly bodyJson?: string;
     readonly signal?: AbortSignal;
     readonly parseSuccess: (status: number, parsedJson: unknown) => T;
@@ -701,7 +877,11 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
           throw createProtocolError('INVALID_CONTENT_TYPE', status);
         }
 
-        const bodyResult = await readBoundedResponseBody(response, MAX_API_RESPONSE_BYTES, state);
+        const bodyResult = await readBoundedResponseBody(
+          response,
+          config.successMaxBytes ?? MAX_API_RESPONSE_BYTES,
+          state,
+        );
         if (!bodyResult.ok) {
           if (readAbortCause(state) === 'caller') {
             throw createCancelledError(isMutation);
@@ -793,7 +973,10 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
 
       if (parsedEnvelopeCode !== undefined && isKnownHttpErrorCode(parsedEnvelopeCode)) {
         const spec = KNOWN_HTTP_ERROR_SPECS[parsedEnvelopeCode];
-        if (spec.allowedStatuses.includes(status)) {
+        if (
+          spec.allowedStatuses.includes(status) &&
+          (spec.graphOnly !== true || config.scope === 'graph-read')
+        ) {
           normalizedCode = parsedEnvelopeCode;
           userMessage = spec.message;
           safeDetails = extractSafeHttpErrorDetails(parsedEnvelopeCode, parsedEnvelopeDetails);
@@ -862,6 +1045,40 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
         cancelReaderSafely(state, state.activeReader);
       }
     }
+  }
+
+  function executeGraphRequest<T>(build: () => GraphRequest<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted === true) return Promise.reject(createCancelledError(false));
+    let descriptor: GraphRequest<T>;
+    try {
+      descriptor = build();
+    } catch {
+      return Promise.reject(createValidationError('INVALID_GRAPH_REQUEST'));
+    }
+    return executeRequest({
+      method: 'GET',
+      path: descriptor.path,
+      scope: 'graph-read',
+      timeoutMs: GET_REQUEST_TIMEOUT_MS,
+      successMaxBytes: MAX_GRAPH_RESPONSE_BYTES,
+      signal,
+      parseSuccess: (status, body) => {
+        if (status !== 200) throw createProtocolError('UNEXPECTED_HTTP_STATUS', status);
+        try {
+          return descriptor.parse(body);
+        } catch (error: unknown) {
+          if (error instanceof GraphContractError) {
+            if (
+              error.code === 'RESPONSE_IDENTITY_MISMATCH' ||
+              error.code === 'INCONSISTENT_GRAPH_RESPONSE'
+            ) {
+              throw createProtocolError(error.code, status);
+            }
+          }
+          throw createProtocolError('INVALID_RESPONSE_SCHEMA', status);
+        }
+      },
+    });
   }
 
   return {
@@ -991,6 +1208,47 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
           };
         },
       });
+    },
+
+    getRepositoryGraph(
+      repoId: string,
+      options?: GraphReadOptions<GraphViewOptions>,
+    ): Promise<RepositoryGraphViewResponse> {
+      return executeGraphRequest(() => graphViewRequest(repoId, options), options?.signal);
+    },
+
+    getNodeDetail(
+      repoId: string,
+      nodeId: string,
+      options?: GraphReadOptions<NodeDetailOptions>,
+    ): Promise<NodeDetailResponse> {
+      return executeGraphRequest(() => nodeDetailRequest(repoId, nodeId, options), options?.signal);
+    },
+
+    getNodeEdges(
+      repoId: string,
+      nodeId: string,
+      options?: GraphReadOptions<NodeEdgesOptions>,
+    ): Promise<NodeEdgesResponse> {
+      return executeGraphRequest(() => nodeEdgesRequest(repoId, nodeId, options), options?.signal);
+    },
+
+    getBlastRadius(
+      repoId: string,
+      nodeId: string,
+      options?: GraphReadOptions<BlastRadiusOptions>,
+    ): Promise<BlastRadiusResponse> {
+      return executeGraphRequest(
+        () => blastRadiusRequest(repoId, nodeId, options),
+        options?.signal,
+      );
+    },
+
+    getRepositoryHubs(
+      repoId: string,
+      options?: GraphReadOptions<HubsOptions>,
+    ): Promise<RepositoryHubsResponse> {
+      return executeGraphRequest(() => hubsRequest(repoId, options), options?.signal);
     },
 
     getCooldownStatus(scope: CooldownScope): CooldownSnapshot {
