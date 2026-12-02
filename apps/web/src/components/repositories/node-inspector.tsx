@@ -12,11 +12,17 @@ import {
   type GraphQueryKey,
 } from '@/lib/api/graph-queries';
 import { useApiSession } from '@/providers/api-session-provider';
+import {
+  EdgeEvidence,
+  SourceExcerpt,
+  type LifecycleRejection,
+} from '@/components/repositories/source-evidence';
 
 export interface NodeInspectorProps {
   readonly repoId: string;
   readonly nodeId: string;
   readonly hubThreshold: number;
+  readonly onUnavailable?: LifecycleRejection | undefined;
 }
 
 const CHILDREN_LIMIT = 20;
@@ -64,6 +70,7 @@ function InspectorPage({
   hubThreshold,
   position,
   onAdvance,
+  onUnavailable,
 }: NodeInspectorProps & {
   readonly client: ApiClient;
   readonly position: Position;
@@ -172,6 +179,16 @@ function InspectorPage({
       <p className="text-sm text-slate-600">
         Persisted node metrics, not counts limited to the visible graph.
       </p>
+      <section aria-label="Stored source excerpt" className="min-w-0 space-y-2">
+        <h4 className="font-semibold">Stored source excerpt</h4>
+        <SourceExcerpt key={node.id} text={node.snippet} />
+      </section>
+      <EdgeEvidence
+        repoId={repoId}
+        nodeId={nodeId}
+        sourcePath={node.filePath}
+        onUnavailable={onUnavailable}
+      />
       <section aria-label="Node ancestry" className="space-y-2">
         <h4 className="font-semibold">Repository ancestry</h4>
         {detail.ancestors.length === 0 ? (
@@ -228,6 +245,7 @@ function InspectorTraversal({
   repoId,
   nodeId,
   hubThreshold,
+  onUnavailable,
 }: NodeInspectorProps & { readonly client: ApiClient }): ReactElement {
   const [position, setPosition] = useState(initialPosition);
   const [revision, setRevision] = useState(0);
@@ -255,6 +273,7 @@ function InspectorTraversal({
         hubThreshold={hubThreshold}
         position={position}
         onAdvance={setPosition}
+        onUnavailable={onUnavailable}
       />
     </section>
   );

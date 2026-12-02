@@ -524,6 +524,58 @@ describe('confirmed workspace selection lifecycle', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+  it('isolates impact and report identity during selection changes without React warnings or stale requests', async () => {
+    const errors = vi.spyOn(console, 'error');
+    const pending = deferredResponse();
+    const confirmed = twoNodeGraph();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        response({
+          ...confirmed,
+          repository: { ...confirmed.repository, commitSha: 'a'.repeat(40) },
+        }),
+      )
+      .mockResolvedValueOnce(response(selectionDetail()))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(response(selectionDetail(OTHER_NODE)));
+    mount();
+    await screen.findByRole('button', { name: 'Select file:src/a.ts on graph' });
+    selectFirst();
+    await screen.findByRole('heading', { name: 'a.ts' });
+    const report = screen.getByRole('region', { name: 'AI risk report' });
+    fireEvent.change(within(report).getByRole('combobox', { name: 'Report depth' }), {
+      target: { value: '3' },
+    });
+    fireEvent.click(within(report).getByRole('button', { name: 'Generate risk report' }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+    const request = fetchSpy.mock.calls[2];
+    expect(request?.[0]).toBe(
+      `http://localhost:4000/api/v1/repos/${REPO}/nodes/${NODE}/risk-report`,
+    );
+    expect(request?.[1]?.body).toBe('{"maxDepth":3,"hubThreshold":47}');
+    const signal = request?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Select file:src/b.ts from preview' }));
+    await screen.findByRole('heading', { name: 'b.ts' });
+    expect(signal?.aborted).toBe(true);
+    const replacement = screen.getByRole('region', { name: 'AI risk report' });
+    expect(replacement).not.toBe(report);
+    expect(within(replacement).getByRole('combobox', { name: 'Report depth' })).toHaveValue('2');
+    expect(within(replacement).getByRole('button', { name: 'Generate risk report' })).toBeEnabled();
+    await act(async () => {
+      pending.resolve(response({ late: 'obsolete result' }));
+      await pending.promise;
+    });
+    expect(within(replacement).queryByRole('alert')).toBeNull();
+    expect(within(replacement).queryByRole('region', { name: 'Advisory AI analysis' })).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear graph selection' }));
+    expect(screen.queryByRole('region', { name: 'AI risk report' })).toBeNull();
+    expect(errors).not.toHaveBeenCalled();
+  });
   it('shares selection between canvas and preview and clears without graph reads', async () => {
     const layoutSpy = vi.spyOn(graphLayout, 'buildArchitectureGraph');
     const fetchSpy = vi

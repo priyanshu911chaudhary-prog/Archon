@@ -121,3 +121,22 @@ export {
   type BlastRadiusReason,
   type BlastRadiusResponse,
 } from './blast-radius-contracts.js';
+
+export {
+  riskReportRequestParamsSchema,
+  riskReportRequestBodySchema,
+  riskReportResponseSchema,
+  RISK_REPORT_MAX_IMPACTED_NODE_CANDIDATES,
+  RISK_REPORT_MAX_MODEL_EVIDENCE_UTF8_BYTES,
+  type RiskReportRequestBody,
+  type RiskReportResponse,
+  type RiskReportAnalysis,
+  type RiskReportCitation,
+  type RiskReportEvidenceCatalogEntry,
+  type RiskReportEvidenceCoverage,
+  type RiskReportDeterministicFacts,
+  type RiskReportRiskLevel,
+  type RiskReportGeneratedAnalysis,
+  type RiskReportInsufficientEvidenceAnalysis,
+  type RiskReportDegradedAnalysis,
+} from './risk-report-contracts.js';

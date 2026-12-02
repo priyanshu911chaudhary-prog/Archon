@@ -27,6 +27,7 @@ import {
   isTerminalRepositoryStatus,
   sortEdgeTypesCanonical,
   repositoryGraphViewResponseSchema,
+  riskReportResponseSchema,
   type RepositoryGraphViewResponse,
 } from '@archon/shared/browser';
 import {
@@ -39,6 +40,7 @@ import {
   type Response,
 } from '@playwright/test';
 import { parsePublicEnv } from '../src/lib/env.ts';
+import { COMMIT_SHA, makeValidGeneratedResponse } from '../src/test/risk-report-fixture.ts';
 
 const VALID_JOB_ID_UPPER = '11111111-1111-4111-8111-1111111111AA';
 const VALID_JOB_ID_LOWER = '11111111-1111-4111-8111-1111111111aa';
@@ -68,7 +70,8 @@ type RequestPolicyDecision =
         | 'browser_favicon'
         | 'mock_submission'
         | 'mock_job'
-        | 'mock_graph';
+        | 'mock_graph'
+        | 'mock_risk';
     }
   | {
       readonly allowed: false;
@@ -171,6 +174,8 @@ function evaluateRequestPolicy(input: {
   readonly mockJobPath?: string;
   readonly mockGraphOrigin?: string;
   readonly mockGraphPaths?: readonly string[];
+  readonly mockRiskOrigin?: string;
+  readonly mockRiskPath?: string;
 }): RequestPolicyDecision {
   let parsed: URL;
   try {
@@ -211,6 +216,16 @@ function evaluateRequestPolicy(input: {
     input.resourceType === 'fetch'
   ) {
     return { allowed: true, category: 'mock_graph' };
+  }
+  if (
+    input.mockRiskOrigin !== undefined &&
+    parsed.origin === input.mockRiskOrigin &&
+    parsed.pathname === input.mockRiskPath &&
+    parsed.search === '' &&
+    parsed.hash === '' &&
+    ((input.method === 'POST' && input.resourceType === 'fetch') || input.method === 'OPTIONS')
+  ) {
+    return { allowed: true, category: 'mock_risk' };
   }
   if (parsed.origin !== input.allowedOrigin) {
     return { allowed: false, reason: 'unexpected_origin' };
@@ -371,6 +386,11 @@ async function attachContextMonitors(
       readonly path: string;
       readonly respond: (request: Request) => string;
     };
+    readonly mockRisk?: {
+      readonly origin: string;
+      readonly path: string;
+      readonly respond: (request: Request) => string;
+    };
     readonly mockSubmission?: {
       readonly origin: string;
       readonly respond: (request: Request) => { readonly status: number; readonly body: string };
@@ -406,6 +426,8 @@ async function attachContextMonitors(
       mockJobPath: options.mockJob?.path,
       mockGraphOrigin: options.mockGraph?.origin,
       mockGraphPaths: options.mockGraph?.paths,
+      mockRiskOrigin: options.mockRisk?.origin,
+      mockRiskPath: options.mockRisk?.path,
     });
 
   await context.routeWebSocket('**/*', async (socket) => {
@@ -451,6 +473,26 @@ async function attachContextMonitors(
           'access-control-allow-origin': options.allowedOrigin,
         },
       });
+      return;
+    }
+    if (decision.category === 'mock_risk') {
+      const mock = options.mockRisk;
+      if (mock === undefined) throw new Error('Missing risk-report mock.');
+      const headers = {
+        'access-control-allow-origin': options.allowedOrigin,
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+        'access-control-expose-headers': 'Retry-After',
+      };
+      if (request.method() === 'OPTIONS') {
+        await route.fulfill({ status: 204, headers });
+      } else {
+        await route.fulfill({
+          status: 200,
+          body: mock.respond(request),
+          headers: { ...headers, 'content-type': 'application/json' },
+        });
+      }
       return;
     }
     if (decision.category === 'mock_submission') {
@@ -1980,6 +2022,362 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+
+  test('explores deterministic impact hubs and literal stored evidence through explicit browser controls', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    test.setTimeout(90000);
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const graph = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const node = graph.nodes[0];
+    if (node === undefined) throw new Error('Missing graph fixture.');
+    const root = `/api/v1/repos/${VALID_REPO_ID_LOWER}`;
+    const detailPath = `${root}/nodes/${node.id}?hubThreshold=47&childrenLimit=20`;
+    const impactPath = `${root}/nodes/${node.id}/blast-radius?maxDepth=2&hubThreshold=47`;
+    const hubPath = `${root}/hubs?threshold=47&scope=all&limit=20`;
+    const edgePath = `${root}/nodes/${node.id}/edges?direction=incoming&edgeType=all&limit=20`;
+    const snippet = '<img src=x onerror=alert(1)>';
+    const detail = {
+      node: {
+        id: node.id,
+        repoId: VALID_REPO_ID_LOWER,
+        nodeType: node.nodeType,
+        name: node.name,
+        qualifiedName: node.qualifiedName,
+        filePath: node.filePath,
+        parentNodeId: node.parentNodeId,
+        isExported: node.isExported,
+        startLine: node.startLine,
+        endLine: node.endLine,
+        contentHash: null,
+        snippet,
+      },
+      ancestors: [],
+      degree: {
+        inDegreeDistinct: 0,
+        rawIncomingEdgeCount: 0,
+        outDegreeDistinct: 0,
+        rawOutgoingEdgeCount: 0,
+        distinctImporterCount: 0,
+        distinctCallerCount: 0,
+        dependentFileCount: 0,
+        hubThreshold: 47,
+        isHub: false,
+        isFileRollupHub: false,
+      },
+      children: { items: [], totalCount: 0, page: { limit: 20, hasMore: false, nextCursor: null } },
+    };
+    const impact = {
+      target: {
+        id: node.id,
+        repoId: VALID_REPO_ID_LOWER,
+        nodeType: 'file',
+        name: node.name,
+        qualifiedName: node.qualifiedName,
+        filePath: node.filePath,
+        isExported: false,
+        seedFileCount: 1,
+        seedExportedCallableCount: 0,
+        excludedSubtreeNodeCount: 1,
+      },
+      params: { maxDepth: 2, hubThreshold: 47 },
+      semantics: {
+        propagationModel: 'conservative_file_wide_structural',
+        fileWidePropagationNote: 'Conservative structural impact.',
+        containmentProjectionHops: 0,
+        hubPredicate: 'inDegreeDistinct > hubThreshold',
+        fileRollupHubPredicate: 'dependentFileCount > hubThreshold',
+      },
+      completeness: {
+        complete: true,
+        traversalStrategy: 'bounded_reverse_frontier_bfs',
+        visitedFileStates: 1,
+        visitedCallableStates: 0,
+        virtualExportedTargetsExpanded: 0,
+        cumulativeRawEdgesScanned: 0,
+        totalEvidenceItems: 0,
+      },
+      summary: {
+        totalImpactedNodes: 0,
+        directNodeCount: 0,
+        transitiveNodeCount: 0,
+        totalImpactedFiles: 0,
+        directFileCount: 0,
+        transitiveFileCount: 0,
+        totalImpactedFolders: 0,
+        directFolderCount: 0,
+        transitiveFolderCount: 0,
+        impactedNodeHubCount: 0,
+        impactedFileRollupHubCount: 0,
+        byHop: {
+          '1': { nodes: 0, files: 0, folders: 0 },
+          '2': { nodes: 0, files: 0, folders: 0 },
+          '3': { nodes: 0, files: 0, folders: 0 },
+        },
+      },
+      impactedNodes: [],
+      impactedFiles: [],
+      impactedFolders: [],
+    };
+    const responses = new Map([
+      [defaultGraphPath, JSON.stringify(graph)],
+      [detailPath, JSON.stringify(detail)],
+      [impactPath, JSON.stringify(impact)],
+      [
+        hubPath,
+        JSON.stringify({
+          threshold: 47,
+          scope: 'all',
+          degreeMetric: 'distinct_dependent_nodes',
+          totalHubs: 0,
+          items: [],
+          page: { limit: 20, hasMore: false, nextCursor: null },
+        }),
+      ],
+      [
+        edgePath,
+        JSON.stringify({
+          nodeId: node.id,
+          direction: 'incoming',
+          edgeType: 'all',
+          peerNodeId: null,
+          items: [],
+          page: { limit: 20, hasMore: false, nextCursor: null },
+        }),
+      ],
+    ]);
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl,
+        paths: [...responses.keys()],
+        respond: (request) => {
+          const url = new URL(request.url());
+          const key = url.pathname + url.search;
+          requests.push(key);
+          const body = responses.get(key);
+          if (body === undefined) throw new Error('Unexpected fixture request.');
+          return body;
+        },
+      },
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const changeImpact = page.getByRole('region', { name: 'Change impact exploration' });
+    await expect(changeImpact.getByRole('button', { name: 'Analyze blast radius' })).toBeDisabled();
+    expect(requests).toEqual([defaultGraphPath]);
+    await page.getByRole('button', { name: 'Select file:src/a.ts from preview' }).click();
+    const inspector = page.getByRole('region', { name: 'Node inspector' });
+    await expect(inspector.getByRole('heading', { name: 'a.ts', exact: true })).toBeVisible();
+    await expect(inspector.getByText(snippet, { exact: true })).toHaveCount(0);
+    await inspector.getByRole('button', { name: 'Show stored excerpt' }).click();
+    await expect(inspector.getByText(snippet, { exact: true })).toBeVisible();
+    await expect(inspector.locator('img')).toHaveCount(0);
+    await inspector.getByRole('button', { name: 'Inspect stored edges' }).click();
+    await expect(inspector.getByText('No matching stored edges.')).toBeVisible();
+    await changeImpact.getByRole('button', { name: 'Analyze blast radius' }).click();
+    await expect(changeImpact.getByText('Hop 1: 0 nodes')).toBeVisible();
+    await expect(
+      changeImpact.getByText(/potential impact, not proven runtime behavior/),
+    ).toBeVisible();
+    await changeImpact.getByRole('button', { name: 'Explore repository hubs' }).click();
+    await expect(changeImpact.getByText('No hubs for this scope and threshold.')).toBeVisible();
+    await expect(changeImpact.getByText('Hop 1: 0 nodes')).toHaveCount(0);
+    expect(requests).toEqual([defaultGraphPath, detailPath, edgePath, impactPath, hubPath]);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.getByRole('button', { name: 'Refresh graph' }).click();
+    await expect(changeImpact.getByRole('button', { name: 'Analyze blast radius' })).toBeDisabled();
+    await expect(inspector).toHaveCount(0);
+    expect(requests).toEqual([
+      defaultGraphPath,
+      detailPath,
+      edgePath,
+      impactPath,
+      hubPath,
+      defaultGraphPath,
+    ]);
+    await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+
+  test('generates advisory risk reports only on explicit action with validated citations and resets on graph refresh', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    test.setTimeout(90000);
+    const sentinels = loadRequiredSyntheticSentinels();
+    if (baseURL === undefined) throw new Error('Playwright baseURL must be defined.');
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const apiOrigin = parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl;
+    const graph = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    graph.repository.commitSha = COMMIT_SHA;
+    const node = graph.nodes[0];
+    if (node === undefined) throw new Error('Missing graph fixture.');
+    const root = `/api/v1/repos/${VALID_REPO_ID_LOWER}`;
+    const detailPath = `${root}/nodes/${node.id}?hubThreshold=47&childrenLimit=20`;
+    const riskPath = `${root}/nodes/${node.id}/risk-report`;
+    const snippet = 'const source = 1;';
+    const detail = {
+      node: {
+        id: node.id,
+        repoId: VALID_REPO_ID_LOWER,
+        nodeType: node.nodeType,
+        name: node.name,
+        qualifiedName: node.qualifiedName,
+        filePath: node.filePath,
+        parentNodeId: node.parentNodeId,
+        isExported: node.isExported,
+        startLine: node.startLine,
+        endLine: node.endLine,
+        contentHash: null,
+        snippet,
+      },
+      ancestors: [],
+      degree: {
+        inDegreeDistinct: 0,
+        rawIncomingEdgeCount: 0,
+        outDegreeDistinct: 0,
+        rawOutgoingEdgeCount: 0,
+        distinctImporterCount: 0,
+        distinctCallerCount: 0,
+        dependentFileCount: 0,
+        hubThreshold: 47,
+        isHub: false,
+        isFileRollupHub: false,
+      },
+      children: { items: [], totalCount: 0, page: { limit: 20, hasMore: false, nextCursor: null } },
+    };
+    const fixture = makeValidGeneratedResponse();
+    const literal = '<img src=x onerror=alert(1)>';
+    const report = riskReportResponseSchema.parse({
+      ...fixture,
+      deterministic: {
+        ...fixture.deterministic,
+        repository: graph.repository,
+        target: {
+          ...fixture.deterministic.target,
+          id: node.id,
+          repoId: VALID_REPO_ID_LOWER,
+          nodeType: node.nodeType,
+          name: node.name,
+          qualifiedName: node.qualifiedName,
+          filePath: node.filePath,
+          isExported: node.isExported,
+          seedFileCount: 1,
+        },
+        blastRadius: {
+          ...fixture.deterministic.blastRadius,
+          params: { maxDepth: 2, hubThreshold: 47 },
+          semantics: {
+            ...fixture.deterministic.blastRadius.semantics,
+            propagationModel: 'conservative_file_wide_structural',
+            fileWidePropagationNote: 'Conservative structural impact.',
+          },
+        },
+        evidenceCatalog: fixture.deterministic.evidenceCatalog.map((item) =>
+          item.kind === 'node_snippet'
+            ? {
+                ...item,
+                nodeId: node.id,
+                nodeType: node.nodeType,
+                qualifiedName: node.qualifiedName,
+                filePath: node.filePath,
+                startLine: 1,
+                endLine: 2,
+              }
+            : { ...item, sourceNodeId: '55555555-5555-4555-8555-5555555555ee' },
+        ),
+      },
+      analysis: { ...fixture.analysis, summary: { ...fixture.analysis.summary, text: literal } },
+      citations: fixture.citations.map((item) =>
+        item.kind === 'node_snippet'
+          ? { ...item, nodeId: node.id, filePath: node.filePath, startLine: 1, endLine: 2 }
+          : item,
+      ),
+    });
+    const reads: string[] = [];
+    const writes: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: apiOrigin,
+        paths: [defaultGraphPath, detailPath],
+        respond: (request) => {
+          const url = new URL(request.url());
+          const key = url.pathname + url.search;
+          reads.push(key);
+          if (key === defaultGraphPath) return JSON.stringify(graph);
+          if (key === detailPath) return JSON.stringify(detail);
+          throw new Error('Unexpected read.');
+        },
+      },
+      mockRisk: {
+        origin: apiOrigin,
+        path: riskPath,
+        respond: (request) => {
+          const body = request.postData();
+          expect(body).toBe('{"maxDepth":2,"hubThreshold":47}');
+          writes.push(body ?? '');
+          return JSON.stringify(report);
+        },
+      },
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const panel = page.getByRole('region', { name: 'AI risk report' });
+    await expect(panel).toHaveCount(0);
+    await page.getByRole('button', { name: 'Select file:src/a.ts from preview' }).click();
+    await expect(
+      page
+        .getByRole('region', { name: 'Node inspector' })
+        .getByRole('heading', { name: 'a.ts', exact: true }),
+    ).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Generate risk report' })).toBeEnabled();
+    expect(writes).toEqual([]);
+    await panel.getByRole('button', { name: 'Generate risk report' }).click();
+    await expect(panel.getByRole('region', { name: 'Advisory AI analysis' })).toBeVisible();
+    await expect(panel.getByRole('region', { name: 'Deterministic report facts' })).toBeVisible();
+    await expect(panel.getByText(literal, { exact: true })).toBeVisible();
+    await expect(panel.locator('img')).toHaveCount(0);
+    await expect(panel.getByRole('link', { name: 'View E0 on GitHub (new tab)' })).toHaveAttribute(
+      'href',
+      `https://github.com/sample/architecture/blob/${COMMIT_SHA}/src/a.ts#L1-L2`,
+    );
+    await expect(panel.getByRole('link', { name: 'Evidence E0' }).first()).toHaveAttribute(
+      'href',
+      '#risk-evidence-E0',
+    );
+    const citationLink = panel.getByRole('link', { name: 'Evidence E0' }).first();
+    await citationLink.focus();
+    await expect(citationLink).toBeFocused();
+    await citationLink.press('Enter');
+    await expect(panel.locator('#risk-evidence-E0')).toBeFocused();
+    await expect(panel.locator('#risk-evidence-E0')).toBeVisible();
+    expect(writes).toEqual(['{"maxDepth":2,"hubThreshold":47}']);
+    expect(reads).toEqual([defaultGraphPath, detailPath]);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.getByRole('button', { name: 'Refresh graph' }).click();
+    await expect(panel).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Analyze blast radius' })).toBeDisabled();
+    expect(reads).toEqual([defaultGraphPath, detailPath, defaultGraphPath]);
+    expect(writes).toHaveLength(1);
     await assertCoreLandmarks(page);
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);

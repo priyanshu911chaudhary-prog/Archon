@@ -22,9 +22,10 @@ Archon is built incrementally. The following sections distinguish implemented ca
 
 - **Interactive architecture workspace (Phase 8):** Next.js App Router, React, TanStack Query, React Flow and Dagre provide repository submission, bounded job polling, folder/file/function navigation, viewport controls, selection, dependency highlighting, node inspection, and local node browsing with search and pagination. See the [frontend report](docs/phase-8-frontend.md).
 
+- **Change-impact workspace (Phase 9):** Explicit deterministic blast-radius analysis and hub exploration, stored source and edge evidence, and optional citation-linked AI risk reports bound to the confirmed graph snapshot. See the [change-impact report](docs/phase-9-change-impact.md).
+
 ### Planned / Not Yet Integrated
 
-- **Change-impact workspace:** Blast-radius visualization, source snippets, hub views and risk-report presentation. The backend APIs already exist.
 - **Semantic search:** Vector embeddings and keyword fallback.
 - **Cloud deployment:** Hosted production deployment and verification remain planned.
 
@@ -161,11 +162,13 @@ npm run test:integration
 
 The integration tests use the configured environment. Never point them at shared or production services. The risk-report route integration suite additionally requires its own disposable Redis instance and matching ownership marker; a plain integration run can skip those tests. See [Phase 7 integration requirements](docs/phase-7-ai-risk-reports.md#4-automated-verification).
 
-For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). The Phase 8 implementation checkpoint has 736 unit, 79 integration and 13 Chromium tests passing (828 total), plus a separate live full-stack browser scenario. Phase 8 release CI and merge remain pending at this checkpoint; Phase 9 is the change-impact interface.
+For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). The Phase 8 checkpoint has 828 passing regression tests and a separate live full-stack browser scenario. The Phase 9 local acceptance checkpoint records 867 passing regression tests (773 unit, 79 integration and 15 Chromium), zero duplicate React key warnings, and a separate live full-stack browser scenario with real GitHub ingestion and Gemini inference. The live run observed 32 structurally impacted nodes for `src/vanilla.ts` in Zustand, 15 validated citation identities, and a 3.691 s cold report followed by a 173 ms cached replay with no additional provider reservation. These are single-workload observations, not hosted performance or semantic accuracy guarantees. See the [Phase 9 validation scope](docs/phase-9-change-impact.md).
 
 <!-- CI bootstrap verified -->
 
 ## Development and Project Handoff
+
+- [Phase 9 Change Impact](docs/phase-9-change-impact.md) — deterministic impact, evidence inspection, report lifecycle and validation scope.
 
 - [Phase 8 Frontend](docs/phase-8-frontend.md) — architecture, interaction contracts, performance and live full-stack acceptance.
 

@@ -29,6 +29,9 @@ import {
 } from '@/lib/graph/graph-navigation';
 import { useApiSession } from '@/providers/api-session-provider';
 import { NodeInspector } from '@/components/repositories/node-inspector';
+import { RiskReportPanel } from '@/components/repositories/risk-report-panel';
+import { ChangeImpact } from '@/components/repositories/change-impact';
+import type { LifecycleRejection } from '@/components/repositories/source-evidence';
 import type { GraphCanvasSelection } from '@/lib/graph/graph-canvas';
 
 const PREVIEW_LIMIT = 100;
@@ -210,17 +213,20 @@ function GraphSummary({
   state,
   onDrill,
   isCurrent,
+  onUnavailable,
 }: {
   readonly graph: RepositoryGraphViewResponse;
   readonly state: GraphNavigationState;
   readonly onDrill: (nodeId: string) => void;
   readonly isCurrent: () => boolean;
+  readonly onUnavailable: LifecycleRejection;
 }): ReactElement {
   const searchRef = useRef<HTMLInputElement>(null);
   const [requestedNodeId, setRequestedNodeId] = useState<string | null>(null);
   const visibleIds = useMemo(() => new Set(graph.nodes.map((node) => node.id)), [graph]);
   const selectedNodeId =
     requestedNodeId !== null && visibleIds.has(requestedNodeId) ? requestedNodeId : null;
+  const selectedTarget = graph.nodes.find((node) => node.id === selectedNodeId);
   const select = useCallback(
     (nodeId: string | null): void => {
       if (!isCurrent() || (nodeId !== null && !visibleIds.has(nodeId))) return;
@@ -291,6 +297,26 @@ function GraphSummary({
               repoId={graph.repository.repoId}
               nodeId={selectedNodeId}
               hubThreshold={graph.view.hubThreshold}
+              onUnavailable={onUnavailable}
+            />
+          )}
+          <ChangeImpact
+            key={`impact:${selectedNodeId ?? 'no-selection'}`}
+            repoId={graph.repository.repoId}
+            nodeId={selectedNodeId}
+            hubThreshold={graph.view.hubThreshold}
+            visibleIds={visibleIds}
+            isCurrent={isCurrent}
+            onUnavailable={onUnavailable}
+          />
+          {selectedTarget !== undefined && (
+            <RiskReportPanel
+              key={`risk:${selectedTarget.id}`}
+              repository={graph.repository}
+              target={selectedTarget}
+              hubThreshold={graph.view.hubThreshold}
+              isCurrent={isCurrent}
+              onUnavailable={onUnavailable}
             />
           )}
           <GraphNodePreview
@@ -318,9 +344,14 @@ function GraphView({
   const queryClient = useQueryClient();
   const options = repositoryGraphQuery(client, state.repoId, navigationGraphOptions(state));
   const query = useQuery(options);
+  const [rejectedGraph, setRejectedGraph] = useState<{
+    readonly graph: RepositoryGraphViewResponse;
+    readonly error: ApiClientError;
+  } | null>(null);
   function isCurrent(graph: RepositoryGraphViewResponse, updatedAt: number): boolean {
     const current = queryClient.getQueryState(options.queryKey);
     return (
+      rejectedGraph?.graph !== graph &&
       current?.status === 'success' &&
       current.fetchStatus === 'idle' &&
       current.data === graph &&
@@ -342,6 +373,7 @@ function GraphView({
         disabled={query.isFetching}
         onClick={() => {
           void query.refetch();
+          setRejectedGraph(null);
         }}
       >
         Refresh graph
@@ -360,12 +392,25 @@ function GraphView({
           </p>
           <p>{graphRecoveryGuidance(query.error, 'graph')}</p>
         </div>
+      ) : rejectedGraph !== null && rejectedGraph.graph === query.data ? (
+        <div role="alert" className="space-y-2">
+          <p>{rejectedGraph.error.message}</p>
+          <p>
+            Graph availability was rejected by a subsequent evidence read. Refresh graph to
+            revalidate before continuing.
+          </p>
+          <p>{graphRecoveryGuidance(rejectedGraph.error, 'graph')}</p>
+        </div>
       ) : (
         <GraphSummary
           key={JSON.stringify([client.origin, query.dataUpdatedAt])}
           graph={query.data}
           state={state}
           isCurrent={() => isCurrent(query.data, query.dataUpdatedAt)}
+          onUnavailable={(error) => {
+            if (isCurrent(query.data, query.dataUpdatedAt))
+              setRejectedGraph({ graph: query.data, error });
+          }}
           onDrill={(nodeId) => {
             drill(query.data, nodeId);
           }}

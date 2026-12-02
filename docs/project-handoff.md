@@ -12,11 +12,11 @@ This document provides durable engineering context for continuing Archon across 
 
 ### Verified implementation baseline
 
-- Phase 8 implementation checkpoint: `bc587768e3d4447bd6b5851b4f54fb2d913e84dc` (tree `cb42f6e1023a85ce4e3c22df17c2c80fe475dc15`), on `feat/phase-8-frontend-foundation`.
+- Phase 8 merged baseline: `a06bb39c8de275bf6a73f871ada703246a25f9fb` (tree `632d945bc02d45c317ff01d5a536445a9f9f43da`). Phase 9 adds browser-safe risk contracts, deterministic impact inspection and the advisory risk-report interface.
 - Local regression baseline: **828 passing tests** (736 unit / 75 files, 79 integration / 14 files, 13 Chromium). A separate real full-stack browser scenario passed against Zustand commit `5d66d53be80363b94491868b41325ea058fd16bb`.
 - Production dependency audit: zero findings at the accepted checkpoint; full audit recorded four findings. No hosted deployment is claimed.
 - Phase 7 synthetic acceptance and subsequent real-repository evaluation are distinct historical workloads with semantic qualifications. See [Phase 7 report](./phase-7-ai-risk-reports.md) and the [evaluation guide](../scripts/README.md).
-- Next scope: finish release documentation and CI, then verify PR checks and merge. Phase 9 adds change-impact presentation using existing backend APIs.
+- Phase 9 local acceptance: 867 regression tests passed (773 unit, 79 integration, 15 Chromium), zero duplicate React key warnings, and one separate live GitHub/Gemini browser scenario. The live run verified deterministic impact parity, 15 structural citations, exact cache replay and resource cleanup. See [Phase 9 change impact](./phase-9-change-impact.md) for workload, performance and semantic qualifications.
 
 This document does not replace inspecting actual source code.
 
@@ -396,7 +396,7 @@ A synthetic test-fixture secret-scan false positive was corrected narrowly befor
 
 ## 12. Known Limitations and Technical Debt
 
-- Interactive graph navigation and node inspection are implemented. Change-impact and risk-report presentation, vector embeddings, semantic search and cloud deployment remain future work. Structural citation validity does not guarantee semantic entailment.
+- Interactive graph navigation, node inspection, deterministic change impact and advisory risk-report presentation are implemented. Vector embeddings, semantic search and cloud deployment remain future work. Structural citation validity does not guarantee semantic entailment.
 - Phase 6.5 `EXPLAIN` audit noted `hubs_or_nodes` exported-target selection scanned `480`/`2,400` bitmap index rows to return `15` rows (non-blocking watch item for larger future repos).
 - Pre-shutdown idle memory increases (`+50.75 MiB` in Phase 5.6; `+24.84 MiB` standalone / `+10.16 MiB` embedded in Phase 6.5) do not prove leak-free long-term operation.
 - Hosted cloud p95 latency and AI report p95 remain unverified. Phase 6.5 graph-query p95 was measured on local Docker/WSL2; Phase 7 has only three cold observations in the final synthetic run. The Phase 7.9 workload has semantic qualifications; broad public-repository AI quality and concurrent ingestion/inference memory remain unestablished.
@@ -407,8 +407,7 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 
 ## 13. Remaining Roadmap
 
-- **Phase 8.8:** Release documentation, CI validation, PR and merge.
-- **Phase 9:** Blast-radius UI, hub and snippet inspection, advisory risk-report presentation.
+- **Phase 9:** Change-impact and advisory report implementation, local hardening and controlled live-stack validation complete; remote CI and merge are separate release gates.
 - **Phase 10:** Embeddings and semantic search.
 - **Phase 11:** End-to-end testing, hardening, observability, deployment and sample repository seeding.
 - **Phase 12:** Final documentation and release.
@@ -418,6 +417,8 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 Review the current source revision, working-tree state, relevant contracts, historical evidence and acceptance scope before implementation. Use isolated resources for integration, preserve frozen reference manifests, and record measured outcomes and limitations. Stage only reviewed paths, retain normal hooks and complete required CI before merging.
 
 ## 15. Authoritative References
+
+- [Phase 9 Change Impact](./phase-9-change-impact.md)
 
 - [Phase 8 Frontend](./phase-8-frontend.md)
 
