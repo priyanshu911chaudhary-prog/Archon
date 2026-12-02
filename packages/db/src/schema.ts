@@ -1,4 +1,11 @@
-import type { EdgeType, NodeType } from '@archon/shared';
+import {
+  ACTIVE_REPOSITORY_STATUSES,
+  REPOSITORY_STATUSES,
+  TERMINAL_REPOSITORY_STATUSES,
+  type EdgeType,
+  type NodeType,
+  type RepositoryStatus,
+} from '@archon/shared';
 import { sql } from 'drizzle-orm';
 import {
   boolean,
@@ -16,27 +23,12 @@ import {
 
 export const MAX_QUALIFIED_NAME_UTF8_BYTES = 2048 as const;
 
-export const REPOSITORY_STATUSES = [
-  'queued',
-  'cloning',
-  'parsing',
-  'building_graph',
-  'ready',
-  'failed',
-  'superseded',
-] as const;
-
-export type RepositoryStatus = (typeof REPOSITORY_STATUSES)[number];
-
-export const ACTIVE_REPOSITORY_STATUSES = [
-  'queued',
-  'cloning',
-  'parsing',
-  'building_graph',
-  'ready',
-] as const;
-
-export const TERMINAL_REPOSITORY_STATUSES = ['ready', 'failed', 'superseded'] as const;
+export {
+  ACTIVE_REPOSITORY_STATUSES,
+  REPOSITORY_STATUSES,
+  TERMINAL_REPOSITORY_STATUSES,
+  type RepositoryStatus,
+};
 
 export const INGESTION_JOB_STAGES = [
   'queued',

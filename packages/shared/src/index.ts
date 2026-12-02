@@ -1,5 +1,4 @@
-export const ARCHON_APP_NAME = 'Archon' as const;
-export const ARCHON_VERSION = '0.1.0' as const;
+export { ARCHON_APP_NAME, ARCHON_VERSION } from './app-metadata.js';
 
 export {
   DEFAULT_DEV_WEB_ORIGIN,
@@ -37,8 +36,10 @@ export {
 
 export { isRepoConfigPath, isSupportedSourcePath, normalizePosixPath } from './repo-filter.js';
 
+export * from './api-contracts.js';
 export * from './analysis-contracts.js';
 export * from './parser-ipc.js';
 export * from './graph-query-contracts.js';
+export * from './graph-cursor.js';
 export * from './blast-radius-contracts.js';
 export * from './risk-report-contracts.js';

@@ -41,7 +41,18 @@ import {
   type TransitionJobStageResult,
   type VerifiedAttemptOwnershipResult,
 } from '@archon/db';
-import { SNIPPET_PROVENANCE_VERSION, createLogger, parseEnv, type AppEnv } from '@archon/shared';
+import {
+  SNIPPET_PROVENANCE_VERSION,
+  apiErrorEnvelopeSchema,
+  createLogger,
+  createRepoBodySchema,
+  createRepoResponseSchema,
+  getJobParamsSchema,
+  getJobResponseSchema,
+  healthResponseSchema,
+  parseEnv,
+  type AppEnv,
+} from '@archon/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -2004,5 +2015,329 @@ describe('Archon Fastify API (app.inject route tests)', () => {
       outcome: 'terminal',
       status: 'ready',
     });
+  });
+
+  it('validates live HTTP responses and error envelopes across /health, /repos, and /jobs/:jobId against consolidated @archon/shared DTO schemas', async () => {
+    function parseExact<T>(rawBody: string, schema: z.ZodType<T>): T {
+      const raw: unknown = JSON.parse(rawBody);
+      const parsed = schema.parse(raw);
+      expect(raw).toEqual(parsed);
+      return parsed;
+    }
+
+    const t0 = new Date('2026-12-01T10:00:00.000Z');
+    const validRequestBody = createRepoBodySchema.parse({
+      githubUrl: 'https://github.com/acme/verified-empty',
+    });
+
+    const { app } = await createTestApp({
+      envOverrides: { INGEST_RATE_LIMIT_PER_HOUR: '20' },
+      githubPrecheck: makeFakePrecheck({ supportedFileCount: 0 }),
+      checkRedisHealth: () => Promise.resolve(true),
+      now: () => t0,
+    });
+
+    // 1. /api/v1/health (200 ok) matches consolidated healthResponseSchema
+    const healthRes = await app.inject({ method: 'GET', url: '/api/v1/health' });
+    expect(healthRes.statusCode).toBe(200);
+    expect(parseExact(healthRes.body, healthResponseSchema)).toEqual({
+      status: 'ok',
+      db: 'ok',
+      redis: 'ok',
+      workerMode: 'external',
+      uptimeSec: 0,
+    });
+
+    // 2. /api/v1/repos (202 verified-empty ready -> 200 reused ready) matches consolidated createRepoResponseSchema
+    const createdRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      payload: validRequestBody,
+    });
+    expect(createdRes.statusCode).toBe(202);
+    const createdBody = parseExact(createdRes.body, createRepoResponseSchema);
+    expect(createdBody.status).toBe('ready');
+    expect(createdBody.reused).toBe(false);
+
+    const reusedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      payload: validRequestBody,
+    });
+    expect(reusedRes.statusCode).toBe(200);
+    expect(parseExact(reusedRes.body, createRepoResponseSchema)).toEqual({
+      repoId: createdBody.repoId,
+      jobId: createdBody.jobId,
+      status: 'ready',
+      reused: true,
+    });
+
+    // 3. /api/v1/jobs/:jobId matches consolidated getJobParamsSchema & getJobResponseSchema
+    const validatedParams = getJobParamsSchema.parse({ jobId: createdBody.jobId });
+    const jobRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/jobs/${validatedParams.jobId}`,
+    });
+    expect(jobRes.statusCode).toBe(200);
+    expect(parseExact(jobRes.body, getJobResponseSchema)).toEqual({
+      jobId: createdBody.jobId,
+      repoId: createdBody.repoId,
+      status: 'ready',
+      progressPct: 100,
+      stats: {
+        fileCount: 0,
+        skippedFilesCount: 0,
+        emptyJsTs: true,
+      },
+    });
+
+    // 4. Empty Git repository (422 REPO_EMPTY) and upstream errors (502, 451, 503 + Retry-After)
+    //    match consolidated apiErrorEnvelopeSchema and stay distinct from verified-empty TS/JS repos
+    const precheckCases: readonly {
+      readonly error: GitHubPrecheckError;
+      readonly expectedStatus: number;
+      readonly expectedCode: string;
+      readonly expectedRetryAfter?: string;
+    }[] = [
+      {
+        error: new GitHubPrecheckError({
+          code: 'REPO_EMPTY',
+          statusCode: 422,
+          message: 'Repository is empty and has no commits to analyze.',
+        }),
+        expectedStatus: 422,
+        expectedCode: 'REPO_EMPTY',
+      },
+      {
+        error: new GitHubPrecheckError({
+          code: 'REPO_BLOCKED',
+          statusCode: 451,
+          message: 'Repository is unavailable for legal reasons (DMCA/takedown).',
+        }),
+        expectedStatus: 451,
+        expectedCode: 'REPO_BLOCKED',
+      },
+      {
+        error: new GitHubPrecheckError({
+          code: 'GITHUB_UPSTREAM_ERROR',
+          statusCode: 502,
+          message: 'Unable to reach GitHub API. Please try again shortly.',
+        }),
+        expectedStatus: 502,
+        expectedCode: 'GITHUB_UPSTREAM_ERROR',
+      },
+      {
+        error: new GitHubPrecheckError({
+          code: 'GITHUB_RATE_LIMITED',
+          statusCode: 503,
+          retryAfterSec: 60,
+          message: 'GitHub API rate limit reached. Please retry after the cooldown period.',
+        }),
+        expectedStatus: 503,
+        expectedCode: 'GITHUB_RATE_LIMITED',
+        expectedRetryAfter: '60',
+      },
+    ];
+
+    for (const tc of precheckCases) {
+      const { app: errApp } = await createTestApp({
+        githubPrecheck: makeFakePrecheck({ error: tc.error }),
+      });
+      const errRes = await errApp.inject({
+        method: 'POST',
+        url: '/api/v1/repos',
+        payload: { githubUrl: 'https://github.com/acme/error-case' },
+      });
+      expect(errRes.statusCode).toBe(tc.expectedStatus);
+      const envelope = parseExact(errRes.body, apiErrorEnvelopeSchema);
+      expect(envelope.error.code).toBe(tc.expectedCode);
+      expect(envelope.error.message).toBe(tc.error.message);
+      if (tc.expectedRetryAfter !== undefined) {
+        expect(errRes.headers['retry-after']).toBe(tc.expectedRetryAfter);
+      }
+    }
+  });
+
+  it('exposes Retry-After via CORS on 429 RATE_LIMITED for allowed WEB_ORIGIN while keeping GET /jobs usable and blocking disallowed origins', async () => {
+    const allowedOrigin = 'https://archon.example.com';
+    const disallowedOrigin = 'https://evil.example.com';
+    const { app } = await createTestApp({
+      envOverrides: {
+        WEB_ORIGIN: allowedOrigin,
+        TRUST_PROXY_HOPS: '0',
+        INGEST_RATE_LIMIT_PER_HOUR: '1',
+      },
+    });
+
+    const firstPost = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      remoteAddress: '10.0.0.42',
+      headers: { origin: allowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(firstPost.statusCode).toBe(202);
+    const created = parseJsonBody(firstPost.body, createRepoResponseSchema);
+
+    const limitedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      remoteAddress: '10.0.0.42',
+      headers: { origin: allowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(limitedRes.statusCode).toBe(429);
+    const limitedBody = parseJsonBody(limitedRes.body, apiErrorEnvelopeSchema);
+    expect(limitedBody.error.code).toBe('RATE_LIMITED');
+
+    const retryAfterHeader = limitedRes.headers['retry-after'];
+    expect(typeof retryAfterHeader).toBe('string');
+    const retryAfterSec = Number.parseInt(String(retryAfterHeader), 10);
+    expect(Number.isSafeInteger(retryAfterSec)).toBe(true);
+    expect(retryAfterSec).toBeGreaterThanOrEqual(1);
+    expect(limitedBody.error.details?.retryAfterSec).toBe(retryAfterSec);
+
+    expect(limitedRes.headers['access-control-allow-origin']).toBe(allowedOrigin);
+    expect(limitedRes.headers['access-control-allow-credentials']).toBeUndefined();
+    const exposeHeader = limitedRes.headers['access-control-expose-headers'];
+    expect(typeof exposeHeader).toBe('string');
+    const exposedTokens = String(exposeHeader)
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0);
+    expect(exposedTokens).toContain('retry-after');
+    expect(exposedTokens).not.toContain('*');
+
+    const jobPollRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/jobs/${created.jobId}`,
+      remoteAddress: '10.0.0.42',
+      headers: { origin: allowedOrigin },
+    });
+    expect(jobPollRes.statusCode).toBe(200);
+    expect(parseJsonBody(jobPollRes.body, getJobResponseSchema).jobId).toBe(created.jobId);
+    expect(jobPollRes.headers['access-control-allow-origin']).toBe(allowedOrigin);
+
+    const disallowedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      remoteAddress: '10.0.0.42',
+      headers: { origin: disallowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(disallowedRes.statusCode).toBe(429);
+    expect(parseJsonBody(disallowedRes.body, apiErrorEnvelopeSchema).error.code).toBe(
+      'RATE_LIMITED',
+    );
+    expect(disallowedRes.headers['access-control-allow-origin']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-expose-headers']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-allow-credentials']).toBeUndefined();
+  });
+
+  it('exposes Retry-After via CORS on 503 GITHUB_RATE_LIMITED and handles JSON POST preflight for allowed vs disallowed origins', async () => {
+    const allowedOrigin = 'https://archon.example.com';
+    const disallowedOrigin = 'https://evil.example.com';
+    const { app } = await createTestApp({
+      envOverrides: {
+        WEB_ORIGIN: allowedOrigin,
+        INGEST_RATE_LIMIT_PER_HOUR: '10',
+      },
+      githubPrecheck: makeFakePrecheck({
+        error: new GitHubPrecheckError({
+          code: 'GITHUB_RATE_LIMITED',
+          statusCode: 503,
+          retryAfterSec: 90,
+          message: 'GitHub API rate limit reached. Please retry after the cooldown period.',
+        }),
+      }),
+    });
+
+    const allowedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      headers: { origin: allowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(allowedRes.statusCode).toBe(503);
+    expect(allowedRes.headers['retry-after']).toBe('90');
+    const allowedBody = parseJsonBody(allowedRes.body, apiErrorEnvelopeSchema);
+    expect(allowedBody.error.code).toBe('GITHUB_RATE_LIMITED');
+    expect(allowedBody.error.details).toBeUndefined();
+    expect(allowedRes.headers['access-control-allow-origin']).toBe(allowedOrigin);
+    expect(allowedRes.headers['access-control-allow-credentials']).toBeUndefined();
+    const exposeHeader = allowedRes.headers['access-control-expose-headers'];
+    expect(typeof exposeHeader).toBe('string');
+    const exposedTokens = String(exposeHeader)
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0);
+    expect(exposedTokens).toContain('retry-after');
+    expect(exposedTokens).not.toContain('*');
+
+    const disallowedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      headers: { origin: disallowedOrigin },
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(disallowedRes.statusCode).toBe(503);
+    expect(disallowedRes.headers['retry-after']).toBe('90');
+    expect(parseJsonBody(disallowedRes.body, apiErrorEnvelopeSchema).error.code).toBe(
+      'GITHUB_RATE_LIMITED',
+    );
+    expect(disallowedRes.headers['access-control-allow-origin']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-expose-headers']).toBeUndefined();
+    expect(disallowedRes.headers['access-control-allow-credentials']).toBeUndefined();
+
+    const noOriginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/repos',
+      payload: { githubUrl: 'https://github.com/pmndrs/zustand' },
+    });
+    expect(noOriginRes.statusCode).toBe(503);
+    expect(noOriginRes.headers['retry-after']).toBe('90');
+    expect(parseJsonBody(noOriginRes.body, apiErrorEnvelopeSchema).error.code).toBe(
+      'GITHUB_RATE_LIMITED',
+    );
+    expect(noOriginRes.headers['access-control-allow-origin']).toBeUndefined();
+    expect(noOriginRes.headers['access-control-allow-credentials']).toBeUndefined();
+
+    const allowedPreflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/api/v1/repos',
+      headers: {
+        origin: allowedOrigin,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type',
+      },
+    });
+    expect(allowedPreflight.statusCode).toBe(204);
+    expect(allowedPreflight.headers['access-control-allow-origin']).toBe(allowedOrigin);
+    expect(allowedPreflight.headers['access-control-allow-credentials']).toBeUndefined();
+    const allowMethods = allowedPreflight.headers['access-control-allow-methods'] ?? '';
+    expect(
+      allowMethods
+        .split(',')
+        .map((method) => method.trim())
+        .sort(),
+    ).toEqual(['GET', 'OPTIONS', 'POST']);
+    const allowHeaders = (allowedPreflight.headers['access-control-allow-headers'] ?? '')
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0);
+    expect(allowHeaders).toContain('content-type');
+    expect(allowHeaders).not.toContain('*');
+
+    const disallowedPreflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/api/v1/repos',
+      headers: {
+        origin: disallowedOrigin,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type',
+      },
+    });
+    expect(disallowedPreflight.headers['access-control-allow-origin']).toBeUndefined();
+    expect(disallowedPreflight.headers['access-control-allow-credentials']).toBeUndefined();
   });
 });

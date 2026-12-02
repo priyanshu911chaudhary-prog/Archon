@@ -1,4 +1,4 @@
-import { parseGitHubRepoUrl } from '@archon/shared';
+import { GITHUB_PRECHECK_ERROR_CODES, parseGitHubRepoUrl } from '@archon/shared';
 import { describe, expect, it } from 'vitest';
 import { GitHubPrecheckClient, GitHubPrecheckError, type PrecheckLogger } from './precheck.js';
 
@@ -417,5 +417,17 @@ describe('GitHubPrecheckClient', () => {
       502,
     );
     expect(payloadErr.message).not.toContain(secretToken);
+  });
+
+  it('keeps GITHUB_PRECHECK_ERROR_CODES aligned with all seven GitHubPrecheckError codes', () => {
+    expect(GITHUB_PRECHECK_ERROR_CODES).toEqual([
+      'REPO_NOT_FOUND_OR_PRIVATE',
+      'REPO_EMPTY',
+      'REPO_BLOCKED',
+      'REPO_TOO_LARGE',
+      'FILE_LIMIT_EXCEEDED',
+      'GITHUB_RATE_LIMITED',
+      'GITHUB_UPSTREAM_ERROR',
+    ]);
   });
 });

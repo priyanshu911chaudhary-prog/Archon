@@ -1,5 +1,5 @@
 import { DbError } from '@archon/db';
-import { InvalidGitHubUrlError } from '@archon/shared';
+import { InvalidGitHubUrlError, type ApiErrorEnvelope } from '@archon/shared';
 import type { FastifyInstance } from 'fastify';
 import {
   hasZodFastifySchemaValidationErrors,
@@ -7,13 +7,7 @@ import {
 } from 'fastify-type-provider-zod';
 import { GitHubPrecheckError } from './github/precheck.js';
 
-export interface ApiErrorEnvelope {
-  readonly error: {
-    readonly code: string;
-    readonly message: string;
-    readonly details?: Record<string, unknown>;
-  };
-}
+export type { ApiErrorEnvelope };
 
 export interface AppApiErrorOptions {
   readonly code: string;

@@ -4,6 +4,33 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node -e \"console.log('apps/web placeholder — Next.js added in Phase 7')\""
+    "dev": "next dev --port 3000",
+    "build": "next build",
+    "start": "next start --port 3000",
+    "typegen": "next typegen",
+    "typecheck:e2e": "tsc -p e2e/tsconfig.json --noEmit",
+    "typecheck": "next typegen && tsc --noEmit && tsc -p e2e/tsconfig.json --noEmit",
+    "test:e2e:smoke": "playwright test --config playwright.config.ts",
+    "clean": "node -e \"import('node:fs').then((fs) => { fs.rmSync('.next', { recursive: true, force: true }); fs.rmSync('next-env.d.ts', { force: true }); fs.rmSync('playwright-report', { recursive: true, force: true }); fs.rmSync('test-results', { recursive: true, force: true }); })\""
+  },
+  "dependencies": {
+    "@archon/shared": "*",
+    "@dagrejs/dagre": "3.1.4",
+    "@tanstack/react-query": "5.108.4",
+    "@xyflow/react": "13.0.3",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@tailwindcss/postcss": "4.3.5",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/jest-dom": "8.0.0",
+    "@testing-library/react": "16.3.3",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "postcss": "8.5.34",
+    "tailwindcss": "4.3.5"
   }
 }

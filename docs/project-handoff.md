@@ -1,6 +1,6 @@
 # Archon Project Handoff and Context Guide
 
-This document provides durable engineering context for continuing Archon across development phases, contributors, and AI-assisted sessions.
+This document provides durable engineering context for continuing Archon across development phases and contributors.
 
 ## 1. Document Purpose and Freshness
 
@@ -12,11 +12,11 @@ This document provides durable engineering context for continuing Archon across 
 
 ### Verified implementation baseline
 
-- Accepted implementation snapshot: `feat/phase-7-ai-risk-reports`, based on HEAD `24a5c665149edb5acf22ce7690faa8ebae729399` with 82 modified/untracked source files relative to that HEAD, including the five Phase 7.5C semantic/cache corrections. HEAD alone does not identify the tested source tree. Final Git checkpoint and PR merge are pending at authoring time.
-- Local regression baseline: **548 passing tests across 66 suites** (469 unit / 52 suites + 79 Docker-backed integration / 14 suites, including all 13 risk-report route integration tests).
-- Prior merged milestones: PR #10 (`b2fc5aa`), #11 (`785433a`), #12 (`4d4d18e`), #13 (`851d00e`), and #14 (`16300f2`, Phase 6 Graph Queries).
-- Phase 7 controlled synthetic live acceptance: 5/5 final scenarios, independently reviewed with minor caveats. See [Phase 7 report](./phase-7-ai-risk-reports.md).
-- Next scope: finalize Phase 7 Git/CI/merge, then Phase 7.9 live risk-report validation on the three frozen public repositories before moving to Phase 8 UI.
+- Phase 8 implementation checkpoint: `bc587768e3d4447bd6b5851b4f54fb2d913e84dc` (tree `cb42f6e1023a85ce4e3c22df17c2c80fe475dc15`), on `feat/phase-8-frontend-foundation`.
+- Local regression baseline: **828 passing tests** (736 unit / 75 files, 79 integration / 14 files, 13 Chromium). A separate real full-stack browser scenario passed against Zustand commit `5d66d53be80363b94491868b41325ea058fd16bb`.
+- Production dependency audit: zero findings at the accepted checkpoint; full audit recorded four findings. No hosted deployment is claimed.
+- Phase 7 synthetic acceptance and subsequent real-repository evaluation are distinct historical workloads with semantic qualifications. See [Phase 7 report](./phase-7-ai-risk-reports.md) and the [evaluation guide](../scripts/README.md).
+- Next scope: finish release documentation and CI, then verify PR checks and merge. Phase 9 adds change-impact presentation using existing backend APIs.
 
 This document does not replace inspecting actual source code.
 
@@ -36,8 +36,8 @@ Archon separates deterministic structural truth from semantic AI reasoning. Depe
 | Graph query APIs             | Persisted graph read endpoints and snippet retrieval            | Implemented (Phase 6, merged)               |
 | Blast radius                 | Direct callers/importers and 2-3 hop transitive impact          | Implemented (Phase 6, merged)               |
 | Hub detection                | Configurable incoming-edge threshold, default 30                | Implemented (Phase 6, merged)               |
-| Semantic zoom                | Folder, file, and callable graph navigation (backend API)       | Implemented (Phase 6 API; UI planned)       |
-| AI risk reports              | Exact file and line citations                                   | Implemented (Phase 7; synthetic acceptance) |
+| Semantic zoom                | Folder, file, and callable graph navigation (backend API)       | Implemented (Phase 6 API, Phase 8 UI)       |
+| AI risk reports              | Exact file and line citations                                   | Implemented (backend; qualified evaluation) |
 | Sample repositories          | Pre-indexed demonstration experience                            | Planned                                     |
 | Semantic search              | Embeddings with keyword fallback                                | Planned                                     |
 | Optional features            | Diff analysis and export                                        | Deferred                                    |
@@ -75,9 +75,10 @@ MVP non-goals include private repositories, GitHub OAuth, additional programming
 - GitHub Actions with required Quality, Dependency Audit, and Secret Scan checks.
 - Gemini HTTPS structured-output risk reports, with server-side citation validation and independent Redis quota/cache/rate-limit controls.
 
+- Next.js App Router, React, React Flow, Dagre, Tailwind, TanStack Query and Playwright.
+
 ### Planned stack
 
-- Next.js App Router, React Flow, Tailwind, and TanStack Query.
 - Gemini embeddings for semantic search (risk-report Gemini integration is implemented).
 - Vercel frontend hosting.
 - Render API and embedded worker hosting.
@@ -91,7 +92,7 @@ These hosting services are planned, not verified production deployments.
 | ----------------- | --------------------------------------------------------------------------------------------- |
 | `apps/api`        | Fastify API, ingestion, graph queries, risk reports, and optional embedded worker             |
 | `apps/worker`     | BullMQ processing, tarball extraction, isolated parser execution, and lifecycle supervision   |
-| `apps/web`        | Reserved frontend workspace; application not yet implemented                                  |
+| `apps/web`        | Interactive repository workspace, graph navigation and inspector                              |
 | `packages/core`   | Deterministic static analysis and graph extraction                                            |
 | `packages/db`     | PostgreSQL schema, migrations, graph validation/batching, ownership fencing, and repositories |
 | `packages/shared` | Environment validation, logging, graph and risk-report contracts, and parser IPC              |
@@ -121,6 +122,9 @@ The static-analysis core remains independent of HTTP, PostgreSQL, Redis, and LLM
 | Phase 6.5      | Constrained 512 MiB Linux latency/resource validation, EXPLAIN audit, documentation, and PR prep                                                     |
 | Phase 7.1–7.4  | Versioned snippet provenance, migration 0002, bounded evidence retrieval, redaction, structured inference, cache/quota/admission and API integration |
 | Phase 7.5      | Controlled synthetic live acceptance, semantic grounding correction, final full run and independent review                                           |
+| Phase 7.9      | Real-repository risk-report evaluation, technically accepted with semantic qualifications                                                            |
+| Phase 8.1–8.7  | Frontend shell, ingestion, graph queries, visualization, navigation, selection, inspector, performance and accessibility                             |
+| Phase 8.8A–B   | Committed release inventory and live full-stack acceptance                                                                                           |
 
 Key implementation checkpoints:
 
@@ -392,10 +396,10 @@ A synthetic test-fixture secret-scan false positive was corrected narrowly befor
 
 ## 12. Known Limitations and Technical Debt
 
-- Interactive frontend (`apps/web`), vector embeddings, semantic search, and cloud deployment are not yet implemented. AI risk reports are implemented; structural citation validity does not guarantee semantic entailment.
+- Interactive graph navigation and node inspection are implemented. Change-impact and risk-report presentation, vector embeddings, semantic search and cloud deployment remain future work. Structural citation validity does not guarantee semantic entailment.
 - Phase 6.5 `EXPLAIN` audit noted `hubs_or_nodes` exported-target selection scanned `480`/`2,400` bitmap index rows to return `15` rows (non-blocking watch item for larger future repos).
 - Pre-shutdown idle memory increases (`+50.75 MiB` in Phase 5.6; `+24.84 MiB` standalone / `+10.16 MiB` embedded in Phase 6.5) do not prove leak-free long-term operation.
-- Hosted cloud p95 latency and AI report p95 remain unverified. Phase 6.5 graph-query p95 was measured on local Docker/WSL2; Phase 7 has only three cold observations in the final synthetic run. Public-repository AI quality and combined ingestion/inference memory are deferred.
+- Hosted cloud p95 latency and AI report p95 remain unverified. Phase 6.5 graph-query p95 was measured on local Docker/WSL2; Phase 7 has only three cold observations in the final synthetic run. The Phase 7.9 workload has semantic qualifications; broad public-repository AI quality and concurrent ingestion/inference memory remain unestablished.
 - A known moderate dev-dependency audit finding remains in the `drizzle-kit` dependency chain.
 - Conservative static-analysis limitations remain.
 
@@ -403,47 +407,19 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 
 ## 13. Remaining Roadmap
 
-- **Phase 7.6–7.8:** Documentation, final checkpoint, CI and squash merge.
-- **Phase 7.9:** Deferred real-repository live validation of the merged Phase 7 implementation on the three frozen public snapshots (Zustand, Payments, Taxonomy).
-- **Phase 8:** Interactive semantic-zoom architecture map.
-- **Phase 9:** Blast-radius UI and snippet inspection.
+- **Phase 8.8:** Release documentation, CI validation, PR and merge.
+- **Phase 9:** Blast-radius UI, hub and snippet inspection, advisory risk-report presentation.
 - **Phase 10:** Embeddings and semantic search.
-- **Phase 11:** End-to-end testing, hardening, observability, deployment, and sample repository seeding.
+- **Phase 11:** End-to-end testing, hardening, observability, deployment and sample repository seeding.
 - **Phase 12:** Final documentation and release.
 
-### Immediate next scope
+## 14. Maintenance Checklist
 
-Finalize the accepted Phase 7 implementation through the feature-branch checkpoint and required PR checks. After merge, plan Phase 7.9 against the exact pinned commits above, using isolated resources, bounded provider reservations and independent source/claim review. No new production changes are required merely to begin validation; investigate any actual regression separately. Phase 8 UI follows this deferred validation.
-
-## 14. Starting a New AI Conversation
-
-1. Read the contribution and development workflow guide.
-2. Read this project handoff.
-3. Verify actual branch, HEAD, and working-tree state.
-4. Supply relevant current source files.
-5. Supply actual evidence required for the task.
-6. Confirm source contents are genuinely accessible.
-7. Identify stale context and missing information.
-8. Obtain architecture or implementation-batch approval.
-9. Implement one coherent batch.
-10. Verify actual results.
-11. Explicitly stage, commit, and push the approved checkpoint.
-12. Complete checkpoint review before starting the next batch.
-
-Observed limitations in the tested Gemini environment:
-
-- Historical project context was useful but incomplete.
-- ZIP attachments exposed entry listings without readable file contents.
-- Native GitHub imports exposed metadata only.
-- Plain-text source and evidence bundles were readable.
-
-These are environment-specific observations, not universal claims about Gemini.
-
-Refresh affected source files after commits. Do not assume previously supplied snapshots automatically synchronize.
-
-The developer retains control over all repository operations.
+Review the current source revision, working-tree state, relevant contracts, historical evidence and acceptance scope before implementation. Use isolated resources for integration, preserve frozen reference manifests, and record measured outcomes and limitations. Stage only reviewed paths, retain normal hooks and complete required CI before merging.
 
 ## 15. Authoritative References
+
+- [Phase 8 Frontend](./phase-8-frontend.md)
 
 - [Project README](../README.md)
 - [Contribution and Development Workflow](../CONTRIBUTING.md)

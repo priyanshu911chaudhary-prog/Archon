@@ -148,9 +148,9 @@ Earlier evidence: `archon-phase-7-5a2-verified-evidence.zip` SHA-256 `dc4178efcf
 
 Final external runner `Archon-7.5C.4-final-full-R1.zip`, component-manifest SHA-256 `3337e12e548fb5d842208fd846cee0d2288c90fcc674492904cbd55f2cb16e2f`. It validates immutable image/source pins, rehearses disposable infrastructure without a key, and requires explicit single-use live authorization. Historical harnesses and evidence are not part of this repository; a fresh clone alone is insufficient for exact historical reproduction. Do not delete authorization locks or blindly rerun historical scripts. Fresh reproductions require newly owned resources, current quota authorization and independent review.
 
-## 7. Deferred validation and next scope
+## 7. Historical follow-up scope and subsequent status
 
-Phase 7.9 will run live reports on the previously frozen public repositories after the Phase 7 merge:
+The planned Phase 7.9 workload targeted these frozen public repository snapshots:
 
 | Repository                            | Pinned commit                              |
 | ------------------------------------- | ------------------------------------------ |
@@ -160,4 +160,4 @@ Phase 7.9 will run live reports on the previously frozen public repositories aft
 
 Historical parser/persistence/query benchmarks on these repositories are not Phase 7 live AI validation. Reuse verified snapshots, compare compatible graph projections and frozen sampled scores without changing denominators, select representative direct/transitive/complex targets before inference, independently review generated claims and measure ingestion, inference/cache, quota and resource use. No code modification is required to start that validation. Investigate any actual failure separately.
 
-The controlled 512 MiB result measures an idle embedded worker plus sequential AI traffic. It does not establish simultaneous ingestion/parser/inference capacity, long-duration memory retention, hosted free-tier feasibility, broad prompt-injection resistance or the PRD sub-8-second p95 target. Phase 8 frontend integration, Phase 9 blast-radius UI, Phase 10 embeddings/search, and hosted hardening/deployment remain future work.
+The controlled 512 MiB result measures an idle embedded worker plus sequential AI traffic. It does not establish simultaneous ingestion/parser/inference capacity, long-duration memory retention, hosted free-tier feasibility, broad prompt-injection resistance or the PRD sub-8-second p95 target. At the Phase 7.5 checkpoint these frontend and deployment milestones remained future work. Subsequently, Phase 7.9 received technical acceptance with semantic qualifications (external report `archon-phase-7-9f-independent-review-93472091d797.json`, SHA-256 `ee07861e5ef9042e775eca5fe1ce063821d30ae397b076b4a925ad0e8a8e02de`). Phase 8 frontend implementation and local acceptance are recorded in [the frontend report](./phase-8-frontend.md). Change-impact presentation, embeddings/search and hosted deployment remain future scope.

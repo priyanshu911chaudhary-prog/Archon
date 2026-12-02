@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TarballExtractionError } from './errors.js';
 import { withExtractedRepo, type ExtractGitHubTarballOptions } from './github-tarball.js';
-import { buildGzippedUstar, type UstarFixtureEntry } from './tar-test-utils.js';
+import { buildGzippedUstar, buildUstarBuffer, type UstarFixtureEntry } from './tar-test-utils.js';
 import { gzipSync } from 'node:zlib';
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -783,6 +783,115 @@ describe('withExtractedRepo (safe GitHub tarball extractor)', () => {
     );
     expect(observedInternalTimeout).toBe(true);
     expect(externalAbort.signal.aborted).toBe(true);
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('rejects raw backslashes before any platform path normalization', async () => {
+    const archive = buildGzippedUstar([{ path: `${PREFIX}/src\\index.ts`, content: 'export {};' }]);
+    const callback = vi.fn(() => Promise.resolve());
+    await expectTarballError(
+      withExtractedRepo(baseOptions(createTarballMockFetch(archive)), callback),
+      'TARBALL_SECURITY_VIOLATION',
+    );
+    expect(callback).not.toHaveBeenCalled();
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('rejects forbidden sparse entry metadata even when the tar parser marks it ignored', async () => {
+    const raw = buildUstarBuffer([{ path: `${PREFIX}/docs/sparse` }]);
+    raw.write('S', 156, 1, 'ascii');
+    raw.fill(0x20, 148, 156);
+    const checksum = raw.subarray(0, 512).reduce((sum, value) => sum + value, 0);
+    raw.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    const callback = vi.fn(() => Promise.resolve());
+    await expectTarballError(
+      withExtractedRepo(baseOptions(createTarballMockFetch(gzipSync(raw))), callback),
+      'TARBALL_SECURITY_VIOLATION',
+    );
+    expect(callback).not.toHaveBeenCalled();
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('writes empty and multi-chunk entries exactly with complete stream byte accounting', async () => {
+    const contents = 'export const data = "' + 'x'.repeat(96 * 1024) + '";\n';
+    const raw = buildUstarBuffer([
+      { path: `${PREFIX}/src/empty.ts`, content: '' },
+      { path: `${PREFIX}/src/large.ts`, content: contents },
+      { path: `${PREFIX}/docs/ignored.txt`, content: 'ignored' },
+    ]);
+    const archive = gzipSync(raw);
+    await withExtractedRepo(baseOptions(createTarballMockFetch(archive)), async (workspace) => {
+      expect(workspace.supportedFiles).toEqual(['src/empty.ts', 'src/large.ts']);
+      expect(await readFile(path.join(workspace.rootDir, 'src/empty.ts'))).toHaveLength(0);
+      expect(await readFile(path.join(workspace.rootDir, 'src/large.ts'), 'utf8')).toBe(contents);
+      expect(workspace.stats.compressedBytes).toBe(archive.length);
+      expect(workspace.stats.decompressedBytes).toBe(raw.length);
+      expect(workspace.stats.writtenBytes).toBe(Buffer.byteLength(contents));
+      expect(workspace.stats.skippedFilesCount).toBe(1);
+    });
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('rejects nonzero bytes after the tar terminator without invoking the callback', async () => {
+    const raw = buildUstarBuffer([{ path: `${PREFIX}/src/a.ts`, content: 'export {};' }]);
+    const archive = gzipSync(
+      Buffer.concat([raw, Buffer.alloc(64 * 1024), Buffer.from('unexpected trailing data')]),
+    );
+    const callback = vi.fn(() => Promise.resolve());
+    const err = await expectTarballError(
+      withExtractedRepo(baseOptions(createTarballMockFetch(archive)), callback),
+      'TARBALL_PARSE_ERROR',
+    );
+    expect(err.retryable).toBe(false);
+    expect(callback).not.toHaveBeenCalled();
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('does not allow a tar terminator to bypass the decompressed byte cap', async () => {
+    const raw = buildUstarBuffer([{ path: `${PREFIX}/src/a.ts`, content: 'export {};' }]);
+    const archive = gzipSync(Buffer.concat([raw, Buffer.alloc(64 * 1024)]));
+    const callback = vi.fn(() => Promise.resolve());
+    await expectTarballError(
+      withExtractedRepo(
+        baseOptions(createTarballMockFetch(archive), { maxDecompressedBytes: raw.length + 8192 }),
+        callback,
+      ),
+      'TARBALL_SIZE_LIMIT_EXCEEDED',
+    );
+    expect(callback).not.toHaveBeenCalled();
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('verifies the gzip trailer even after a valid tar terminator', async () => {
+    const raw = buildUstarBuffer([{ path: `${PREFIX}/src/a.ts`, content: 'export {};' }]);
+    const archive = gzipSync(Buffer.concat([raw, Buffer.alloc(64 * 1024)]));
+    const crcOffset = archive.length - 8;
+    archive.writeUInt32LE((archive.readUInt32LE(crcOffset) ^ 1) >>> 0, crcOffset);
+    const callback = vi.fn(() => Promise.resolve());
+    const err = await expectTarballError(
+      withExtractedRepo(baseOptions(createTarballMockFetch(archive)), callback),
+      'TARBALL_PARSE_ERROR',
+    );
+    expect(err.retryable).toBe(true);
+    expect(callback).not.toHaveBeenCalled();
+    expect(await readdir(tempBaseDir)).toEqual([]);
+  });
+
+  it('rejects oversized tar metadata before allocating its body', async () => {
+    const raw = buildUstarBuffer([
+      { path: `${PREFIX}/metadata`, content: 'x'.repeat(64 * 1024 + 1) },
+    ]);
+    raw.write('x', 156, 1, 'ascii');
+    raw.fill(0x20, 148, 156);
+    const checksum = raw.subarray(0, 512).reduce((sum, value) => sum + value, 0);
+    raw.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    const callback = vi.fn(() => Promise.resolve());
+    const err = await expectTarballError(
+      withExtractedRepo(baseOptions(createTarballMockFetch(gzipSync(raw))), callback),
+      'TARBALL_PARSE_ERROR',
+    );
+    expect(err.retryable).toBe(false);
+    expect(callback).not.toHaveBeenCalled();
     expect(await readdir(tempBaseDir)).toEqual([]);
   });
 });

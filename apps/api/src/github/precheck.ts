@@ -1,20 +1,17 @@
-import { isSupportedSourcePath, type ParsedGitHubRepoUrl } from '@archon/shared';
+import {
+  isSupportedSourcePath,
+  type GitHubPrecheckErrorCode,
+  type ParsedGitHubRepoUrl,
+} from '@archon/shared';
 import { z } from 'zod';
+
+export type { GitHubPrecheckErrorCode };
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
 const LOW_RATE_LIMIT_WARN_THRESHOLD = 200;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_AFTER_SEC = 60;
-
-export type GitHubPrecheckErrorCode =
-  | 'REPO_NOT_FOUND_OR_PRIVATE'
-  | 'REPO_EMPTY'
-  | 'REPO_BLOCKED'
-  | 'REPO_TOO_LARGE'
-  | 'FILE_LIMIT_EXCEEDED'
-  | 'GITHUB_RATE_LIMITED'
-  | 'GITHUB_UPSTREAM_ERROR';
 
 export interface GitHubPrecheckErrorOptions {
   readonly code: GitHubPrecheckErrorCode;
