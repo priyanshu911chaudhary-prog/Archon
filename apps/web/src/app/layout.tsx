@@ -21,7 +21,7 @@ export default function RootLayout({ children }: RootLayoutProps): ReactElement 
 
   return (
     <html lang="en">
-      <body className="min-h-screen bg-slate-50 text-slate-900 antialiased">
+      <body className="min-h-screen bg-[var(--archon-background)] text-[var(--archon-foreground)] antialiased">
         <QueryProvider>
           <ApiSessionProvider>
             <AppShell>{children}</AppShell>

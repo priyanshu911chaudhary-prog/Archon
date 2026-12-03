@@ -14,7 +14,7 @@ import { graphRecoveryGuidance } from '@/lib/api/graph-recovery';
 import { useApiSession } from '@/providers/api-session-provider';
 
 export const evidenceButtonClass =
-  'rounded-md border border-slate-300 px-3 py-2 text-sm font-medium disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2';
+  'archon-control rounded-md border border-slate-300 px-2.5 py-1.5 text-sm font-medium disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2';
 
 export function SourceExcerpt({ text }: { readonly text: string | null }): ReactElement {
   const [open, setOpen] = useState(false);
@@ -40,7 +40,7 @@ export function SourceExcerpt({ text }: { readonly text: string | null }): React
                 Stored repository text, not executed or redacted. May be incomplete. Line ranges
                 describe the persisted source entity, not necessarily this excerpt.
               </p>
-              <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-100 p-3 text-sm">
+              <pre className="archon-code max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-slate-950 p-3 text-xs text-slate-200">
                 <code>{text}</code>
               </pre>
             </>
@@ -168,7 +168,10 @@ function EdgePage({
       {data.items.length === 0 && <p>No matching stored edges.</p>}
       <ul className="space-y-3">
         {data.items.map((item) => (
-          <li key={item.edgeId} className="min-w-0 space-y-2 rounded border border-slate-200 p-3">
+          <li
+            key={item.edgeId}
+            className="min-w-0 archon-result space-y-2 rounded-lg border border-slate-200 p-2.5"
+          >
             <p className="break-all">
               {item.edgeType} · {item.peerNode.qualifiedName}
             </p>

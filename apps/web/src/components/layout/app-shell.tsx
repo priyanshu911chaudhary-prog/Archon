@@ -1,14 +1,21 @@
+'use client';
+
 import { ARCHON_APP_NAME, ARCHON_VERSION } from '@archon/shared/browser';
 import Link from 'next/link';
-import type { ReactElement, ReactNode } from 'react';
+import { Moon, Network, Sun } from 'lucide-react';
+import { useState, type ReactElement, type ReactNode } from 'react';
 
 export interface AppShellProps {
   readonly children: ReactNode;
 }
 
 export function AppShell({ children }: AppShellProps): ReactElement {
+  const [dark, setDark] = useState(false);
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
+    <div
+      data-archon-theme={dark ? 'dark' : 'light'}
+      className="archon-app flex min-h-screen min-w-0 flex-col bg-[var(--archon-background)] text-[var(--archon-foreground)]"
+    >
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-md focus:bg-slate-900 focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white focus:outline-2 focus:outline-offset-2 focus:outline-slate-900"
@@ -17,12 +24,15 @@ export function AppShell({ children }: AppShellProps): ReactElement {
       </a>
 
       <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-4 px-6 py-4">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6">
+          <div className="flex items-center gap-2">
             <Link
               href="/"
-              className="rounded-sm text-xl font-semibold tracking-tight text-slate-900 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+              className="inline-flex items-center gap-2 rounded-lg text-xl font-bold tracking-tight text-slate-900 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
             >
+              <span className="grid size-8 place-items-center rounded-lg bg-blue-700 text-white">
+                <Network aria-hidden="true" className="size-5" />
+              </span>
               {ARCHON_APP_NAME}
             </Link>
             <span className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-800">
@@ -30,13 +40,29 @@ export function AppShell({ children }: AppShellProps): ReactElement {
             </span>
           </div>
 
-          <nav aria-label="Primary" className="flex items-center gap-4">
+          <nav aria-label="Primary" className="flex items-center gap-2">
             <Link
               href="/"
               className="rounded-md px-2.5 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
             >
               Home
             </Link>
+            <button
+              type="button"
+              aria-label="Dark appearance"
+              aria-pressed={dark}
+              className="archon-control inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1.5 text-xs font-medium"
+              onClick={() => {
+                setDark((value) => !value);
+              }}
+            >
+              {dark ? (
+                <Sun aria-hidden="true" className="size-4" />
+              ) : (
+                <Moon aria-hidden="true" className="size-4" />
+              )}
+              <span className="hidden sm:inline">{dark ? 'Light' : 'Dark'}</span>
+            </button>
           </nav>
         </div>
       </header>
@@ -44,13 +70,13 @@ export function AppShell({ children }: AppShellProps): ReactElement {
       <main
         id="main-content"
         tabIndex={-1}
-        className="mx-auto w-full max-w-4xl flex-1 px-6 py-10 focus:outline-none"
+        className="archon-main mx-auto w-full max-w-7xl min-w-0 flex-1 px-3 py-3 focus:outline-none sm:px-6 sm:py-5"
       >
         {children}
       </main>
 
       <footer className="border-t border-slate-200 bg-white">
-        <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 px-6 py-4 text-xs text-slate-700">
+        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6 text-xs text-slate-700">
           <span>
             {ARCHON_APP_NAME} v{ARCHON_VERSION} — Software Architecture Intelligence
           </span>

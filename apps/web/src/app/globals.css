@@ -2,6 +2,19 @@
 
 :root {
   color-scheme: light;
+  --archon-background: #f4f6fa;
+  --archon-surface: #ffffff;
+  --archon-border: #dbe2ec;
+  --archon-foreground: #172033;
+}
+
+@layer components {
+  .archon-surface {
+    background: var(--archon-surface);
+    border: 1px solid var(--archon-border);
+    border-radius: 1rem;
+    box-shadow: 0 2px 6px rgb(23 32 51 / 4%);
+  }
 }
 
 body {
@@ -16,4 +29,493 @@ body {
     'Helvetica Neue',
     Arial,
     sans-serif;
+}
+
+/* Workspace geometry is presentation-only. The graph and all operation components stay mounted. */
+.archon-main:has(.archon-workspace) {
+  max-width: 1680px;
+  padding: 0.5rem 0.75rem;
+}
+.archon-workspace-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: start;
+}
+.archon-panel {
+  background: var(--archon-surface);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.75rem;
+  padding: 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.archon-panel h2,
+.archon-panel h3 {
+  font-weight: 650;
+  color: var(--archon-foreground);
+}
+.archon-panel h4,
+.archon-panel h5 {
+  color: var(--archon-foreground);
+}
+.archon-panel h5 {
+  margin-top: 0.75rem;
+}
+.archon-control {
+  min-height: 34px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--archon-surface);
+  transition: background-color 120ms;
+}
+.archon-control:hover:not(:disabled) {
+  background: var(--archon-soft);
+}
+.archon-control[aria-pressed='true'] {
+  border-color: var(--archon-primary);
+  background: var(--archon-selected);
+  color: var(--archon-selected-text);
+}
+.archon-control:focus-visible {
+  outline: 2px solid var(--archon-primary);
+  outline-offset: 2px;
+}
+.archon-control:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.archon-metrics > div {
+  min-width: 0;
+  background: var(--archon-soft);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  padding: 0.5rem;
+  overflow-wrap: anywhere;
+}
+.archon-metrics dt {
+  color: var(--archon-muted);
+  font-size: 0.75rem;
+}
+.archon-metrics dd {
+  margin-top: 0.25rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.archon-node-list {
+  max-height: 17rem;
+  overflow: auto;
+}
+.archon-node-row:has(button[aria-pressed='true']) {
+  background: var(--archon-selected);
+}
+.archon-result {
+  background: var(--archon-soft);
+  border: 1px solid var(--archon-border);
+}
+.archon-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1.6;
+}
+.archon-report-facts {
+  background: var(--archon-soft);
+}
+.archon-advisory {
+  border-inline-start: 3px solid var(--archon-advisory);
+}
+.archon-risk-category {
+  display: inline-block;
+  border-radius: 0.375rem;
+  padding: 0.125rem 0.4rem;
+  background: var(--archon-selected);
+  color: var(--archon-selected-text);
+}
+.archon-risk-category[data-risk='medium'] {
+  background: var(--archon-warning-surface);
+  color: var(--archon-warning-text);
+}
+.archon-index-status {
+  background: var(--archon-soft);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  padding: 0.6rem;
+}
+.archon-drawable {
+  height: clamp(320px, 43dvh, 440px);
+}
+.archon-map h3 {
+  font-size: 0.95rem;
+}
+.archon-map > p,
+.archon-map > ul,
+.archon-map > div:not(.archon-drawable) {
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+.archon-graph-node {
+  border-inline-start-width: 4px;
+}
+.archon-graph-node[data-node-kind='folder'] {
+  border-inline-start-color: #d97706;
+}
+.archon-graph-node[data-node-kind='file'] {
+  border-inline-start-color: #2563eb;
+}
+.archon-graph-node[data-node-kind='function'] {
+  border-inline-start-color: #0d9488;
+}
+.archon-graph-node[data-node-kind='class'] {
+  border-inline-start-color: #7c3aed;
+}
+.archon-graph-node[data-node-kind='symbol'] {
+  border-inline-start-color: #64748b;
+}
+.archon-graph-node[data-selection-role='selected'] {
+  border-inline-start-color: #1d4ed8;
+}
+.archon-job-progress,
+.archon-coverage-progress {
+  appearance: none;
+  border: 0;
+  background: var(--archon-soft);
+  border-radius: 999px;
+  overflow: hidden;
+  --archon-progress: #2563eb;
+}
+.archon-job-progress[data-job-status='ready'] {
+  --archon-progress: #047857;
+}
+.archon-job-progress[data-job-status='failed'] {
+  --archon-progress: #b91c1c;
+}
+.archon-job-progress[data-job-status='superseded'] {
+  --archon-progress: #b45309;
+}
+.archon-job-progress::-webkit-progress-bar,
+.archon-coverage-progress::-webkit-progress-bar {
+  background: var(--archon-soft);
+  border-radius: 999px;
+}
+.archon-job-progress::-webkit-progress-value,
+.archon-coverage-progress::-webkit-progress-value {
+  background: var(--archon-progress);
+  border-radius: 999px;
+}
+.archon-job-progress::-moz-progress-bar,
+.archon-coverage-progress::-moz-progress-bar {
+  background: var(--archon-progress);
+  border-radius: 999px;
+}
+:root {
+  --archon-soft: #eef2f7;
+  --archon-muted: #475569;
+  --archon-primary: #1d4ed8;
+  --archon-selected: #dbeafe;
+  --archon-selected-text: #1e40af;
+  --archon-advisory: #7c3aed;
+  --archon-warning-surface: #fef3c7;
+  --archon-warning-text: #78350f;
+}
+@media (min-width: 768px) {
+  .archon-drawable {
+    height: clamp(380px, 52dvh, 620px);
+  }
+}
+@media (min-width: 1100px) {
+  .archon-workspace-columns {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 340px);
+  }
+  .archon-map-column {
+    position: sticky;
+    top: 0.75rem;
+    align-self: start;
+  }
+  .archon-drawable {
+    height: clamp(400px, 57dvh, 620px);
+  }
+}
+@media (max-width: 639px) {
+  .archon-workspace .archon-control {
+    min-height: 36px;
+    font-size: 0.75rem;
+  }
+  .archon-history-list {
+    flex-basis: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .archon-control {
+    transition: none;
+  }
+}
+/* Dark appearance also applies to the Radix portal outside the application shell. */
+html:has(.archon-app[data-archon-theme='dark']) {
+  color-scheme: dark;
+  --archon-background: #10141c;
+  --archon-surface: #1a202c;
+  --archon-border: #394657;
+  --archon-foreground: #edf2f9;
+  --archon-soft: #242f3e;
+  --archon-muted: #b5c4d8;
+  --archon-primary: #91b7ff;
+  --archon-selected: #263f62;
+  --archon-selected-text: #dbeafe;
+  --archon-advisory: #bdabff;
+  --archon-warning-surface: #49371b;
+  --archon-warning-text: #fce0a4;
+}
+html:has(.archon-app[data-archon-theme='dark']) :is(.archon-app, .archon-guide) .bg-white {
+  background-color: var(--archon-surface);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(.bg-slate-50, .bg-slate-100, .bg-slate-200) {
+  background-color: var(--archon-soft);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(.border-slate-200, .border-slate-300, .border-slate-400) {
+  border-color: var(--archon-border);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(.text-slate-900, .text-slate-800) {
+  color: var(--archon-foreground);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(.text-slate-700, .text-slate-600) {
+  color: var(--archon-muted);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(.text-blue-700, .text-blue-800, .text-blue-900) {
+  color: #bfdbfe;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-guide {
+  background: var(--archon-surface);
+  color: var(--archon-foreground);
+  border-color: var(--archon-border);
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app :is(.bg-blue-50, .bg-violet-100) {
+  background: #253755;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .text-violet-900 {
+  color: #ddd6fe;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app :is(.bg-amber-50, .bg-amber-100) {
+  background: var(--archon-warning-surface);
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app :is(.text-amber-900, .text-amber-950) {
+  color: var(--archon-warning-text);
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .bg-red-50 {
+  background: #48272d;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .text-red-900 {
+  color: #fecaca;
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(button, input, select, a):focus-visible {
+  outline-color: var(--archon-primary);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(input, select):not([type='radio']):not([type='checkbox']) {
+  background-color: var(--archon-surface);
+  color: var(--archon-foreground);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(button, a).hover\:bg-slate-100:hover {
+  background: var(--archon-soft);
+  color: var(--archon-foreground);
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .archon-graph-node {
+  background: var(--archon-surface);
+  color: var(--archon-foreground);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .archon-graph-node[data-selection-role='selected'] {
+  box-shadow: inset 0 0 0 2px #91b7ff;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .react-flow {
+  background: #141b26;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .react-flow__background {
+  background: transparent;
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .react-flow__edge
+  [data-edge-kind='imports']
+  .react-flow__edge-path {
+  stroke: #b5c4d8 !important;
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .react-flow__edge
+  [data-edge-kind='calls']
+  .react-flow__edge-path {
+  stroke: #5eead4 !important;
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .react-flow__edge
+  [data-edge-kind='mixed']
+  .react-flow__edge-path {
+  stroke: #c4b5fd !important;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .react-flow__arrowhead polyline {
+  stroke: #b5c4d8;
+  fill: #b5c4d8;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .react-flow__controls-button {
+  background: var(--archon-surface);
+  color: var(--archon-foreground);
+  border-color: var(--archon-border);
+  fill: currentColor;
+}
+
+.archon-risk-category[data-risk='high'] {
+  background: #fee2e2;
+  color: #991b1b;
+}
+.archon-risk-category[data-risk='unknown'] {
+  background: var(--archon-soft);
+  color: var(--archon-muted);
+}
+.archon-workspace [tabindex='-1'] {
+  scroll-margin-block-start: 1rem;
+}
+.archon-workspace nav[aria-label='Investigation shortcuts'] a {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+.archon-workspace .archon-panel [role='alert'] {
+  border-inline-start: 3px solid #b91c1c;
+  padding-inline-start: 0.5rem;
+}
+@media (min-width: 1100px) {
+  .archon-investigation {
+    max-height: min(72dvh, 760px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-inline-end: 0.25rem;
+    scrollbar-gutter: stable;
+  }
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .archon-risk-category[data-risk='high'] {
+  background: #48272d;
+  color: #fecaca;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .archon-legend-imports {
+  border-color: #b5c4d8;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .archon-legend-calls {
+  border-color: #5eead4;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .archon-legend-mixed {
+  background: repeating-linear-gradient(
+    to right,
+    #c4b5fd 0 8px,
+    transparent 8px 11px,
+    #c4b5fd 11px 13px,
+    transparent 13px 16px
+  ) !important;
+}
+html:has(.archon-app[data-archon-theme='dark']) .archon-app .archon-control[aria-pressed='true'] {
+  color: var(--archon-selected-text);
+  border-color: var(--archon-primary);
+  background: var(--archon-selected);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .archon-graph-node[data-selection-role='incoming'] {
+  box-shadow: inset 0 0 0 1px #fbbf24;
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .archon-graph-node[data-selection-role='outgoing'] {
+  box-shadow: inset 0 0 0 1px #5eead4;
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  .archon-app
+  .archon-graph-node[data-selection-role='reciprocal'] {
+  box-shadow: inset 0 0 0 1px #c4b5fd;
+}
+
+/* Final workspace refinements: only visual geometry and accessible navigation. */
+.archon-route-header {
+  border-radius: 0.75rem;
+}
+.archon-repository-toolbar a,
+.archon-back-to-map {
+  text-decoration: none;
+}
+.archon-workspace .react-flow__controls {
+  flex-direction: row;
+  max-width: calc(100% - 24px);
+}
+.archon-workspace .react-flow__controls-button {
+  width: 36px;
+  height: 36px;
+}
+.archon-workspace .react-flow__controls-button:focus-visible {
+  outline: 2px solid var(--archon-primary);
+  outline-offset: -2px;
+}
+@media (min-width: 1100px) {
+  .archon-workspace-columns {
+    grid-template-columns: minmax(0, 1fr) minmax(340px, 29%);
+  }
+  .archon-investigation {
+    max-height: min(78dvh, 860px);
+  }
+}
+@media (max-width: 1099px) {
+  .archon-investigation {
+    scroll-margin-block-start: 0.5rem;
+  }
+}
+@media (max-width: 639px) {
+  .archon-route-header {
+    padding: 0.375rem 0.5rem;
+  }
+  .archon-route-header h1 {
+    font-size: 0.9375rem;
+  }
+  .archon-history-list {
+    flex-basis: auto;
+  }
+  .archon-history .archon-control,
+  .archon-projection .archon-control,
+  .archon-layout-controls .archon-control,
+  .archon-quick-actions .archon-control {
+    min-height: 32px;
+    padding: 0.25rem 0.5rem;
+  }
+  .archon-quick-actions {
+    width: 100%;
+  }
+  .archon-quick-actions > * {
+    flex: 0 1 auto;
+  }
+  .archon-graph-node .text-sm {
+    font-size: 1rem;
+    line-height: 1.25;
+  }
+  .archon-workspace .react-flow__controls-button {
+    width: 40px;
+    height: 40px;
+  }
+  .archon-drawable {
+    height: clamp(300px, 40dvh, 420px);
+  }
 }

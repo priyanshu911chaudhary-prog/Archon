@@ -95,7 +95,7 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
     <div className="min-w-0 space-y-4 break-words">
       <section
         aria-label="Deterministic report facts"
-        className="space-y-2 rounded border border-slate-200 p-3"
+        className="archon-report-facts space-y-2 rounded-lg border border-slate-200 p-2.5"
       >
         <h4 className="font-semibold">Deterministic report facts</h4>
         <p className="break-all">
@@ -109,7 +109,7 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
             ? 'Reverse call dependencies'
             : 'Conservative file-wide structural propagation'}
         </p>
-        <dl className="grid gap-2 sm:grid-cols-3">
+        <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
           <div>
             <dt>Impacted nodes</dt>
             <dd>
@@ -129,7 +129,7 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
       </section>
       <section
         aria-label="Advisory AI analysis"
-        className="space-y-3 rounded border border-slate-200 p-3"
+        className="archon-advisory space-y-3 rounded-lg border border-slate-200 p-2.5"
       >
         <h4 className="font-semibold">Advisory AI analysis</h4>
         <p>
@@ -139,7 +139,11 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
         {analysis.status === 'generated' ? (
           <>
             <p>
-              Risk level: <strong>{analysis.riskLevel}</strong> · Model: {analysis.model}
+              Risk level:{' '}
+              <strong className="archon-risk-category" data-risk={analysis.riskLevel}>
+                {analysis.riskLevel}
+              </strong>{' '}
+              · Model: {analysis.model}
             </p>
             <h5 className="font-semibold">Summary</h5>
             <p className="whitespace-pre-wrap">{analysis.summary.text}</p>
@@ -199,10 +203,10 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
       </section>
       <section
         aria-label="Evidence coverage"
-        className="space-y-2 rounded border border-slate-200 p-3"
+        className="archon-report-facts space-y-2 rounded-lg border border-slate-200 p-2.5"
       >
         <h4 className="font-semibold">Evidence coverage</h4>
-        <dl className="grid gap-2 text-sm sm:grid-cols-2">
+        <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
           <div>
             <dt>Available impacted nodes</dt>
             <dd>{coverage.availableImpactedNodes}</dd>
@@ -281,7 +285,7 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
                 key={entry.evidenceId}
                 id={`risk-evidence-${entry.evidenceId}`}
                 tabIndex={-1}
-                className="min-w-0 rounded border border-slate-200 p-2"
+                className="archon-result min-w-0 rounded-lg border border-slate-200 p-2.5"
               >
                 <p className="font-medium">
                   {entry.evidenceId} · {entry.kind === 'node_snippet' ? entry.role : 'call site'} ·{' '}
@@ -436,10 +440,7 @@ export function RiskReportPanel({
     }
   }
   return (
-    <section
-      aria-label="AI risk report"
-      className="min-w-0 space-y-3 rounded-xl border border-slate-200 p-4"
-    >
+    <section aria-label="AI risk report" className="archon-panel min-w-0 space-y-2">
       <h3 className="font-semibold">AI risk report</h3>
       <p>
         Generate an optional advisory report for the selected snapshot. Eligible requests may send

@@ -26,6 +26,8 @@ Archon is built incrementally. The following sections distinguish implemented ca
 
 - **Repository search (Phase 10):** Explicit incremental Gemini embedding indexing, PostgreSQL pgvector cosine-distance retrieval, independent keyword search, and hybrid reciprocal rank fusion. Search results link to persisted graph nodes, including nodes outside the current projection. See the [semantic search report](docs/phase-10-semantic-search.md).
 
+- **Responsive investigation interface (Phase 11):** Graph-first workspace, contextual investigation, accessible graph help, light/dark appearance, lifecycle visualization, and compact repository search and impact reporting. See the [UI redesign and validation report](docs/phase-11-ui-redesign.md).
+
 ### Planned / Not Yet Integrated
 
 - **Cloud deployment:** Hosted production deployment and verification remain planned.
@@ -173,9 +175,13 @@ After applying all five migrations and ingesting a repository, open Repository c
 
 The Phase 10 local checkpoint records **903 passing regression tests** (803 unit, 84 integration, 16 Chromium) plus a separate live browser scenario. In a frozen 12-query, two-repository evaluation (315 indexed nodes, 36 retrievals), mean Recall@10 was 76.39% keyword, 100% semantic and 87.50% hybrid. Median request latencies were 80.24 ms, 580.49 ms and 637.29 ms, respectively. This is a small known-target evaluation, not a universal accuracy or hosted performance claim. Hybrid ranking missed some targets recovered by semantic search. See [the Phase 10 report](docs/phase-10-semantic-search.md) for the exact oracle, evaluation scope and limitations.
 
+The Phase 11 isolated release candidate passed **907 regression tests** (807 unit, 84 integration, 16 Chromium), preserving all 903 Phase 10 identities. Local application subsequently passed formatting, compilation, typechecking, lint and production build checks against the same runtime source hashes. The [Phase 11 report](docs/phase-11-ui-redesign.md) records responsive observations, comparative performance and remaining limitations.
+
 <!-- CI bootstrap verified -->
 
 ## Development and Project Handoff
+
+- [Phase 11 UI Redesign](docs/phase-11-ui-redesign.md) — responsive investigation interface, preserved behavior, validation and performance limitations.
 
 - [Phase 10 Semantic Search](docs/phase-10-semantic-search.md) — embedding lifecycle, retrieval contracts, quota controls and live evaluation.
 

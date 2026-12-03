@@ -129,7 +129,9 @@ describe('apps/web foundation page', () => {
     expect(screen.getByRole('button', { name: 'Analyze repository' })).toBeEnabled();
     expect(screen.getByRole('form', { name: 'Analyze a repository' })).toBeInTheDocument();
     expect(
-      screen.getByText(/planned for subsequent Phase 8 and Phase 9 batches/i),
+      screen.getByText(
+        /Track ingestion progress, explore dependency graphs, and investigate change impact/i,
+      ),
     ).toBeInTheDocument();
   });
 });
@@ -159,7 +161,10 @@ describe('apps/web App Router placeholder routes and boundaries', () => {
       expect(screen.getByText('11111111-1111-4111-8111-1111111111aa')).toBeInTheDocument();
       expect(screen.getByText(/No job status has been confirmed yet/i)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Return to Home' })).toHaveAttribute('href', '/');
-      expect(screen.queryByRole('button')).not.toBeInTheDocument();
+      expect(within(screen.getByRole('main')).queryByRole('button')).not.toBeInTheDocument();
+      expect(
+        within(screen.getByRole('banner')).getByRole('button', { name: 'Dark appearance' }),
+      ).toHaveAttribute('aria-pressed', 'false');
       expect(fetchSpy).not.toHaveBeenCalled();
       view.unmount();
     } finally {
