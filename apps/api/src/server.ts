@@ -32,6 +32,7 @@ import {
   createGraphQueryAdmissionGate,
 } from './graph-admission.js';
 import { createBullMqIngestionEnqueuer } from './queue/enqueuer.js';
+import { createSearchRuntime } from './search-runtime.js';
 import { createRiskReportProductionRuntime } from './risk-report-runtime.js';
 
 const STARTUP_REDIS_READY_TIMEOUT_MS = 5_000;
@@ -206,12 +207,14 @@ export async function startServer(): Promise<void> {
       lifecycle.setWorker(embeddedWorker);
     }
 
+    const searchRuntime = createSearchRuntime({ env, logger, db: dbClient.db, lifecycle });
     const app = await buildApp({
       env,
       logger,
       repository,
       graphQueryRepository,
       graphQueryAdmission,
+      searchRuntime,
       riskReportService: riskReportRuntime.service,
       riskReportAdmission: riskReportRuntime.admission,
       checkDbHealth: () => dbClient.ping(),

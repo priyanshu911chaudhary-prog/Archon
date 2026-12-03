@@ -2,7 +2,7 @@
 
 Codebase archaeologist and blast-radius impact-analysis engine for TypeScript/JavaScript repositories.
 
-Archon's design strictly separates **deterministic structural truth** (AST-extracted `IMPORTS` and `CALLS` dependency graphs) from **semantic reasoning** (citation-grounded Gemini AI risk reports).
+Archon's design strictly separates **deterministic structural truth** (AST-extracted `IMPORTS` and `CALLS` dependency graphs) from **semantic assistance** (citation-grounded Gemini risk reports and embedding-based code retrieval).
 
 ## Implementation Status
 
@@ -24,9 +24,10 @@ Archon is built incrementally. The following sections distinguish implemented ca
 
 - **Change-impact workspace (Phase 9):** Explicit deterministic blast-radius analysis and hub exploration, stored source and edge evidence, and optional citation-linked AI risk reports bound to the confirmed graph snapshot. See the [change-impact report](docs/phase-9-change-impact.md).
 
+- **Repository search (Phase 10):** Explicit incremental Gemini embedding indexing, PostgreSQL pgvector cosine-distance retrieval, independent keyword search, and hybrid reciprocal rank fusion. Search results link to persisted graph nodes, including nodes outside the current projection. See the [semantic search report](docs/phase-10-semantic-search.md).
+
 ### Planned / Not Yet Integrated
 
-- **Semantic search:** Vector embeddings and keyword fallback.
 - **Cloud deployment:** Hosted production deployment and verification remain planned.
 
 ## Workspace Structure
@@ -164,9 +165,19 @@ The integration tests use the configured environment. Never point them at shared
 
 For standalone static analysis evaluation and benchmark context, follow [scripts/README.md](./scripts/README.md). The Phase 8 checkpoint has 828 passing regression tests and a separate live full-stack browser scenario. The Phase 9 local acceptance checkpoint records 867 passing regression tests (773 unit, 79 integration and 15 Chromium), zero duplicate React key warnings, and a separate live full-stack browser scenario with real GitHub ingestion and Gemini inference. The live run observed 32 structurally impacted nodes for `src/vanilla.ts` in Zustand, 15 validated citation identities, and a 3.691 s cold report followed by a 173 ms cached replay with no additional provider reservation. These are single-workload observations, not hosted performance or semantic accuracy guarantees. See the [Phase 9 validation scope](docs/phase-9-change-impact.md).
 
+### Semantic search (Phase 10)
+
+Keyword search is available without an AI key. To enable semantic and hybrid retrieval, configure the server-side `GEMINI_API_KEY`, set `EMBEDDINGS_ENABLED=true`, and choose an appropriate `EMBEDDING_DAILY_VECTOR_LIMIT` (default 2000). The embedding model is fixed to `gemini-embedding-001` with 768 dimensions; `GEMINI_MODEL` controls risk-report generation separately. Enable embeddings only when external processing of bounded, redacted code excerpts and search queries is acceptable. Provider rate limits and billing may apply. Restart the API after changing its environment.
+
+After applying all five migrations and ingesting a repository, open Repository code search, explicitly check index status, and activate indexing. A slice processes at most 32 missing vectors. Repeat explicitly to continue when needed; partial coverage is displayed. Select keyword for exact identifiers, semantic for natural-language search, or hybrid to combine ranks. No paid indexing or query runs automatically. Unavailable semantic retrieval is labelled as keyword fallback.
+
+The Phase 10 local checkpoint records **903 passing regression tests** (803 unit, 84 integration, 16 Chromium) plus a separate live browser scenario. In a frozen 12-query, two-repository evaluation (315 indexed nodes, 36 retrievals), mean Recall@10 was 76.39% keyword, 100% semantic and 87.50% hybrid. Median request latencies were 80.24 ms, 580.49 ms and 637.29 ms, respectively. This is a small known-target evaluation, not a universal accuracy or hosted performance claim. Hybrid ranking missed some targets recovered by semantic search. See [the Phase 10 report](docs/phase-10-semantic-search.md) for the exact oracle, evaluation scope and limitations.
+
 <!-- CI bootstrap verified -->
 
 ## Development and Project Handoff
+
+- [Phase 10 Semantic Search](docs/phase-10-semantic-search.md) — embedding lifecycle, retrieval contracts, quota controls and live evaluation.
 
 - [Phase 9 Change Impact](docs/phase-9-change-impact.md) — deterministic impact, evidence inspection, report lifecycle and validation scope.
 

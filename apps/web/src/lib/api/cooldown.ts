@@ -5,7 +5,13 @@ import {
   type RetryGuidanceSource,
 } from '@/lib/api/retry-after';
 
-export const COOLDOWN_SCOPES = ['ingestion', 'job-read', 'graph-read', 'risk-report'] as const;
+export const COOLDOWN_SCOPES = [
+  'ingestion',
+  'job-read',
+  'graph-read',
+  'risk-report',
+  'search',
+] as const;
 
 export type CooldownScope = (typeof COOLDOWN_SCOPES)[number];
 
@@ -168,6 +174,7 @@ export function createCooldownStore(options: CreateCooldownStoreOptions): Cooldo
         'job-read': buildSnapshot('job-read', now),
         'graph-read': buildSnapshot('graph-read', now),
         'risk-report': buildSnapshot('risk-report', now),
+        search: buildSnapshot('search', now),
       });
     },
 

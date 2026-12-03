@@ -140,3 +140,18 @@ export {
   type RiskReportInsufficientEvidenceAnalysis,
   type RiskReportDegradedAnalysis,
 } from './risk-report-contracts.js';
+
+export {
+  SEARCH_MAX_RESULTS,
+  SEARCH_MAX_INDEX_NODES,
+  SEARCH_MAX_QUERY_BYTES,
+  searchSnapshotSchema,
+  searchRequestSchema,
+  embeddingStatusResponseSchema,
+  searchResponseSchema,
+  type SearchSnapshot,
+  type SearchRequest,
+  type EmbeddingStatusResponse,
+  type SearchResponse,
+  type SearchResult,
+} from './search-contracts.js';

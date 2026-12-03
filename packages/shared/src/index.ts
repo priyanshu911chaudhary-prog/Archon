@@ -43,3 +43,5 @@ export * from './graph-query-contracts.js';
 export * from './graph-cursor.js';
 export * from './blast-radius-contracts.js';
 export * from './risk-report-contracts.js';
+export * from './embedding-contracts.js';
+export * from './search-contracts.js';

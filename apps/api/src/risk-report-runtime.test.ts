@@ -228,6 +228,8 @@ function makeEnv(overrides: Partial<AppEnv> = {}): AppEnv {
     MAX_REPO_SIZE_MB: 50,
     HUB_THRESHOLD: 30,
     RUN_EMBEDDED_WORKER: false,
+    EMBEDDINGS_ENABLED: false,
+    EMBEDDING_DAILY_VECTOR_LIMIT: 2_000,
     GEMINI_API_KEY: SYNTH_API_KEY,
     GEMINI_MODEL: SYNTH_MODEL,
     ...overrides,

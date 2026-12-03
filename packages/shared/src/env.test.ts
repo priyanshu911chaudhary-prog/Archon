@@ -30,6 +30,8 @@ describe('parseEnv', () => {
       GITHUB_TOKEN: 'ghp_test_token_123',
       GEMINI_API_KEY: undefined,
       GEMINI_MODEL: undefined,
+      EMBEDDINGS_ENABLED: false,
+      EMBEDDING_DAILY_VECTOR_LIMIT: 2_000,
       WEB_ORIGIN: DEFAULT_DEV_WEB_ORIGIN,
       INGEST_RATE_LIMIT_PER_HOUR: 5,
       TRUST_PROXY_HOPS: 1,
@@ -320,5 +322,26 @@ describe('findRepoRoot and loadEnv', () => {
       }
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Phase 10 embedding environment', () => {
+  it('defaults off and validates independent embedding limits without requiring a provider at startup', () => {
+    const env = parseEnv(BASE_VALID_ENV);
+    expect(env.EMBEDDINGS_ENABLED).toBe(false);
+    expect(env.EMBEDDING_DAILY_VECTOR_LIMIT).toBe(2_000);
+    const enabled = parseEnv({
+      ...BASE_VALID_ENV,
+      EMBEDDINGS_ENABLED: 'true',
+      EMBEDDING_DAILY_VECTOR_LIMIT: '25',
+    });
+    expect(enabled.EMBEDDINGS_ENABLED).toBe(true);
+    expect(enabled.EMBEDDING_DAILY_VECTOR_LIMIT).toBe(25);
+    expect(() => parseEnv({ ...BASE_VALID_ENV, EMBEDDINGS_ENABLED: 'maybe' })).toThrow(
+      /EMBEDDINGS_ENABLED/,
+    );
+    expect(() => parseEnv({ ...BASE_VALID_ENV, EMBEDDING_DAILY_VECTOR_LIMIT: '0' })).toThrow(
+      /EMBEDDING_DAILY_VECTOR_LIMIT/,
+    );
   });
 });

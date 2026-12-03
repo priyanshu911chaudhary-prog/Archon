@@ -71,7 +71,8 @@ type RequestPolicyDecision =
         | 'mock_submission'
         | 'mock_job'
         | 'mock_graph'
-        | 'mock_risk';
+        | 'mock_risk'
+        | 'mock_search';
     }
   | {
       readonly allowed: false;
@@ -174,6 +175,8 @@ function evaluateRequestPolicy(input: {
   readonly mockJobPath?: string;
   readonly mockGraphOrigin?: string;
   readonly mockGraphPaths?: readonly string[];
+  readonly mockSearchOrigin?: string;
+  readonly mockSearchPaths?: readonly string[];
   readonly mockRiskOrigin?: string;
   readonly mockRiskPath?: string;
 }): RequestPolicyDecision {
@@ -227,6 +230,19 @@ function evaluateRequestPolicy(input: {
   ) {
     return { allowed: true, category: 'mock_risk' };
   }
+  if (
+    input.mockSearchOrigin !== undefined &&
+    parsed.origin === input.mockSearchOrigin &&
+    input.mockSearchPaths?.includes(parsed.pathname) === true &&
+    parsed.search === '' &&
+    parsed.hash === '' &&
+    (input.method === 'OPTIONS' ||
+      (input.resourceType === 'fetch' &&
+        (parsed.pathname.endsWith('/embedding-status')
+          ? input.method === 'GET'
+          : input.method === 'POST')))
+  )
+    return { allowed: true, category: 'mock_search' };
   if (parsed.origin !== input.allowedOrigin) {
     return { allowed: false, reason: 'unexpected_origin' };
   }
@@ -386,6 +402,11 @@ async function attachContextMonitors(
       readonly path: string;
       readonly respond: (request: Request) => string;
     };
+    readonly mockSearch?: {
+      readonly origin: string;
+      readonly paths: readonly string[];
+      readonly respond: (request: Request) => string;
+    };
     readonly mockRisk?: {
       readonly origin: string;
       readonly path: string;
@@ -426,6 +447,8 @@ async function attachContextMonitors(
       mockJobPath: options.mockJob?.path,
       mockGraphOrigin: options.mockGraph?.origin,
       mockGraphPaths: options.mockGraph?.paths,
+      mockSearchOrigin: options.mockSearch?.origin,
+      mockSearchPaths: options.mockSearch?.paths,
       mockRiskOrigin: options.mockRisk?.origin,
       mockRiskPath: options.mockRisk?.path,
     });
@@ -473,6 +496,23 @@ async function attachContextMonitors(
           'access-control-allow-origin': options.allowedOrigin,
         },
       });
+      return;
+    }
+    if (decision.category === 'mock_search') {
+      const mock = options.mockSearch;
+      if (mock === undefined) throw new Error('Missing search mock.');
+      const headers = {
+        'access-control-allow-origin': options.allowedOrigin,
+        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+      };
+      if (request.method() === 'OPTIONS') await route.fulfill({ status: 204, headers });
+      else
+        await route.fulfill({
+          status: 200,
+          body: mock.respond(request),
+          headers: { ...headers, 'content-type': 'application/json' },
+        });
       return;
     }
     if (decision.category === 'mock_risk') {
@@ -2379,6 +2419,108 @@ test.describe('Archon Phase 8.1B.2b production Chromium shell smoke', () => {
     expect(reads).toEqual([defaultGraphPath, detailPath, defaultGraphPath]);
     expect(writes).toHaveLength(1);
     await assertCoreLandmarks(page);
+    await reconcileAndVerifySentinels(monitor, sentinels);
+    assertCleanDiagnostics(monitor);
+  });
+});
+
+test.describe('Archon Phase 10 repository search', () => {
+  test('searches and indexes only on explicit action with labelled fallback and clears results on graph refresh', async ({
+    context,
+    page,
+    baseURL,
+  }) => {
+    if (baseURL === undefined) throw new Error('Missing base URL.');
+    const sentinels = loadRequiredSyntheticSentinels();
+    const apiOrigin = parsePublicEnv(process.env.NEXT_PUBLIC_API_BASE_URL).apiBaseUrl;
+    const repoPath = `/repos/${VALID_REPO_ID_LOWER}`;
+    const initial = repositoryGraphViewResponseSchema.parse(JSON.parse(graphMockBody()));
+    const graph = { ...initial, repository: { ...initial.repository, commitSha: COMMIT_SHA } };
+    const snapshot = { commitSha: COMMIT_SHA, graphPersistedAt: graph.repository.graphPersistedAt };
+    const prefix = `/api/v1/repos/${VALID_REPO_ID_LOWER}`;
+    const status = {
+      ...snapshot,
+      repoId: VALID_REPO_ID_LOWER,
+      enabled: true,
+      status: 'degraded',
+      totalNodes: 2,
+      indexedNodes: 1,
+    };
+    const requests: string[] = [];
+    const monitor = await attachContextMonitors(context, page, {
+      allowedOrigin: new URL(baseURL).origin,
+      allowedAppPaths: ['/', repoPath],
+      mockGraph: {
+        origin: apiOrigin,
+        paths: [defaultGraphPath],
+        respond: () => JSON.stringify(graph),
+      },
+      mockSearch: {
+        origin: apiOrigin,
+        paths: [`${prefix}/embedding-status`, `${prefix}/embeddings`, `${prefix}/search`],
+        respond: (request) => {
+          const pathname = new URL(request.url()).pathname;
+          requests.push(pathname);
+          if (pathname.endsWith('/embedding-status')) return JSON.stringify(status);
+          if (pathname.endsWith('/embeddings')) {
+            expect(request.postData()).toBe(JSON.stringify(snapshot));
+            return JSON.stringify({ ...status, status: 'ready', indexedNodes: 2 });
+          }
+          expect(request.postData()).toBe(
+            JSON.stringify({ ...snapshot, query: 'cache', mode: 'hybrid', limit: 20 }),
+          );
+          return JSON.stringify({
+            ...snapshot,
+            repoId: VALID_REPO_ID_LOWER,
+            requestedMode: 'hybrid',
+            mode: 'keyword',
+            fallbackReason: 'provider_unavailable',
+            index: { ...status, status: 'ready', indexedNodes: 2 },
+            results: [
+              {
+                id: '33333333-3333-4333-8333-3333333333cc',
+                nodeType: 'file',
+                name: 'a.ts',
+                qualifiedName: 'file:src/a.ts',
+                filePath: 'src/a.ts',
+                startLine: 1,
+                endLine: 2,
+                keywordRank: 1,
+                semanticRank: null,
+              },
+            ],
+          });
+        },
+      },
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(repoPath, { waitUntil: 'load' });
+    const panel = page.getByRole('region', { name: 'Repository code search' });
+    await panel.getByRole('button', { name: 'Open repository search' }).click();
+    expect(requests).toEqual([]);
+    await panel.getByRole('button', { name: 'Check index status' }).click();
+    await expect(panel.getByText('1 of 2 nodes indexed.')).toBeVisible();
+    await panel.getByRole('button', { name: 'Index or continue' }).click();
+    await expect(panel.getByText('2 of 2 nodes indexed.')).toBeVisible();
+    await panel.getByRole('searchbox', { name: 'Repository search query' }).fill('cache');
+    await panel.getByRole('radio', { name: 'hybrid' }).check();
+    await panel.getByRole('button', { name: 'Search repository' }).click();
+    await expect(
+      panel.getByText('Keyword fallback: The embedding provider is unavailable.'),
+    ).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Inspect a.ts' })).toBeVisible();
+    expect(requests).toEqual([
+      `${prefix}/embedding-status`,
+      `${prefix}/embeddings`,
+      `${prefix}/search`,
+    ]);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.getByRole('button', { name: 'Refresh graph' }).click();
+    await expect(panel.getByRole('button', { name: 'Open repository search' })).toBeVisible();
+    await expect(panel.getByRole('region', { name: 'Ranked search results' })).toHaveCount(0);
+    expect(requests).toHaveLength(3);
     await reconcileAndVerifySentinels(monitor, sentinels);
     assertCleanDiagnostics(monitor);
   });

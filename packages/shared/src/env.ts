@@ -150,6 +150,8 @@ export const envSchema = z
     GITHUB_TOKEN: optionalNonEmptyString,
     GEMINI_API_KEY: optionalNonEmptyString,
     GEMINI_MODEL: optionalGeminiModelSchema,
+    EMBEDDINGS_ENABLED: booleanFromEnv(false),
+    EMBEDDING_DAILY_VECTOR_LIMIT: intFromEnv(1, 100_000, 2_000),
     WEB_ORIGIN: webOriginSchema,
     INGEST_RATE_LIMIT_PER_HOUR: intFromEnv(1, 1000, 5),
     TRUST_PROXY_HOPS: intFromEnv(0, 5, 1),

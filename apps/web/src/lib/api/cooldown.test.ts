@@ -80,7 +80,13 @@ describe('apps/web cooldown store', () => {
       nowMs: () => clockMs,
     });
 
-    expect(COOLDOWN_SCOPES).toEqual(['ingestion', 'job-read', 'graph-read', 'risk-report']);
+    expect(COOLDOWN_SCOPES).toEqual([
+      'ingestion',
+      'job-read',
+      'graph-read',
+      'risk-report',
+      'search',
+    ]);
 
     const ingestGuidance = parseRetryAfterHeader('90', clockMs);
     const graphGuidance = parseRetryAfterHeader('15', clockMs);
@@ -99,6 +105,10 @@ describe('apps/web cooldown store', () => {
     expect(all['graph-read'].active).toBe(true);
     expect(all['graph-read'].remainingSec).toBe(15);
     expect(all['risk-report'].active).toBe(false);
+    expect(all.search.active).toBe(false);
+    store.record('search', graphGuidance);
+    expect(store.getStatus('search').active).toBe(true);
+    expect(store.getStatus('risk-report').active).toBe(false);
   });
 
   it('preserves long (>24h) bounded deadlines and fails closed permanently for unbounded durations', () => {
