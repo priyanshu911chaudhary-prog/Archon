@@ -14,6 +14,8 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
+  vector,
   text,
   timestamp,
   unique,
@@ -228,6 +230,47 @@ export const edges = pgTable(
     index('idx_edges_forward_lookup').on(table.repoId, table.sourceNodeId, table.edgeType),
   ],
 );
+
+/** One versioned vector per persisted node; never stores model input text. */
+export const nodeEmbeddings = pgTable(
+  'node_embeddings',
+  {
+    repoId: uuid('repo_id').notNull(),
+    nodeId: uuid('node_id').notNull(),
+    graphPersistedAt: timestamp('graph_persisted_at', { withTimezone: true }).notNull(),
+    contentHash: text('content_hash').notNull(),
+    inputHash: text('input_hash').notNull(),
+    model: text('model').notNull(),
+    inputVersion: integer('input_version').notNull(),
+    embedding: vector('embedding', { dimensions: 768 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ name: 'node_embeddings_pk', columns: [table.repoId, table.nodeId] }),
+    foreignKey({
+      name: 'node_embeddings_repo_node_fk',
+      columns: [table.repoId, table.nodeId],
+      foreignColumns: [nodes.repoId, nodes.id],
+    }).onDelete('cascade'),
+    check('node_embeddings_content_hash_check', sql`"content_hash" ~ '^[0-9a-f]{64}$'`),
+    check('node_embeddings_input_hash_check', sql`"input_hash" ~ '^[0-9a-f]{64}$'`),
+    check('node_embeddings_model_check', sql`"model" = 'gemini-embedding-001'`),
+    check('node_embeddings_input_version_check', sql`"input_version" = 1`),
+    check(
+      'node_embeddings_unit_norm_check',
+      sql`("embedding" <#> "embedding") BETWEEN -1.001 AND -0.999`,
+    ),
+  ],
+);
+
+/** A durable, per-repository fencing token. Expired leases may be replaced, never reused. */
+export const embeddingLeases = pgTable('embedding_leases', {
+  repoId: uuid('repo_id')
+    .primaryKey()
+    .references(() => repositories.id, { onDelete: 'cascade' }),
+  token: uuid('token').notNull(),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }).notNull(),
+});
 
 export type RepositoryRecord = typeof repositories.$inferSelect;
 export type NewRepositoryRecord = typeof repositories.$inferInsert;

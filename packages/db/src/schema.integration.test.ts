@@ -13,12 +13,20 @@ import {
   type DbClient,
 } from './client.js';
 import { extractPgErrorInfo } from './errors.js';
+import { writeEmbeddingBatch } from './embedding-repository.js';
+import {
+  claimEmbeddingIndex,
+  finishEmbeddingIndex,
+  readEmbeddingStatus,
+} from './search-repository.js';
 import { getMigrationsFolder, runMigrations } from './migrate.js';
 import {
   MAX_QUALIFIED_NAME_UTF8_BYTES,
   edges,
+  embeddingLeases,
   ingestionJobs,
   nodes,
+  nodeEmbeddings,
   repositories,
 } from './schema.js';
 
@@ -311,14 +319,14 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
       [readyJobId, readyRepoId, failedJobId, failedRepoId],
     );
 
-    // Upgrade to full migration set (0000 -> 0001 -> 0002)
+    // Upgrade to full migration set (0000 through 0004).
     await runMigrations(upgradeClient.db);
 
     const migAfterUpgrade = await upgradeClient.pool.query<{
       readonly hash: string;
       readonly created_at: string;
     }>('SELECT hash, created_at FROM drizzle.__drizzle_migrations ORDER BY id ASC');
-    expect(migAfterUpgrade.rows).toHaveLength(3);
+    expect(migAfterUpgrade.rows).toHaveLength(5);
     expect(migAfterUpgrade.rows[0]?.hash).toBe(baselineHash);
 
     // Verify historical rows preserved with graph_persisted_at = NULL, graph_provenance_version = NULL, and attempt_generation = 0
@@ -359,7 +367,7 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
     const migAfterRepeat = await upgradeClient.pool.query<{ readonly id: number }>(
       'SELECT id FROM drizzle.__drizzle_migrations',
     );
-    expect(migAfterRepeat.rows).toHaveLength(3);
+    expect(migAfterRepeat.rows).toHaveLength(5);
   });
 
   it('accepts valid nodes, hierarchy, edges, Unicode, exact 2048B boundary, superseded status, and whole-repo cascade delete', async () => {
@@ -978,6 +986,7 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
     );
   });
 
+  // Historical test identity is retained; the complete migration chain now has four entries.
   it('applies all three migrations on a fresh database with exact provenance columns, nullability, no defaults, and preserved constraints/indexes (Batch 7.3A.2a)', async () => {
     if (freshClient === undefined) {
       throw new Error('Expected initialized freshClient.');
@@ -986,7 +995,7 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
     const migRows = await freshClient.pool.query<{ readonly id: number }>(
       'SELECT id FROM drizzle.__drizzle_migrations ORDER BY id ASC',
     );
-    expect(migRows.rows).toHaveLength(3);
+    expect(migRows.rows).toHaveLength(5);
 
     const colRes = await freshClient.pool.query<{
       readonly table_name: string;
@@ -1099,7 +1108,9 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
       'edges_repo_id_repositories_id_fk',
       'edges_repo_source_node_fk',
       'edges_repo_target_node_fk',
+      'embedding_leases_repo_id_repositories_id_fk',
       'ingestion_jobs_repo_id_repositories_id_fk',
+      'node_embeddings_repo_node_fk',
       'nodes_repo_id_repositories_id_fk',
       'nodes_repo_parent_fk',
     ]);
@@ -1241,14 +1252,14 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
 
     const beforeUpgrade = await readHistoricalSnapshots(upgrade0001Client.pool);
 
-    // Apply migration 0002
+    // Apply migrations 0002 through 0004
     await runMigrations(upgrade0001Client.db);
 
     const migAfter = await upgrade0001Client.pool.query<{
       readonly hash: string;
       readonly created_at: string;
     }>('SELECT hash, created_at FROM drizzle.__drizzle_migrations ORDER BY id ASC');
-    expect(migAfter.rows).toHaveLength(3);
+    expect(migAfter.rows).toHaveLength(5);
     expect(migAfter.rows[0]).toEqual(migBefore.rows[0]);
     expect(migAfter.rows[1]).toEqual(migBefore.rows[1]);
 
@@ -1679,5 +1690,185 @@ describe('Graph schema and migrations (PostgreSQL integration)', () => {
         'edges_call_site_provenance_check',
       );
     }
+  });
+
+  it('persists normalized snapshot-bound vectors atomically and isolates repositories with cascade cleanup', async () => {
+    if (freshClient === undefined) throw new Error('Expected initialized freshClient.');
+    const client = freshClient;
+    const snapshot = new Date('2026-12-03T00:00:00.000Z');
+    const sha = 'a'.repeat(40);
+    const repoA = await seedRepo(client, {
+      status: 'ready',
+      graphProvenanceVersion: 1,
+      graphPersistedAt: snapshot,
+      commitSha: sha,
+    });
+    const repoB = await seedRepo(client, {
+      status: 'ready',
+      graphProvenanceVersion: 1,
+      graphPersistedAt: snapshot,
+    });
+    const a = randomUUID();
+    const b = randomUUID();
+    await client.db.insert(nodes).values([
+      {
+        id: a,
+        repoId: repoA,
+        nodeType: 'file',
+        name: 'a.ts',
+        qualifiedName: 'file:a.ts',
+        filePath: 'a.ts',
+        startLine: 1,
+        endLine: 1,
+        contentHash: VALID_HASH,
+        snippet: 'const a = 1;',
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
+      },
+      {
+        id: b,
+        repoId: repoB,
+        nodeType: 'file',
+        name: 'b.ts',
+        qualifiedName: 'file:b.ts',
+        filePath: 'b.ts',
+        startLine: 1,
+        endLine: 1,
+        contentHash: VALID_HASH,
+        snippet: 'const b = 1;',
+        snippetStartLine: 1,
+        snippetEndLine: 1,
+        snippetTruncated: false,
+      },
+    ]);
+    const embedding = Array.from({ length: 768 }, (_, i) => (i === 0 ? 2 : 0));
+    const item = { nodeId: a, contentHash: VALID_HASH, inputHash: 'b'.repeat(64), embedding };
+    const claim = await claimEmbeddingIndex(client.db, {
+      repoId: repoA,
+      graphPersistedAt: snapshot.toISOString(),
+      commitSha: sha,
+    });
+    const input = {
+      repoId: repoA,
+      token: claim.token,
+      graphPersistedAt: snapshot,
+      commitSha: sha,
+      items: [item],
+    };
+    await writeEmbeddingBatch(client.db, input);
+    const [stored] = await client.db
+      .select()
+      .from(nodeEmbeddings)
+      .where(eq(nodeEmbeddings.repoId, repoA));
+    expect(stored?.embedding).toEqual(Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0)));
+    expect(stored?.model).toBe('gemini-embedding-001');
+    expect(stored?.inputVersion).toBe(1);
+    await expect(
+      writeEmbeddingBatch(client.db, {
+        ...input,
+        graphPersistedAt: new Date(snapshot.getTime() + 1),
+      }),
+    ).rejects.toThrow('Embedding snapshot unavailable.');
+    await expect(
+      writeEmbeddingBatch(client.db, {
+        ...input,
+        items: [
+          { ...item, inputHash: 'c'.repeat(64) },
+          { ...item, nodeId: b },
+        ],
+      }),
+    ).rejects.toThrow('Embedding node unavailable.');
+    const [unchanged] = await client.db
+      .select()
+      .from(nodeEmbeddings)
+      .where(eq(nodeEmbeddings.repoId, repoA));
+    expect(unchanged).toEqual(stored);
+    if (stored === undefined) throw new Error('Missing stored embedding.');
+    await expectPgError(
+      () => client.db.insert(nodeEmbeddings).values({ ...stored, nodeId: b }),
+      PG_FK_VIOLATION,
+      'node_embeddings_repo_node_fk',
+    );
+    await expectPgError(
+      () =>
+        client.db
+          .update(nodeEmbeddings)
+          .set({ embedding: Array.from({ length: 768 }, () => 0) })
+          .where(eq(nodeEmbeddings.repoId, repoA)),
+      PG_CHECK_VIOLATION,
+      'node_embeddings_unit_norm_check',
+    );
+    await writeEmbeddingBatch(client.db, {
+      ...input,
+      items: [{ ...item, inputHash: 'd'.repeat(64) }],
+    });
+    const updated = await client.db
+      .select()
+      .from(nodeEmbeddings)
+      .where(eq(nodeEmbeddings.repoId, repoA));
+    expect(updated).toHaveLength(1);
+    expect(updated[0]?.inputHash).toBe('d'.repeat(64));
+    const [repo] = await client.db.select().from(repositories).where(eq(repositories.id, repoA));
+    expect(repo?.status).toBe('ready');
+    expect(repo?.embeddingStatus).toBe('processing');
+    await finishEmbeddingIndex(client.db, claim, 'ready');
+    await client.db.delete(repositories).where(eq(repositories.id, repoA));
+    expect(
+      await client.db.select().from(nodeEmbeddings).where(eq(nodeEmbeddings.repoId, repoA)),
+    ).toHaveLength(0);
+    expect(await client.db.select().from(nodes).where(eq(nodes.repoId, repoB))).toHaveLength(1);
+  });
+
+  it('fences concurrent and expired embedding claims and cascades active lease deletion', async () => {
+    if (freshClient === undefined) throw new Error('Expected initialized freshClient.');
+    const client = freshClient;
+    const snapshot = new Date('2026-12-03T00:00:00.000Z');
+    const commitSha = 'c'.repeat(40);
+    const repoId = await seedRepo(client, {
+      status: 'ready',
+      graphProvenanceVersion: 1,
+      graphPersistedAt: snapshot,
+      commitSha,
+    });
+    const identity = { repoId, commitSha, graphPersistedAt: snapshot.toISOString() };
+    const contenders = await Promise.allSettled([
+      claimEmbeddingIndex(client.db, identity),
+      claimEmbeddingIndex(client.db, identity),
+    ]);
+    expect(contenders.filter((item) => item.status === 'fulfilled')).toHaveLength(1);
+    const winner = contenders.find((item) => item.status === 'fulfilled');
+    if (winner === undefined) throw new Error('Missing winning lease.');
+    expect((await readEmbeddingStatus(client.db, repoId, true)).status).toBe('processing');
+    await client.db
+      .update(embeddingLeases)
+      .set({ leaseUntil: new Date(0) })
+      .where(eq(embeddingLeases.repoId, repoId));
+    expect((await readEmbeddingStatus(client.db, repoId, true)).status).toBe('degraded');
+    const next = await claimEmbeddingIndex(client.db, identity);
+    expect(next.token).not.toBe(winner.value.token);
+    await expect(finishEmbeddingIndex(client.db, winner.value, 'failed')).rejects.toThrow('stale');
+    await expect(
+      writeEmbeddingBatch(client.db, {
+        repoId,
+        token: winner.value.token,
+        commitSha,
+        graphPersistedAt: snapshot,
+        items: [
+          {
+            nodeId: randomUUID(),
+            contentHash: VALID_HASH,
+            inputHash: VALID_HASH,
+            embedding: Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0)),
+          },
+        ],
+      }),
+    ).rejects.toThrow('stale');
+    expect((await readEmbeddingStatus(client.db, repoId, true)).status).toBe('processing');
+    await client.db.delete(repositories).where(eq(repositories.id, repoId));
+    expect(
+      await client.db.select().from(embeddingLeases).where(eq(embeddingLeases.repoId, repoId)),
+    ).toHaveLength(0);
+    await expect(finishEmbeddingIndex(client.db, next, 'ready')).rejects.toThrow('missing');
   });
 });

@@ -135,6 +135,7 @@ export {
   ingestionJobs,
   isEmptyJsTsRepository,
   nodes,
+  nodeEmbeddings,
   repositories,
   type EdgeRecord,
   type EmbeddingStatus,
@@ -181,3 +182,5 @@ export {
   type GetRiskReportEvidenceInput,
   type RiskReportEvidenceRepository,
 } from './risk-report-evidence.js';
+export { writeEmbeddingBatch, type WriteEmbeddingBatchInput } from './embedding-repository.js';
+export * from './search-repository.js';

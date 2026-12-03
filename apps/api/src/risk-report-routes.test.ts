@@ -119,6 +119,8 @@ function makeEnv(overrides: Partial<AppEnv> = {}): AppEnv {
     WEB_ORIGIN: 'http://localhost:3000',
     TRUST_PROXY_HOPS: 0,
     RUN_EMBEDDED_WORKER: false,
+    EMBEDDINGS_ENABLED: false,
+    EMBEDDING_DAILY_VECTOR_LIMIT: 2_000,
     MAX_REPO_SIZE_MB: 50,
     MAX_SUPPORTED_FILES: 500,
     INGEST_RATE_LIMIT_PER_HOUR: 2,

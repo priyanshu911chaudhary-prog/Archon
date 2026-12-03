@@ -24,6 +24,8 @@ import { registerGraphRoutes } from './routes/graph.js';
 import { registerHealthRoute } from './routes/health.js';
 import { registerJobsRoute } from './routes/jobs.js';
 import { registerReposRoute } from './routes/repos.js';
+import { registerSearchRoutes } from './routes/search.js';
+import type { SearchRuntime } from './search-runtime.js';
 import { registerRiskReportRoute, type RiskReportRouteService } from './routes/risk-report.js';
 import { createGraphQueryService } from './services/graph-query-service.js';
 import { createIngestionService } from './services/ingestion-service.js';
@@ -40,6 +42,7 @@ export interface BuildAppDependencies {
   readonly graphQueryMaxResponseBytes?: number;
   readonly graphRateLimitMax?: number;
   readonly graphRateLimitWindowMs?: number;
+  readonly searchRuntime?: SearchRuntime;
   readonly riskReportService?: RiskReportRouteService;
   readonly riskReportAdmission?: RiskReportAdmissionController;
   readonly riskReportRateLimitMax?: number;
@@ -158,6 +161,16 @@ export async function buildApp(deps: BuildAppDependencies): Promise<FastifyInsta
           throw new Error('Risk-report admission did not reach idle during HTTP shutdown.');
         }
       });
+    }
+
+    if (deps.searchRuntime !== undefined) {
+      const runtime = deps.searchRuntime;
+      app.addHook('preClose', () => {
+        runtime.stop();
+        return Promise.resolve();
+      });
+      app.addHook('onClose', () => runtime.drain());
+      registerSearchRoutes(app, runtime.service);
     }
 
     if (deps.graphQueryRepository !== undefined) {

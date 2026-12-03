@@ -18,6 +18,7 @@ export const CONFIRMED_REDIS_CLOSER_LABELS = Object.freeze([
   'risk_report_ai_redis',
   'risk_report_quota_redis',
   'risk_report_cache_redis',
+  'embedding_quota_redis',
 ] as const);
 
 export type ConfirmedRedisCloserLabel = (typeof CONFIRMED_REDIS_CLOSER_LABELS)[number];
@@ -38,6 +39,7 @@ const ALLOWED_CONFIRMED_REDIS_CLOSER_LABELS = new Set<string>([
   'risk_report_ai_redis',
   'risk_report_quota_redis',
   'risk_report_cache_redis',
+  'embedding_quota_redis',
 ]);
 
 const VALID_CONFIRMED_CLOSE_METHODS = new Set<string>([

@@ -50,6 +50,7 @@ const APPROVED_BROWSER_DIST_FILES = new Set<string>([
   'blast-radius-contracts.js',
   'gemini-model-contract.js',
   'risk-report-contracts.js',
+  'search-contracts.js',
 ]);
 
 const PROHIBITED_INTERNAL_DIST_FILES = new Set<string>([
@@ -1093,6 +1094,9 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'REPOSITORY_STATUSES',
       'RISK_REPORT_MAX_IMPACTED_NODE_CANDIDATES',
       'RISK_REPORT_MAX_MODEL_EVIDENCE_UTF8_BYTES',
+      'SEARCH_MAX_INDEX_NODES',
+      'SEARCH_MAX_QUERY_BYTES',
+      'SEARCH_MAX_RESULTS',
       'TERMINAL_REPOSITORY_STATUSES',
       'apiErrorEnvelopeSchema',
       'blastRadiusCallSiteSchema',
@@ -1113,6 +1117,7 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'edgeDirectionSchema',
       'edgeTypeFilterSchema',
       'edgeTypeSchema',
+      'embeddingStatusResponseSchema',
       'getJobParamsSchema',
       'getJobResponseSchema',
       'githubPrecheckErrorCodeSchema',
@@ -1140,6 +1145,9 @@ describe('@archon/shared/browser compiled import isolation', () => {
       'riskReportRequestParamsSchema',
       'riskReportResponseSchema',
       'safeParseGitHubRepoUrl',
+      'searchRequestSchema',
+      'searchResponseSchema',
+      'searchSnapshotSchema',
       'sortBlastRadiusReasonsCanonical',
       'sortEdgeTypesCanonical',
     ]);

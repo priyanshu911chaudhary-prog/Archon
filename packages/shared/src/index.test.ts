@@ -230,6 +230,22 @@ const ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS = [
   'repositoryStatusSchema',
 ] as const;
 
+const ADDITIVE_EMBEDDING_RUNTIME_EXPORTS = [
+  'EMBEDDING_MODEL',
+  'EMBEDDING_DIMENSIONS',
+  'EMBEDDING_INPUT_VERSION',
+  'EMBEDDING_MAX_BATCH_SIZE',
+  'EMBEDDING_MAX_TEXT_BYTES',
+  'normalizeEmbeddingVector',
+  'SEARCH_MAX_RESULTS',
+  'SEARCH_MAX_INDEX_NODES',
+  'SEARCH_MAX_QUERY_BYTES',
+  'searchSnapshotSchema',
+  'searchRequestSchema',
+  'embeddingStatusResponseSchema',
+  'searchResponseSchema',
+] as const;
+
 describe('shared package metadata', () => {
   it('exports non-empty app name and semver version', () => {
     expect(shared.ARCHON_APP_NAME).toBe('Archon');
@@ -241,7 +257,10 @@ describe('shared package root public export preservation', () => {
   it('preserves the exact 200-key pre-change root runtime export surface without additions or removals', () => {
     const actualKeys = Object.keys(shared).sort();
     const originalSet = new Set<string>(ORIGINAL_ROOT_RUNTIME_EXPORTS);
-    const additiveSet = new Set<string>(ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS);
+    const additiveSet = new Set<string>([
+      ...ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS,
+      ...ADDITIVE_EMBEDDING_RUNTIME_EXPORTS,
+    ]);
 
     expect(ORIGINAL_ROOT_RUNTIME_EXPORTS).toHaveLength(200);
     expect(ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS).toHaveLength(14);
@@ -252,11 +271,12 @@ describe('shared package root public export preservation', () => {
     const expectedKeys = [
       ...ORIGINAL_ROOT_RUNTIME_EXPORTS,
       ...ADDITIVE_API_CONTRACT_RUNTIME_EXPORTS,
+      ...ADDITIVE_EMBEDDING_RUNTIME_EXPORTS,
     ].sort();
-    expect(expectedKeys).toHaveLength(214);
-    expect(new Set(expectedKeys).size).toBe(214);
+    expect(expectedKeys).toHaveLength(227);
+    expect(new Set(expectedKeys).size).toBe(227);
 
-    // Every original pre-change key remains present; only the 14 approved additive keys were added.
+    // Every original pre-change key remains present; only the approved API and embedding additions are permitted.
     const nonAdditiveActualKeys = actualKeys.filter((key) => !additiveSet.has(key));
     expect(nonAdditiveActualKeys).toEqual([...ORIGINAL_ROOT_RUNTIME_EXPORTS]);
     expect(actualKeys).toEqual(expectedKeys);

@@ -1,5 +1,13 @@
 import {
   apiErrorEnvelopeSchema,
+  searchSnapshotSchema,
+  searchRequestSchema,
+  embeddingStatusResponseSchema,
+  searchResponseSchema,
+  type SearchSnapshot,
+  type SearchRequest,
+  type EmbeddingStatusResponse,
+  type SearchResponse,
   createRepoBodySchema,
   createRepoResponseSchema,
   getJobParamsSchema,
@@ -62,7 +70,8 @@ export type ValidationErrorCode =
   | 'INVALID_JOB_ID'
   | 'INVALID_EXPECTED_REPO_ID'
   | 'INVALID_GRAPH_REQUEST'
-  | 'INVALID_RISK_REPORT_REQUEST';
+  | 'INVALID_RISK_REPORT_REQUEST'
+  | 'INVALID_SEARCH_REQUEST';
 
 export type ProtocolErrorCode =
   | 'UNEXPECTED_HTTP_STATUS'
@@ -120,7 +129,15 @@ export type KnownHttpErrorCode =
   | 'AI_PROVIDER_UNCONFIGURED'
   | 'AI_PROVIDER_UNAVAILABLE'
   | 'AI_PROVIDER_TIMEOUT'
-  | 'AI_RISK_REPORT_TIMEOUT';
+  | 'AI_RISK_REPORT_TIMEOUT'
+  | 'SEARCH_SNAPSHOT_STALE'
+  | 'SEARCH_BUDGET_EXCEEDED'
+  | 'SEARCH_BUSY'
+  | 'SEARCH_UNAVAILABLE'
+  | 'EMBEDDING_BUSY'
+  | 'EMBEDDING_DISABLED'
+  | 'EMBEDDING_UNAVAILABLE'
+  | 'EMBEDDING_LEGACY_GRAPH';
 
 export interface SafeHttpErrorDetails {
   readonly sizeKb?: number;
@@ -254,6 +271,21 @@ export interface ApiClient {
     body?: RiskReportOptions,
     options?: GenerateRiskReportOptions,
   ): Promise<RiskReportResponse>;
+  getEmbeddingStatus(
+    repoId: string,
+    snapshot: SearchSnapshot,
+    signal?: AbortSignal,
+  ): Promise<EmbeddingStatusResponse>;
+  indexRepository(
+    repoId: string,
+    snapshot: SearchSnapshot,
+    signal?: AbortSignal,
+  ): Promise<EmbeddingStatusResponse>;
+  searchRepository(
+    repoId: string,
+    request: SearchRequest,
+    signal?: AbortSignal,
+  ): Promise<SearchResponse>;
   getCooldownStatus(scope: CooldownScope): CooldownSnapshot;
   getAllCooldownStatuses(): Readonly<Record<CooldownScope, CooldownSnapshot>>;
 }
@@ -262,6 +294,7 @@ interface KnownHttpErrorSpec {
   readonly allowedStatuses: readonly number[];
   readonly graphOnly?: true;
   readonly riskOnly?: true;
+  readonly searchOnly?: true;
   readonly message: string;
 }
 
@@ -461,6 +494,46 @@ const KNOWN_HTTP_ERROR_SPECS: Readonly<Record<KnownHttpErrorCode, KnownHttpError
       riskOnly: true,
       message: 'The risk-report generation deadline was exceeded.',
     },
+    SEARCH_SNAPSHOT_STALE: {
+      allowedStatuses: [409],
+      searchOnly: true,
+      message: 'The analyzed snapshot changed. Refresh the graph.',
+    },
+    SEARCH_BUDGET_EXCEEDED: {
+      allowedStatuses: [422],
+      searchOnly: true,
+      message: 'This repository exceeds the search or indexing budget.',
+    },
+    SEARCH_BUSY: {
+      allowedStatuses: [503],
+      searchOnly: true,
+      message: 'Repository search is busy.',
+    },
+    SEARCH_UNAVAILABLE: {
+      allowedStatuses: [503],
+      searchOnly: true,
+      message: 'Repository search is unavailable.',
+    },
+    EMBEDDING_BUSY: {
+      allowedStatuses: [503],
+      searchOnly: true,
+      message: 'Indexing is already active. Check status before continuing.',
+    },
+    EMBEDDING_DISABLED: {
+      allowedStatuses: [503],
+      searchOnly: true,
+      message: 'Semantic indexing is disabled or unconfigured.',
+    },
+    EMBEDDING_UNAVAILABLE: {
+      allowedStatuses: [503],
+      searchOnly: true,
+      message: 'The embedding operation is unavailable.',
+    },
+    EMBEDDING_LEGACY_GRAPH: {
+      allowedStatuses: [409],
+      searchOnly: true,
+      message: 'This graph has no verified snippet provenance.',
+    },
     NOT_FOUND: {
       allowedStatuses: [404],
       message: 'The requested API resource could not be found.',
@@ -473,6 +546,7 @@ const VALIDATION_MESSAGES: Readonly<Record<ValidationErrorCode, string>> = Objec
   INVALID_EXPECTED_REPO_ID: 'The expected repository identifier must be a valid UUID.',
   INVALID_GRAPH_REQUEST: 'The graph query parameters are invalid.',
   INVALID_RISK_REPORT_REQUEST: 'The risk-report request parameters are invalid.',
+  INVALID_SEARCH_REQUEST: 'The repository search request is invalid.',
 });
 
 const PROTOCOL_MESSAGES: Readonly<Record<ProtocolErrorCode, string>> = Object.freeze({
@@ -1046,8 +1120,10 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
           spec.allowedStatuses.includes(status) &&
           (spec.graphOnly !== true ||
             config.scope === 'graph-read' ||
-            config.scope === 'risk-report') &&
-          (spec.riskOnly !== true || config.scope === 'risk-report')
+            config.scope === 'risk-report' ||
+            config.scope === 'search') &&
+          (spec.riskOnly !== true || config.scope === 'risk-report') &&
+          (spec.searchOnly !== true || config.scope === 'search')
         ) {
           normalizedCode = parsedEnvelopeCode;
           userMessage = spec.message;
@@ -1153,8 +1229,102 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
     });
   }
 
+  let searchPending = false;
+  async function runSearchOperation<T>(operation: () => Promise<T>): Promise<T> {
+    if (searchPending)
+      throw new ApiClientError(
+        { kind: 'validation', code: 'INVALID_SEARCH_REQUEST' },
+        'A search or indexing request is already pending in this session.',
+      );
+    searchPending = true;
+    try {
+      return await operation();
+    } finally {
+      searchPending = false;
+    }
+  }
+  function verifiedSearchIdentity(repoId: string, snapshot: SearchSnapshot) {
+    const id = normalizeCanonicalUuid(repoId);
+    const parsed = searchSnapshotSchema.safeParse(snapshot);
+    if (id === null || !parsed.success) throw createValidationError('INVALID_SEARCH_REQUEST');
+    return { id, snapshot: parsed.data };
+  }
+  function matchSearchIdentity(
+    value: SearchSnapshot & { repoId: string },
+    id: string,
+    snapshot: SearchSnapshot,
+  ): void {
+    if (
+      value.repoId !== id ||
+      value.commitSha !== snapshot.commitSha ||
+      value.graphPersistedAt !== snapshot.graphPersistedAt
+    )
+      throw createProtocolError('RESPONSE_IDENTITY_MISMATCH', 200);
+  }
+  async function embeddingStatusOperation(
+    repoId: string,
+    snapshot: SearchSnapshot,
+    index: boolean,
+    signal?: AbortSignal,
+  ): Promise<EmbeddingStatusResponse> {
+    const identity = verifiedSearchIdentity(repoId, snapshot);
+    return runSearchOperation(() =>
+      executeRequest({
+        method: index ? 'POST' : 'GET',
+        path: `/api/v1/repos/${identity.id}/${index ? 'embeddings' : 'embedding-status'}`,
+        scope: 'search',
+        timeoutMs: index ? 75_000 : GET_REQUEST_TIMEOUT_MS,
+        ...(index ? { bodyJson: JSON.stringify(identity.snapshot) } : {}),
+        signal,
+        parseSuccess(status, raw) {
+          if (status !== 200) throw createProtocolError('UNEXPECTED_HTTP_STATUS', status);
+          const parsed = embeddingStatusResponseSchema.safeParse(raw);
+          if (!parsed.success) throw createProtocolError('INVALID_RESPONSE_SCHEMA', status);
+          matchSearchIdentity(parsed.data, identity.id, identity.snapshot);
+          return parsed.data;
+        },
+      }),
+    );
+  }
   return {
     origin,
+    getEmbeddingStatus(repoId, snapshot, signal) {
+      return embeddingStatusOperation(repoId, snapshot, false, signal);
+    },
+    indexRepository(repoId, snapshot, signal) {
+      return embeddingStatusOperation(repoId, snapshot, true, signal);
+    },
+    async searchRepository(repoId, request, signal) {
+      const parsed = searchRequestSchema.safeParse(request);
+      if (!parsed.success) throw createValidationError('INVALID_SEARCH_REQUEST');
+      const identity = verifiedSearchIdentity(repoId, {
+        commitSha: parsed.data.commitSha,
+        graphPersistedAt: parsed.data.graphPersistedAt,
+      });
+      return runSearchOperation(() =>
+        executeRequest({
+          method: 'POST',
+          path: `/api/v1/repos/${identity.id}/search`,
+          scope: 'search',
+          timeoutMs: POST_REQUEST_TIMEOUT_MS,
+          successMaxBytes: 512 * 1024,
+          bodyJson: JSON.stringify(parsed.data),
+          signal,
+          parseSuccess(status, raw) {
+            if (status !== 200) throw createProtocolError('UNEXPECTED_HTTP_STATUS', status);
+            const result = searchResponseSchema.safeParse(raw);
+            if (!result.success) throw createProtocolError('INVALID_RESPONSE_SCHEMA', status);
+            matchSearchIdentity(result.data, identity.id, identity.snapshot);
+            if (
+              result.data.requestedMode !== parsed.data.mode ||
+              result.data.results.length > parsed.data.limit
+            )
+              throw createProtocolError('RESPONSE_IDENTITY_MISMATCH', status);
+            return result.data;
+          },
+        }),
+      );
+    },
 
     submitRepository(
       githubUrl: string,

@@ -31,6 +31,7 @@ import { useApiSession } from '@/providers/api-session-provider';
 import { NodeInspector } from '@/components/repositories/node-inspector';
 import { RiskReportPanel } from '@/components/repositories/risk-report-panel';
 import { ChangeImpact } from '@/components/repositories/change-impact';
+import { SearchPanel } from '@/components/repositories/search-panel';
 import type { LifecycleRejection } from '@/components/repositories/source-evidence';
 import type { GraphCanvasSelection } from '@/lib/graph/graph-canvas';
 
@@ -223,6 +224,7 @@ function GraphSummary({
 }): ReactElement {
   const searchRef = useRef<HTMLInputElement>(null);
   const [requestedNodeId, setRequestedNodeId] = useState<string | null>(null);
+  const [offViewSearchId, setOffViewSearchId] = useState<string | null>(null);
   const visibleIds = useMemo(() => new Set(graph.nodes.map((node) => node.id)), [graph]);
   const selectedNodeId =
     requestedNodeId !== null && visibleIds.has(requestedNodeId) ? requestedNodeId : null;
@@ -230,6 +232,7 @@ function GraphSummary({
   const select = useCallback(
     (nodeId: string | null): void => {
       if (!isCurrent() || (nodeId !== null && !visibleIds.has(nodeId))) return;
+      setOffViewSearchId(null);
       setRequestedNodeId(nodeId);
     },
     [isCurrent, visibleIds],
@@ -271,6 +274,42 @@ function GraphSummary({
           <dd>{graph.view.hubThreshold}</dd>
         </div>
       </dl>
+      <SearchPanel
+        graph={graph}
+        isCurrent={isCurrent}
+        onUnavailable={onUnavailable}
+        onInspect={(id) => {
+          if (!isCurrent()) return;
+          if (visibleIds.has(id)) select(id);
+          else {
+            setRequestedNodeId(null);
+            setOffViewSearchId(id);
+          }
+        }}
+        onClearInspection={() => {
+          setOffViewSearchId(null);
+        }}
+      />
+      {offViewSearchId !== null && (
+        <section aria-label="Off-view search inspection" className="space-y-2">
+          <p>This result is outside the current graph projection.</p>
+          <button
+            type="button"
+            className={buttonClass}
+            onClick={() => {
+              setOffViewSearchId(null);
+            }}
+          >
+            Close search inspection
+          </button>
+          <NodeInspector
+            repoId={graph.repository.repoId}
+            nodeId={offViewSearchId}
+            hubThreshold={graph.view.hubThreshold}
+            onUnavailable={onUnavailable}
+          />
+        </section>
+      )}
       {graph.repository.emptyJsTs ? (
         <p>No supported JavaScript or TypeScript files were found in this verified snapshot.</p>
       ) : graph.nodes.length === 0 ? (

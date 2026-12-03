@@ -18,6 +18,9 @@ This document provides durable engineering context for continuing Archon across 
 - Phase 7 synthetic acceptance and subsequent real-repository evaluation are distinct historical workloads with semantic qualifications. See [Phase 7 report](./phase-7-ai-risk-reports.md) and the [evaluation guide](../scripts/README.md).
 - Phase 9 local acceptance: 867 regression tests passed (773 unit, 79 integration, 15 Chromium), zero duplicate React key warnings, and one separate live GitHub/Gemini browser scenario. The live run verified deterministic impact parity, 15 structural citations, exact cache replay and resource cleanup. See [Phase 9 change impact](./phase-9-change-impact.md) for workload, performance and semantic qualifications.
 
+- Phase 9 merged baseline: `91fe2a8cb82b05d3f6d1958ea79cbbeb9890230d` (PR #24). Phase 10 local acceptance: **903 regression tests** (803 unit / 86 files, 84 integration / 15 files, 16 Chromium) plus a separate live browser scenario with real embeddings. Production dependency audit: zero findings; four existing moderate development findings. Remote CI and merge are separate release gates.
+- Phase 10 frozen retrieval evaluation: 315 document vectors, 12 queries, 36 retrievals; semantic Recall@10 100%, keyword 76.39%, hybrid 87.50%. See [Phase 10 semantic search](./phase-10-semantic-search.md) for methodology and limitations.
+
 This document does not replace inspecting actual source code.
 
 ## 2. Product Vision and Original Requirements
@@ -39,7 +42,7 @@ Archon separates deterministic structural truth from semantic AI reasoning. Depe
 | Semantic zoom                | Folder, file, and callable graph navigation (backend API)       | Implemented (Phase 6 API, Phase 8 UI)       |
 | AI risk reports              | Exact file and line citations                                   | Implemented (backend; qualified evaluation) |
 | Sample repositories          | Pre-indexed demonstration experience                            | Planned                                     |
-| Semantic search              | Embeddings with keyword fallback                                | Planned                                     |
+| Semantic search              | Embeddings with keyword fallback                                | Implemented (Phase 10)                      |
 | Optional features            | Diff analysis and export                                        | Deferred                                    |
 
 Original performance stretch targets:
@@ -77,9 +80,10 @@ MVP non-goals include private repositories, GitHub OAuth, additional programming
 
 - Next.js App Router, React, React Flow, Dagre, Tailwind, TanStack Query and Playwright.
 
+- Gemini `gemini-embedding-001` (768-dimensional normalized vectors), pgvector exact cosine-distance retrieval, keyword ranking and reciprocal rank fusion.
+
 ### Planned stack
 
-- Gemini embeddings for semantic search (risk-report Gemini integration is implemented).
 - Vercel frontend hosting.
 - Render API and embedded worker hosting.
 - Neon PostgreSQL and Upstash Redis.
@@ -125,6 +129,8 @@ The static-analysis core remains independent of HTTP, PostgreSQL, Redis, and LLM
 | Phase 7.9      | Real-repository risk-report evaluation, technically accepted with semantic qualifications                                                            |
 | Phase 8.1–8.7  | Frontend shell, ingestion, graph queries, visualization, navigation, selection, inspector, performance and accessibility                             |
 | Phase 8.8A–B   | Committed release inventory and live full-stack acceptance                                                                                           |
+| Phase 9        | Deterministic change impact, evidence inspection, advisory risk reports and live browser acceptance                                                  |
+| Phase 10       | Embedding persistence, bounded indexing, keyword/semantic/hybrid retrieval, rate-limit protection, search workspace and live evaluation              |
 
 Key implementation checkpoints:
 
@@ -202,7 +208,7 @@ Refer to the actual core implementation for exact behavior and supported syntax.
 
 ## 8. Database Implementation Status
 
-Implemented schema tables in `packages/db/src/schema.ts` (migrations `0000`, `0001`, and `0002`):
+Implemented schema tables in `packages/db/src/schema.ts` (migrations `0000` through `0004`):
 
 - `repositories` (with `graph_persisted_at` CHECK `"graph_persisted_at" IS NULL OR "status" = 'ready'`).
 - `ingestion_jobs` (with `attempt_generation >= 0`).
@@ -212,6 +218,8 @@ Implemented schema tables in `packages/db/src/schema.ts` (migrations `0000`, `00
 Implemented repository and persistence guarantees (`packages/db/src/repository.ts`, `graph-persistence.ts`, `errors.ts`): PG 17 bounded transactions, mandatory `IngestionAttemptOwnership` fencing, repository-first locking, `NOWAIT` heartbeats, pre-claim enqueue-failure fencing, atomic legacy-ready recovery with retained sample-identity preservation, explicit `createOrGetVerifiedEmpty`, bounded `SKIP LOCKED` stale-job sweeping and terminal-only expiration deletion, pre-transaction graph validation/batching, single-transaction `publishRepositoryGraph`, locked `reconcilePublishedAttempt`, and authoritative count validation (`resolvePublicationCounts`).
 
 Migration `0002_lyrical_weapon_omega.sql` adds nullable node/call-site snippet line ranges and truncation flags, plus repository `graph_provenance_version` and CHECK constraints. New publication persists provenance atomically; legacy graphs with absent provenance are not retroactively assigned invented citation coordinates. Physical line indexing and provenance validation are part of the Phase 7 parser changes.
+
+Migration `0003_node_embeddings.sql` enables pgvector and adds repository-scoped, snapshot-bound vectors with model/input version and content/input fingerprints. Migration `0004_embedding_leases.sql` adds per-repository indexing ownership leases. The database remains authoritative for indexing state; previously completed batches survive bounded or interrupted operations. Search uses exact vector distance, not an approximate nearest-neighbor index.
 
 ## 9. Parser Isolation and Resource Ownership
 
@@ -396,10 +404,11 @@ A synthetic test-fixture secret-scan false positive was corrected narrowly befor
 
 ## 12. Known Limitations and Technical Debt
 
-- Interactive graph navigation, node inspection, deterministic change impact and advisory risk-report presentation are implemented. Vector embeddings, semantic search and cloud deployment remain future work. Structural citation validity does not guarantee semantic entailment.
+- Interactive graph navigation, node inspection, deterministic change impact and advisory risk-report presentation are implemented. Vector embeddings and repository search are implemented; cloud deployment remains future work. Structural citation validity does not guarantee semantic entailment.
 - Phase 6.5 `EXPLAIN` audit noted `hubs_or_nodes` exported-target selection scanned `480`/`2,400` bitmap index rows to return `15` rows (non-blocking watch item for larger future repos).
 - Pre-shutdown idle memory increases (`+50.75 MiB` in Phase 5.6; `+24.84 MiB` standalone / `+10.16 MiB` embedded in Phase 6.5) do not prove leak-free long-term operation.
 - Hosted cloud p95 latency and AI report p95 remain unverified. Phase 6.5 graph-query p95 was measured on local Docker/WSL2; Phase 7 has only three cold observations in the final synthetic run. The Phase 7.9 workload has semantic qualifications; broad public-repository AI quality and concurrent ingestion/inference memory remain unestablished.
+- Semantic indexing is opt-in and bounded; unsafe input may remain unindexed. Partial coverage can omit relevant nodes. Hybrid fusion can suppress semantic-only candidates. Provider cooldown is process-local, and live evaluation does not establish concurrent multi-replica capacity.
 - A known moderate dev-dependency audit finding remains in the `drizzle-kit` dependency chain.
 - Conservative static-analysis limitations remain.
 
@@ -407,8 +416,7 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 
 ## 13. Remaining Roadmap
 
-- **Phase 9:** Change-impact and advisory report implementation, local hardening and controlled live-stack validation complete; remote CI and merge are separate release gates.
-- **Phase 10:** Embeddings and semantic search.
+- **Phase 10:** Implementation and local technical acceptance complete; release requires remote CI and merge.
 - **Phase 11:** End-to-end testing, hardening, observability, deployment and sample repository seeding.
 - **Phase 12:** Final documentation and release.
 
@@ -417,6 +425,8 @@ Do not introduce unrelated dependency upgrades or repeat accepted benchmarks wit
 Review the current source revision, working-tree state, relevant contracts, historical evidence and acceptance scope before implementation. Use isolated resources for integration, preserve frozen reference manifests, and record measured outcomes and limitations. Stage only reviewed paths, retain normal hooks and complete required CI before merging.
 
 ## 15. Authoritative References
+
+- [Phase 10 Semantic Search](./phase-10-semantic-search.md)
 
 - [Phase 9 Change Impact](./phase-9-change-impact.md)
 

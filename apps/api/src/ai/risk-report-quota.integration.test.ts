@@ -8,6 +8,7 @@ import {
 } from '@archon/worker';
 import type { Redis } from 'ioredis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createEmbeddingQuota } from './embedding-provider.js';
 import type { RiskReportProviderAttemptContext } from './risk-report-inference.js';
 import {
   RiskReportQuotaError,
@@ -647,5 +648,25 @@ describe('Redis risk-report provider-attempt quota (real Redis 7 integration)', 
     expect(lazyClient.status).toBe('wait');
     expect(lazyStore.getOutstandingCommands()).toBe(0);
     expect(await adminClient.exists(lazyStore.redisKey)).toBe(0);
+  });
+
+  it('charges embedding vectors against an independent quota namespace across real Redis clients', async () => {
+    const admin = requireAdminClient();
+    const a = createTrackedRiskReportClient();
+    const b = createTrackedRiskReportClient();
+    await Promise.all([waitForRedisReady(a), waitForRedisReady(b)]);
+    const namespace = `embedding_test_${randomBytes(12).toString('hex')}`;
+    const key = `archon:quota:embedding-vector:v1:${namespace}`;
+    expect(await admin.exists(key)).toBe(0);
+    trackedKeys.add(key);
+    const first = createEmbeddingQuota(a, 2, namespace);
+    const second = createEmbeddingQuota(b, 2, namespace);
+    const signal = new AbortController().signal;
+    await first(signal, 2000);
+    await second(signal, 2000);
+    await expect(first(signal, 2000)).rejects.toMatchObject({ code: 'quota' });
+    expect(await admin.hget(key, 'count')).toBe('2');
+    expect(first.getOutstandingCommands()).toBe(0);
+    expect(second.getOutstandingCommands()).toBe(0);
   });
 });

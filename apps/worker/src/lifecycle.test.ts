@@ -910,6 +910,7 @@ describe('WorkerServiceLifecycle confirmed AI Redis closers (Batch 7.4C.3a)', ()
       'risk_report_ai_redis',
       'risk_report_quota_redis',
       'risk_report_cache_redis',
+      'embedding_quota_redis',
     ]);
 
     const lifecycle = createWorkerServiceLifecycle({
