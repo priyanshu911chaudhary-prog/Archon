@@ -58,9 +58,9 @@ function ImpactRows({
         {Math.min((current + 1) * 50, rows.length)} of {rows.length} entries.
       </p>
       {rows.length === 0 && <p>No impacted entries in this category.</p>}
-      <ul className="divide-y divide-slate-200">
+      <ul className="space-y-2">
         {rows.slice(current * 50, (current + 1) * 50).map((row) => (
-          <li key={row.id} className="min-w-0 space-y-1 py-2">
+          <li key={row.id} className="archon-result min-w-0 space-y-1 rounded-lg p-2.5">
             <p className="break-all font-medium">{row.name}</p>
             <p className="break-all text-sm">
               {row.path} · Hop {row.hop} ·{' '}
@@ -189,7 +189,7 @@ function ImpactResults({
         Complete within depth {data.params.maxDepth}. Containment projection adds no traversal hop.
         Hub threshold: {data.params.hubThreshold} (strictly greater).
       </p>
-      <dl className="grid gap-2 sm:grid-cols-3">
+      <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
         <div>
           <dt>Impacted nodes</dt>
           <dd>
@@ -249,7 +249,7 @@ function ImpactResults({
                 </p>
                 <div aria-hidden="true" className="h-3 rounded bg-slate-100">
                   <div
-                    className="h-3 rounded bg-blue-700"
+                    className={hop === '1' ? 'h-3 rounded bg-amber-600' : 'h-3 rounded bg-blue-700'}
                     style={{ width: `${rows.length === 0 ? 0 : (count / rows.length) * 100}%` }}
                   />
                 </div>
@@ -396,9 +396,9 @@ function HubPage({
         Page {trail.pageCount}; {trail.seenIds.length} entries visited.
       </p>
       {data.items.length === 0 && <p>No hubs for this scope and threshold.</p>}
-      <ul className="divide-y divide-slate-200">
+      <ul className="space-y-2">
         {data.items.map((item) => (
-          <li key={item.id} className="min-w-0 space-y-1 py-2">
+          <li key={item.id} className="archon-result min-w-0 space-y-1 rounded-lg p-2.5">
             <p className="break-all font-medium">{item.qualifiedName}</p>
             <p className="break-all text-sm">
               {item.filePath} · Degree {item.hubDegree} ·{' '}
@@ -480,10 +480,7 @@ export function ChangeImpact(props: Scope & { readonly nodeId: string | null }):
     setMode(mode === next ? null : next);
   }
   return (
-    <section
-      aria-label="Change impact exploration"
-      className="min-w-0 space-y-3 rounded-xl border border-slate-200 p-4"
-    >
+    <section aria-label="Change impact exploration" className="archon-panel min-w-0 space-y-2">
       <h3 className="font-semibold">Change impact</h3>
       <p>Explore persisted static dependencies. No AI inference or source execution is involved.</p>
       <div className="flex flex-wrap gap-2">

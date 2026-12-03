@@ -123,10 +123,7 @@ export function SearchPanel({
     }
   }
   return (
-    <section
-      aria-label="Repository code search"
-      className="min-w-0 space-y-3 rounded-xl border border-slate-200 p-4"
-    >
+    <section aria-label="Repository code search" className="archon-panel min-w-0 space-y-2">
       <h3 className="font-semibold">Repository code search</h3>
       <button
         type="button"
@@ -178,13 +175,21 @@ export function SearchPanel({
             </button>
           </div>
           {status !== null && (
-            <div aria-label="Embedding index status" className="space-y-1">
+            <div aria-label="Embedding index status" className="archon-index-status space-y-1">
               <p>
                 Index: {status.status} · {status.enabled ? 'enabled' : 'disabled'}
               </p>
               <p>
                 {status.indexedNodes} of {status.totalNodes} nodes indexed.
               </p>
+              {status.totalNodes > 0 && (
+                <progress
+                  aria-label="Indexed node coverage"
+                  className="archon-coverage-progress h-2.5 w-full"
+                  value={status.indexedNodes}
+                  max={status.totalNodes}
+                />
+              )}
               {status.indexedNodes < status.totalNodes && <p>Semantic coverage is incomplete.</p>}
               {status.providerRetryAfterSec !== undefined && (
                 <p role="status">
@@ -277,7 +282,7 @@ export function SearchPanel({
                   {report.results.map((row) => (
                     <li
                       key={row.id}
-                      className="min-w-0 break-all rounded border border-slate-200 p-3"
+                      className="archon-result min-w-0 break-all rounded-lg border border-slate-200 p-2.5"
                     >
                       <p className="font-medium">{row.qualifiedName}</p>
                       <p>

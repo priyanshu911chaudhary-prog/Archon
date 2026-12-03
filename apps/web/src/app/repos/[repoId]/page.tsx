@@ -21,25 +21,24 @@ export default async function RepoWorkspacePage({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="archon-workspace space-y-2">
       <section
         aria-labelledby="repo-route-heading"
-        className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+        className="archon-route-header archon-surface flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2"
       >
-        <h1
-          id="repo-route-heading"
-          className="text-2xl font-semibold tracking-tight text-slate-900"
-        >
+        <h1 id="repo-route-heading" className="text-lg font-semibold tracking-tight text-slate-900">
           Repository Architecture Map
         </h1>
-        <p className="mt-3 text-sm leading-6 text-slate-700">
-          Explore the analyzed repository snapshot. Availability is checked against the graph API.
+        <p className="order-3 w-full text-xs leading-4 text-slate-700">
+          Explore an analyzed snapshot; graph availability is checked.
         </p>
-        <p className="mt-3 font-mono text-xs break-all">{canonicalRepoId}</p>
-        <div className="mt-6">
+        <p className="order-4 w-full font-mono text-[11px] break-all text-slate-600">
+          {canonicalRepoId}
+        </p>
+        <div>
           <Link
             href="/"
-            className="inline-block rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+            className="inline-block rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
           >
             Return to Home
           </Link>

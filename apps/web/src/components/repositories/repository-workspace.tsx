@@ -11,6 +11,7 @@ import {
   type ReactElement,
   type RefObject,
 } from 'react';
+import { GraphGuide } from '@/components/ui/graph-guide';
 import { ApiClientError } from '@/lib/api/client';
 import { graphRecoveryGuidance } from '@/lib/api/graph-recovery';
 import { repositoryGraphQuery } from '@/lib/api/graph-queries';
@@ -37,7 +38,7 @@ import type { GraphCanvasSelection } from '@/lib/graph/graph-canvas';
 
 const PREVIEW_LIMIT = 100;
 const buttonClass =
-  'rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900';
+  'archon-control rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900';
 
 function ConfirmedGraphCanvas({
   graph,
@@ -55,8 +56,8 @@ function ConfirmedGraphCanvas({
   const navigation = useMemo(() => ({ nodeIds, onExplore: onDrill }), [nodeIds, onDrill]);
   return (
     <>
-      <fieldset className="flex flex-wrap items-center gap-2">
-        <legend className="text-sm font-semibold">Layout direction</legend>
+      <fieldset className="archon-layout-controls flex flex-wrap items-center gap-1">
+        <legend className="text-xs font-semibold">Layout direction</legend>
         <button
           type="button"
           className={buttonClass}
@@ -114,7 +115,7 @@ function GraphNodePreview({
   const first = currentPage * PREVIEW_LIMIT;
   const visible = matches.slice(first, first + PREVIEW_LIMIT);
   return (
-    <section aria-label="Graph node preview" className="min-w-0 space-y-3">
+    <section aria-label="Graph node preview" className="archon-panel min-w-0 space-y-2">
       <h3 className="font-semibold">Graph node preview</h3>
       <label className="block space-y-1 text-sm font-medium">
         <span>Search graph nodes</span>
@@ -143,10 +144,13 @@ function GraphNodePreview({
       {matches.length === 0 ? (
         <p>No graph nodes match your search.</p>
       ) : (
-        <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
+        <ul className="archon-node-list divide-y divide-slate-200 rounded-md border border-slate-200">
           {visible.map((node) => (
-            <li key={node.id} className="flex flex-wrap items-center justify-between gap-2 p-3">
-              <span className="min-w-0 flex-1 break-all">
+            <li
+              key={node.id}
+              className="archon-node-row flex flex-wrap items-center justify-between gap-1.5 p-2"
+            >
+              <span className="min-w-0 basis-full break-all font-medium">
                 {node.name}{' '}
                 <span className="text-sm text-slate-600">
                   ({node.nodeType}) · {node.filePath}
@@ -240,134 +244,203 @@ function GraphSummary({
   const selection = useMemo(() => ({ selectedNodeId, onSelect: select }), [selectedNodeId, select]);
   const nodeIds = useMemo(() => deriveDrillableNodeIds(state, graph), [graph, state]);
   return (
-    <div className="space-y-4">
-      <h2 className="text-xl font-semibold break-all">
-        {graph.repository.owner}/{graph.repository.name}
-      </h2>
-      <p>
-        Persisted graph confirmed by the API. This view describes the analyzed snapshot, not the
-        current GitHub branch.
-      </p>
-      <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
-        <div>
-          <dt>Analyzed commit</dt>
-          <dd className="font-mono break-all">{graph.repository.commitSha}</dd>
-        </div>
-        <div>
-          <dt>Supported files analyzed</dt>
-          <dd>{graph.repository.fileCount}</dd>
-        </div>
-        <div>
-          <dt>Skipped files</dt>
-          <dd>{graph.repository.skippedFilesCount}</dd>
-        </div>
-        <div>
-          <dt>Visible nodes</dt>
-          <dd>{graph.counts.returnedNodes}</dd>
-        </div>
-        <div>
-          <dt>Visible aggregated edges</dt>
-          <dd>{graph.counts.returnedEdges}</dd>
-        </div>
-        <div>
-          <dt>Hub threshold</dt>
-          <dd>{graph.view.hubThreshold}</dd>
-        </div>
-      </dl>
-      <SearchPanel
-        graph={graph}
-        isCurrent={isCurrent}
-        onUnavailable={onUnavailable}
-        onInspect={(id) => {
-          if (!isCurrent()) return;
-          if (visibleIds.has(id)) select(id);
-          else {
-            setRequestedNodeId(null);
-            setOffViewSearchId(id);
-          }
-        }}
-        onClearInspection={() => {
-          setOffViewSearchId(null);
-        }}
-      />
-      {offViewSearchId !== null && (
-        <section aria-label="Off-view search inspection" className="space-y-2">
-          <p>This result is outside the current graph projection.</p>
-          <button
-            type="button"
-            className={buttonClass}
-            onClick={() => {
-              setOffViewSearchId(null);
-            }}
-          >
-            Close search inspection
-          </button>
-          <NodeInspector
-            repoId={graph.repository.repoId}
-            nodeId={offViewSearchId}
-            hubThreshold={graph.view.hubThreshold}
-            onUnavailable={onUnavailable}
-          />
-        </section>
-      )}
-      {graph.repository.emptyJsTs ? (
-        <p>No supported JavaScript or TypeScript files were found in this verified snapshot.</p>
-      ) : graph.nodes.length === 0 ? (
-        <p>No nodes in this graph view. This does not establish that the repository is empty.</p>
-      ) : (
-        <>
-          <button
-            type="button"
-            className={buttonClass}
-            onClick={() => {
-              searchRef.current?.focus();
-            }}
-          >
-            Browse nodes without using the canvas
-          </button>
-          <ConfirmedGraphCanvas
-            graph={graph}
-            nodeIds={nodeIds}
-            onDrill={onDrill}
-            selection={selection}
-          />
-          {selectedNodeId !== null && (
-            <NodeInspector
-              repoId={graph.repository.repoId}
-              nodeId={selectedNodeId}
-              hubThreshold={graph.view.hubThreshold}
-              onUnavailable={onUnavailable}
-            />
+    <div className="space-y-2">
+      <div className="archon-repository-toolbar flex flex-wrap items-center justify-between gap-1">
+        <h2 className="text-base font-semibold break-all">
+          {graph.repository.owner}/{graph.repository.name}
+        </h2>
+        <div className="archon-quick-actions flex flex-wrap items-center gap-1">
+          <GraphGuide />
+          <a className={buttonClass} href="#repository-search-panel">
+            Find code
+          </a>
+          {!graph.repository.emptyJsTs && graph.nodes.length > 0 && (
+            <button
+              type="button"
+              className={buttonClass}
+              aria-label="Browse nodes without using the canvas"
+              onClick={() => {
+                searchRef.current?.focus();
+              }}
+            >
+              Browse nodes
+            </button>
           )}
-          <ChangeImpact
-            key={`impact:${selectedNodeId ?? 'no-selection'}`}
-            repoId={graph.repository.repoId}
-            nodeId={selectedNodeId}
-            hubThreshold={graph.view.hubThreshold}
-            visibleIds={visibleIds}
-            isCurrent={isCurrent}
-            onUnavailable={onUnavailable}
-          />
-          {selectedTarget !== undefined && (
-            <RiskReportPanel
-              key={`risk:${selectedTarget.id}`}
-              repository={graph.repository}
-              target={selectedTarget}
-              hubThreshold={graph.view.hubThreshold}
+        </div>
+      </div>
+      <div className="archon-workspace-columns">
+        <div className="archon-map-column min-w-0 space-y-2" id="repository-map" tabIndex={-1}>
+          {graph.repository.emptyJsTs ? (
+            <p>No supported JavaScript or TypeScript files were found in this verified snapshot.</p>
+          ) : graph.nodes.length === 0 ? (
+            <p>
+              No nodes in this graph view. This does not establish that the repository is empty.
+            </p>
+          ) : (
+            <>
+              <ConfirmedGraphCanvas
+                graph={graph}
+                nodeIds={nodeIds}
+                onDrill={onDrill}
+                selection={selection}
+              />
+            </>
+          )}
+          <nav aria-label="Investigation shortcuts" className="flex flex-wrap gap-1.5 text-xs">
+            <a className={buttonClass} href="#repository-search-panel">
+              Repository search
+            </a>
+            {!graph.repository.emptyJsTs && graph.nodes.length > 0 && (
+              <>
+                <a className={buttonClass} href="#repository-node-browser">
+                  Browse graph nodes
+                </a>
+                {selectedNodeId !== null && (
+                  <a className={buttonClass} href="#repository-inspector">
+                    Inspect selection
+                  </a>
+                )}
+                <a className={buttonClass} href="#repository-impact">
+                  Impact and hubs
+                </a>
+                {selectedTarget !== undefined && (
+                  <a className={buttonClass} href="#repository-risk">
+                    AI advisory
+                  </a>
+                )}
+              </>
+            )}
+          </nav>
+          <section
+            aria-label="Analyzed snapshot details"
+            className="archon-panel space-y-2 text-xs"
+          >
+            <p>
+              Persisted graph confirmed by the API. This view describes the analyzed snapshot, not
+              the current GitHub branch.
+            </p>
+            <dl className="archon-metrics grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+              <div>
+                <dt>Analyzed commit</dt>
+                <dd className="font-mono break-all">{graph.repository.commitSha}</dd>
+              </div>
+              <div>
+                <dt>Supported files analyzed</dt>
+                <dd>{graph.repository.fileCount}</dd>
+              </div>
+              <div>
+                <dt>Skipped files</dt>
+                <dd>{graph.repository.skippedFilesCount}</dd>
+              </div>
+              <div>
+                <dt>Visible nodes</dt>
+                <dd>{graph.counts.returnedNodes}</dd>
+              </div>
+              <div>
+                <dt>Visible aggregated edges</dt>
+                <dd>{graph.counts.returnedEdges}</dd>
+              </div>
+              <div>
+                <dt>Hub threshold</dt>
+                <dd>{graph.view.hubThreshold}</dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+        <aside
+          aria-label="Repository investigation"
+          className="archon-investigation min-w-0 space-y-2"
+        >
+          <a className={`${buttonClass} archon-back-to-map inline-flex`} href="#repository-map">
+            Back to architecture map
+          </a>
+          <div id="repository-search-panel" tabIndex={-1}>
+            <SearchPanel
+              graph={graph}
               isCurrent={isCurrent}
               onUnavailable={onUnavailable}
+              onInspect={(id) => {
+                if (!isCurrent()) return;
+                if (visibleIds.has(id)) select(id);
+                else {
+                  setRequestedNodeId(null);
+                  setOffViewSearchId(id);
+                }
+              }}
+              onClearInspection={() => {
+                setOffViewSearchId(null);
+              }}
             />
+          </div>
+          {offViewSearchId !== null && (
+            <section aria-label="Off-view search inspection" className="space-y-2">
+              <p>This result is outside the current graph projection.</p>
+              <button
+                type="button"
+                className={buttonClass}
+                onClick={() => {
+                  setOffViewSearchId(null);
+                }}
+              >
+                Close search inspection
+              </button>
+              <NodeInspector
+                repoId={graph.repository.repoId}
+                nodeId={offViewSearchId}
+                hubThreshold={graph.view.hubThreshold}
+                onUnavailable={onUnavailable}
+              />
+            </section>
           )}
-          <GraphNodePreview
-            graph={graph}
-            nodeIds={nodeIds}
-            selectedNodeId={selectedNodeId}
-            onSelect={select}
-            onDrill={onDrill}
-            searchRef={searchRef}
-          />
-        </>
-      )}
+          {!graph.repository.emptyJsTs && graph.nodes.length > 0 && (
+            <>
+              <div id="repository-node-browser" tabIndex={-1}>
+                <GraphNodePreview
+                  graph={graph}
+                  nodeIds={nodeIds}
+                  selectedNodeId={selectedNodeId}
+                  onSelect={select}
+                  onDrill={onDrill}
+                  searchRef={searchRef}
+                />
+              </div>
+              {selectedNodeId !== null && (
+                <div id="repository-inspector" tabIndex={-1}>
+                  <NodeInspector
+                    repoId={graph.repository.repoId}
+                    nodeId={selectedNodeId}
+                    hubThreshold={graph.view.hubThreshold}
+                    onUnavailable={onUnavailable}
+                  />
+                </div>
+              )}
+              <div id="repository-impact" tabIndex={-1}>
+                <ChangeImpact
+                  key={`impact:${selectedNodeId ?? 'no-selection'}`}
+                  repoId={graph.repository.repoId}
+                  nodeId={selectedNodeId}
+                  hubThreshold={graph.view.hubThreshold}
+                  visibleIds={visibleIds}
+                  isCurrent={isCurrent}
+                  onUnavailable={onUnavailable}
+                />
+              </div>
+              {selectedTarget !== undefined && (
+                <div id="repository-risk" tabIndex={-1}>
+                  <RiskReportPanel
+                    key={`risk:${selectedTarget.id}`}
+                    repository={graph.repository}
+                    target={selectedTarget}
+                    hubThreshold={graph.view.hubThreshold}
+                    isCurrent={isCurrent}
+                    onUnavailable={onUnavailable}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </aside>
+      </div>
     </div>
   );
 }
@@ -404,7 +477,7 @@ function GraphView({
   return (
     <section
       aria-label="Repository graph results"
-      className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-6"
+      className="archon-graph-results min-w-0 space-y-2 rounded-xl border border-slate-200 bg-white p-2 sm:p-3"
     >
       <button
         type="button"
@@ -480,19 +553,21 @@ function NavigationWorkspace({ repoId }: { readonly repoId: string }): ReactElem
       navigationHeadingRef.current?.focus();
   }
   return (
-    <div className="space-y-4">
+    <div className="space-y-2">
       <nav
         aria-label="Graph navigation history"
-        className="space-y-2 rounded-xl border border-slate-200 bg-white p-4"
+        className="archon-history flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-200 bg-white px-2 py-1"
       >
         <h2
           ref={navigationHeadingRef}
           tabIndex={-1}
-          className="font-semibold focus-visible:outline-2 focus-visible:outline-offset-2"
+          className="text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2"
         >
           Graph navigation
         </h2>
-        <p className="text-sm text-slate-600">Visited graph views, not repository ancestry.</p>
+        <p className="order-last w-full text-xs text-slate-600">
+          Visited graph views, not repository ancestry.
+        </p>
         <button
           type="button"
           className={buttonClass}
@@ -503,7 +578,7 @@ function NavigationWorkspace({ repoId }: { readonly repoId: string }): ReactElem
         >
           Back to previous view
         </button>
-        <ol className="flex flex-wrap items-center gap-2 text-sm">
+        <ol className="archon-history-list flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
           {state.history.map((location, index) => {
             const occurrence = state.history
               .slice(0, index)
@@ -534,8 +609,8 @@ function NavigationWorkspace({ repoId }: { readonly repoId: string }): ReactElem
           </li>
         </ol>
       </nav>
-      <fieldset className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-4">
-        <legend className="font-semibold">Graph view</legend>
+      <fieldset className="archon-projection flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
+        <legend className="text-xs font-semibold">Graph view</legend>
         {GRAPH_ZOOM_LEVELS.map((value) => (
           <button
             key={value}

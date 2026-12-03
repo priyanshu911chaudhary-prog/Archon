@@ -27,7 +27,7 @@ export interface NodeInspectorProps {
 
 const CHILDREN_LIMIT = 20;
 const buttonClass =
-  'rounded-md border border-slate-300 px-3 py-2 text-sm font-medium disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2';
+  'archon-control rounded-md border border-slate-300 px-2.5 py-1.5 text-sm font-medium disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2';
 
 interface Position {
   readonly cursor: string | null;
@@ -115,8 +115,8 @@ function InspectorPage({
   const first = trail.seenIds.length - children.items.length + 1;
   return (
     <div className="space-y-4">
-      <h3 className="font-semibold break-all">{node.name}</h3>
-      <dl className="grid gap-2 text-sm sm:grid-cols-2">
+      <h3 className="text-base font-semibold break-all">{node.name}</h3>
+      <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
         <div>
           <dt>Node type</dt>
           <dd>{node.nodeType}</dd>
@@ -250,10 +250,7 @@ function InspectorTraversal({
   const [position, setPosition] = useState(initialPosition);
   const [revision, setRevision] = useState(0);
   return (
-    <section
-      aria-label="Node inspector"
-      className="space-y-3 rounded-xl border border-slate-200 bg-white p-4"
-    >
+    <section aria-label="Node inspector" className="archon-panel min-w-0 space-y-2">
       <h2 className="text-lg font-semibold">Node inspector</h2>
       <button
         type="button"

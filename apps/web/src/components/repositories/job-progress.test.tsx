@@ -57,6 +57,11 @@ describe('apps/web live job progress', () => {
       await screen.findByText('Last reported status: Parsing source files'),
     ).toBeInTheDocument();
     expect(screen.getByRole('progressbar')).toHaveAttribute('value', '37');
+    const currentStages = screen
+      .getByRole('list', { name: 'Analysis stages' })
+      .querySelectorAll('[aria-current="step"]');
+    expect(currentStages).toHaveLength(1);
+    expect(currentStages[0]).toHaveTextContent('Parsing source files');
     expect(screen.getByText(REPO)).toBeInTheDocument();
     expect(screen.getByText('8')).toBeInTheDocument();
     expect(screen.getByText('2')).toBeInTheDocument();
@@ -88,6 +93,9 @@ describe('apps/web live job progress', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response('failed', 42));
     renderJob();
     expect(await screen.findByRole('alert')).toHaveTextContent('Analysis failed.');
+    expect(
+      screen.getByRole('list', { name: 'Analysis stages' }).querySelector('[aria-current="step"]'),
+    ).toBeNull();
     expect(screen.queryByText(/SECRET_BACKEND_FAILURE/)).not.toBeInTheDocument();
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -96,6 +104,9 @@ describe('apps/web live job progress', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(response('superseded', 10));
     renderJob();
     expect(await screen.findByRole('alert')).toHaveTextContent('No replacement job is assumed.');
+    expect(
+      screen.getByRole('list', { name: 'Analysis stages' }).querySelector('[aria-current="step"]'),
+    ).toBeNull();
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
   it('stops on missing jobs without offering automatic or manual retry', async () => {

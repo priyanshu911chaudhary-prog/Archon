@@ -76,8 +76,20 @@ describe('Phase 10 repository search panel', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Check index status' }));
     expect(await screen.findByText('1 of 2 nodes indexed.')).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Indexed node coverage' })).toHaveAttribute(
+      'value',
+      '1',
+    );
+    expect(screen.getByRole('progressbar', { name: 'Indexed node coverage' })).toHaveAttribute(
+      'max',
+      '2',
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Index or continue' }));
     expect(await screen.findByText('2 of 2 nodes indexed.')).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Indexed node coverage' })).toHaveAttribute(
+      'value',
+      '2',
+    );
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
   it('labels fallback and clears confirmed results when the query changes', async () => {

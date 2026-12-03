@@ -1,5 +1,5 @@
 import { ARCHON_APP_NAME, ARCHON_VERSION } from '@archon/shared/browser';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import RootLayout from '@/app/layout';
@@ -63,6 +63,25 @@ describe('apps/web AppShell', () => {
     expect(
       hrefs.some((href) => (href ?? '').startsWith('/repos/') || (href ?? '').startsWith('/jobs/')),
     ).toBe(false);
+  });
+
+  it('switches appearance without remounting or replacing application content', () => {
+    render(
+      <AppShell>
+        <input aria-label="Preserved input" defaultValue="original" />
+      </AppShell>,
+    );
+    const field = screen.getByRole('textbox', { name: 'Preserved input' });
+    fireEvent.change(field, { target: { value: 'investigation' } });
+    const toggle = screen.getByRole('button', { name: 'Dark appearance' });
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('textbox', { name: 'Preserved input' })).toBe(field);
+    expect(field).toHaveValue('investigation');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('textbox', { name: 'Preserved input' })).toBe(field);
   });
 
   it('composes cleanly in RootLayout with public env validation and zero duplicate landmarks', () => {

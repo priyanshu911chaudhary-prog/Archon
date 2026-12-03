@@ -15,6 +15,9 @@ import {
 import { ApiClientError } from '@/lib/api/client';
 import type { CooldownSnapshot } from '@/lib/api/cooldown';
 import { useApiSession } from '@/providers/api-session-provider';
+import { ArrowRight, GitBranch } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 
 interface SubmissionNotice {
   readonly text: string;
@@ -147,12 +150,18 @@ export function RepositorySubmission(): ReactElement {
   return (
     <section
       aria-labelledby="submission-heading"
-      className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+      className="archon-surface flex min-w-0 flex-col justify-center p-4 sm:p-5"
     >
-      <h2 id="submission-heading" className="text-lg font-semibold text-slate-900">
+      <span
+        aria-hidden="true"
+        className="mb-2 grid size-8 place-items-center rounded-xl bg-blue-50 text-blue-800"
+      >
+        <GitBranch className="size-5" />
+      </span>
+      <h2 id="submission-heading" className="text-xl font-semibold tracking-tight text-slate-900">
         Analyze a repository
       </h2>
-      <p id="repository-url-help" className="mt-2 text-sm leading-6 text-slate-700">
+      <p id="repository-url-help" className="mt-1 text-sm leading-5 text-slate-700">
         Enter a public GitHub repository to begin static TypeScript and JavaScript dependency
         analysis.
       </p>
@@ -161,13 +170,13 @@ export function RepositorySubmission(): ReactElement {
         aria-busy={snapshot.pending}
         onSubmit={onSubmit}
         noValidate
-        className="mt-5 space-y-3"
+        className="mt-3 space-y-2"
       >
         <label htmlFor="repository-url" className="block text-sm font-medium text-slate-900">
           GitHub repository URL
         </label>
-        <div className="flex flex-col gap-3 sm:flex-row">
-          <input
+        <div className="flex flex-col gap-2">
+          <Input
             ref={inputRef}
             id="repository-url"
             type="text"
@@ -185,15 +194,11 @@ export function RepositorySubmission(): ReactElement {
               invalid ? 'repository-url-help submission-error' : 'repository-url-help'
             }
             disabled={snapshot.pending || destination !== null || monitoringUnavailable}
-            className="min-w-0 flex-1 rounded-md border border-slate-400 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-800 disabled:bg-slate-100"
+            className="w-full"
           />
-          <button
-            type="submit"
-            disabled={blocked}
-            className="rounded-md bg-slate-900 px-4 py-2 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            Analyze repository
-          </button>
+          <Button type="submit" disabled={blocked} className="w-full">
+            Analyze repository <ArrowRight aria-hidden="true" className="size-4" />
+          </Button>
         </div>
         {snapshot.pending && (
           <p role="status" className="text-sm text-slate-700">
@@ -228,6 +233,10 @@ export function RepositorySubmission(): ReactElement {
           </p>
         )}
       </form>
+      <p className="mt-3 border-t border-slate-200 pt-2 text-xs leading-5 text-slate-600">
+        Public repositories only. Static analysis does not execute the repository or install its
+        dependencies.
+      </p>
     </section>
   );
 }
