@@ -21,8 +21,8 @@
     "@archon/core": "*",
     "@archon/db": "*",
     "@archon/shared": "*",
-    "bullmq": "^6.7.10",
-    "ioredis": "^6.0.0",
-    "tar": "8.0.5"
+    "bullmq": "^6.7.12",
+    "ioredis": "^6.1.1",
+    "tar": "8.1.2"
   }
 }
