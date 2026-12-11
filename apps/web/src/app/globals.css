@@ -2,18 +2,26 @@
 
 :root {
   color-scheme: light;
-  --archon-background: #f4f6fa;
+  --archon-background: #f8f8fa;
   --archon-surface: #ffffff;
-  --archon-border: #dbe2ec;
-  --archon-foreground: #172033;
+  --archon-border: #d8dbe2;
+  --archon-foreground: #09090b;
+  --archon-stage: #f2f3f6;
+  --archon-interactive-border: #64748b;
+  --archon-action: #047857;
+  --archon-action-hover: #065f46;
+  --archon-on-action: #ffffff;
+  --archon-fact: #0369a1;
+  --archon-semantic: #0e7490;
+  --archon-danger: #b91c1c;
 }
 
 @layer components {
   .archon-surface {
     background: var(--archon-surface);
     border: 1px solid var(--archon-border);
-    border-radius: 1rem;
-    box-shadow: 0 2px 6px rgb(23 32 51 / 4%);
+    border-radius: 0.75rem;
+    box-shadow: none;
   }
 }
 
@@ -208,12 +216,12 @@ body {
   border-radius: 999px;
 }
 :root {
-  --archon-soft: #eef2f7;
-  --archon-muted: #475569;
-  --archon-primary: #1d4ed8;
-  --archon-selected: #dbeafe;
-  --archon-selected-text: #1e40af;
-  --archon-advisory: #7c3aed;
+  --archon-soft: #f3f4f6;
+  --archon-muted: #52525b;
+  --archon-primary: #047857;
+  --archon-selected: #e4f5ec;
+  --archon-selected-text: #065f46;
+  --archon-advisory: #7e22ce;
   --archon-warning-surface: #fef3c7;
   --archon-warning-text: #78350f;
 }
@@ -252,18 +260,26 @@ body {
 /* Dark appearance also applies to the Radix portal outside the application shell. */
 html:has(.archon-app[data-archon-theme='dark']) {
   color-scheme: dark;
-  --archon-background: #10141c;
-  --archon-surface: #1a202c;
-  --archon-border: #394657;
-  --archon-foreground: #edf2f9;
-  --archon-soft: #242f3e;
-  --archon-muted: #b5c4d8;
-  --archon-primary: #91b7ff;
-  --archon-selected: #263f62;
-  --archon-selected-text: #dbeafe;
-  --archon-advisory: #bdabff;
+  --archon-background: #09090b;
+  --archon-surface: #111114;
+  --archon-border: #2e2e36;
+  --archon-foreground: #fafafa;
+  --archon-soft: #18181c;
+  --archon-muted: #9ca3af;
+  --archon-primary: #34d399;
+  --archon-selected: #10241e;
+  --archon-selected-text: #a7f3d0;
+  --archon-advisory: #c084fc;
   --archon-warning-surface: #49371b;
   --archon-warning-text: #fce0a4;
+  --archon-stage: #0c0c10;
+  --archon-interactive-border: #62626f;
+  --archon-action: #10b981;
+  --archon-action-hover: #34d399;
+  --archon-on-action: #031911;
+  --archon-fact: #38bdf8;
+  --archon-semantic: #22d3ee;
+  --archon-danger: #f87171;
 }
 html:has(.archon-app[data-archon-theme='dark']) :is(.archon-app, .archon-guide) .bg-white {
   background-color: var(--archon-surface);
@@ -343,7 +359,7 @@ html:has(.archon-app[data-archon-theme='dark'])
   box-shadow: inset 0 0 0 2px #91b7ff;
 }
 html:has(.archon-app[data-archon-theme='dark']) .archon-app .react-flow {
-  background: #141b26;
+  background: var(--archon-stage);
 }
 html:has(.archon-app[data-archon-theme='dark']) .archon-app .react-flow__background {
   background: transparent;
@@ -517,5 +533,948 @@ html:has(.archon-app[data-archon-theme='dark'])
   }
   .archon-drawable {
     height: clamp(300px, 40dvh, 420px);
+  }
+}
+
+/* Shared foundation: controls, surfaces and appearance compatibility. */
+.archon-app .archon-control:not([aria-pressed='true']) {
+  border-color: var(--archon-interactive-border);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(.text-slate-500) {
+  color: var(--archon-muted);
+}
+html:has(.archon-app[data-archon-theme='dark'])
+  :is(.archon-app, .archon-guide)
+  :is(input, select):disabled {
+  background-color: var(--archon-soft);
+}
+html:has(.archon-app[data-archon-theme='dark']) :is(.archon-app, .archon-guide) input::placeholder {
+  color: var(--archon-muted);
+  opacity: 1;
+}
+
+/* Phase C: stable operation owners, presentation-only responsive workspace. */
+.archon-workspace [hidden] {
+  display: none !important;
+}
+.archon-ide-status,
+.archon-selection-handoff {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--archon-soft);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.archon-snapshot-label {
+  color: var(--archon-muted);
+}
+.archon-ide-status > button,
+.archon-selection-handoff > button {
+  margin-inline-start: auto;
+}
+.archon-ide-grid {
+  position: relative;
+  display: grid;
+  gap: 0.5rem;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: 'map' 'rail' 'workbench' 'explorer';
+}
+.archon-ide-grid > * {
+  min-width: 0;
+}
+.archon-ide-map {
+  grid-area: map;
+}
+.archon-ide-explorer {
+  grid-area: explorer;
+}
+.archon-activity-rail {
+  grid-area: rail;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  background: var(--archon-surface);
+}
+.archon-activity-button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0.375rem;
+  border: 1px solid var(--archon-interactive-border);
+  border-radius: 0.375rem;
+  color: var(--archon-muted);
+  background: var(--archon-surface);
+  font-size: 0.625rem;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.archon-activity-rail > button {
+  flex: 1 1 auto;
+}
+.archon-activity-button:hover {
+  background: var(--archon-soft);
+  color: var(--archon-foreground);
+}
+.archon-activity-button[aria-pressed='true'] {
+  color: var(--archon-selected-text);
+  background: var(--archon-selected);
+  border-color: var(--archon-primary);
+}
+.archon-activity-button:focus-visible {
+  outline: 2px solid var(--archon-primary);
+  outline-offset: 2px;
+}
+.archon-ide-workbench {
+  grid-area: workbench;
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  background: var(--archon-surface);
+  overflow-wrap: anywhere;
+}
+.archon-workbench-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--archon-border);
+}
+.archon-workbench-header .archon-activity-button {
+  min-width: 36px;
+  min-height: 36px;
+}
+.archon-workbench-body {
+  min-width: 0;
+  padding: 0.5rem;
+}
+.archon-workbench-body > div > .archon-panel,
+.archon-explorer-panel {
+  border: 0;
+  border-radius: 0;
+  padding: 0.5rem;
+}
+.archon-workbench-empty {
+  padding: 1rem;
+  color: var(--archon-muted);
+  font-size: 0.875rem;
+}
+.archon-secondary-evidence {
+  border-inline-start: 3px solid var(--archon-fact);
+  padding: 0.5rem;
+}
+.archon-ide-explorer {
+  background: var(--archon-surface);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+}
+.archon-section-kicker {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  color: var(--archon-fact);
+  font-size: 0.6875rem;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.archon-explorer-row {
+  padding: 0.375rem 0.5rem;
+  border-inline-start: 2px solid transparent;
+}
+.archon-explorer-row[data-selected='true'] {
+  border-inline-start-color: var(--archon-primary);
+  background: var(--archon-selected);
+}
+.archon-explorer-path {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.25rem;
+  padding-block: 0.25rem;
+  color: var(--archon-muted);
+  font-size: 0.6875rem;
+  overflow-wrap: anywhere;
+}
+.archon-explorer-identity {
+  display: flex;
+  gap: 0.375rem;
+  align-items: flex-start;
+  padding-block: 0.25rem;
+}
+.archon-explorer-identity > svg,
+.archon-explorer-path > svg {
+  flex-shrink: 0;
+  color: var(--archon-muted);
+}
+.archon-explorer-row .archon-control {
+  font-size: 0.75rem;
+}
+.archon-inspector-identity {
+  border-inline-start: 3px solid var(--archon-fact);
+  padding: 0.625rem;
+  background: var(--archon-soft);
+}
+.archon-inspector-fields > div {
+  padding-block-end: 0.375rem;
+  border-bottom: 1px solid var(--archon-border);
+}
+.archon-inspector-fields dt {
+  font-size: 0.75rem;
+  color: var(--archon-muted);
+}
+.archon-inspector-fields dd {
+  overflow-wrap: anywhere;
+}
+.archon-inspector-metrics > div:nth-child(-n + 2) dd {
+  font-size: 1.5rem;
+  color: var(--archon-fact);
+  font-variant-numeric: tabular-nums;
+}
+/* Phase G-A: in-flow responsive regions. Narrow layouts prioritize the focused region
+   without unmounting secondary regions, so graph and investigation state stay available. */
+.archon-ide-grid {
+  grid-template-areas: 'rail' 'map' 'workbench' 'explorer';
+}
+.archon-ide-grid[data-focus='investigation'] {
+  grid-template-areas: 'rail' 'workbench' 'map' 'explorer';
+}
+.archon-ide-grid[data-focus='explorer'] {
+  grid-template-areas: 'rail' 'explorer' 'map' 'workbench';
+}
+.archon-ide-grid[data-workbench='closed'] {
+  grid-template-areas: 'rail' 'map' 'explorer';
+}
+.archon-ide-grid[data-workbench='closed'][data-focus='explorer'] {
+  grid-template-areas: 'rail' 'explorer' 'map';
+}
+@media (max-width: 1279px) {
+  .archon-ide-grid[data-explorer='closed'] {
+    grid-template-areas: 'rail' 'map' 'workbench';
+  }
+  .archon-ide-grid[data-explorer='closed'][data-focus='investigation'] {
+    grid-template-areas: 'rail' 'workbench' 'map';
+  }
+  .archon-ide-grid[data-explorer='closed'][data-workbench='closed'] {
+    grid-template-areas: 'rail' 'map';
+  }
+}
+
+.archon-activity-rail {
+  position: static;
+  z-index: auto;
+}
+.archon-activity-rail > button {
+  flex: 1 1 64px;
+}
+.archon-ide-workbench,
+.archon-ide-explorer,
+.archon-workbench-body {
+  max-height: none;
+  overflow: visible;
+}
+.archon-ide-map .archon-drawable {
+  height: clamp(280px, 44dvh, 560px);
+}
+@media (min-width: 1280px) {
+  .archon-ide-grid[data-workbench='closed'][data-explorer='closed'] {
+    grid-template-columns: minmax(0, 1fr) 54px;
+    grid-template-areas: 'map rail';
+  }
+  .archon-ide-grid[data-workbench='closed'][data-explorer='open'] {
+    grid-template-columns: 200px minmax(0, 1fr) 54px;
+    grid-template-areas: 'explorer map rail';
+  }
+  .archon-ide-grid[data-workbench='compact'] {
+    grid-template-columns: minmax(0, 1fr) 420px 54px;
+    grid-template-areas: 'map workbench rail';
+  }
+  .archon-ide-grid[data-workbench='compact'][data-explorer='open'] {
+    grid-template-columns: 200px minmax(0, 1fr) 420px 54px;
+    grid-template-areas: 'explorer map workbench rail';
+  }
+  .archon-ide-grid[data-workbench='expanded'] {
+    grid-template-columns: minmax(0, 1fr) min(58%, 880px) 54px;
+    grid-template-areas: 'map workbench rail';
+  }
+  .archon-ide-grid[data-workbench='expanded'][data-explorer='open'] {
+    grid-template-columns: 180px minmax(0, 1fr) min(55%, 880px) 54px;
+    grid-template-areas: 'explorer map workbench rail';
+  }
+  .archon-activity-rail {
+    flex-direction: column;
+  }
+  .archon-activity-rail > button {
+    flex: none;
+    width: 100%;
+  }
+  .archon-activity-rail > .archon-focus-navigation {
+    display: none;
+  }
+  .archon-ide-workbench {
+    display: flex;
+    flex-direction: column;
+    max-height: 78dvh;
+  }
+  .archon-workbench-header {
+    flex-shrink: 0;
+  }
+  .archon-workbench-body,
+  .archon-ide-explorer {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .archon-ide-explorer {
+    max-height: 76dvh;
+  }
+  .archon-ide-map .archon-drawable {
+    height: clamp(400px, 56dvh, 740px);
+  }
+}
+
+.archon-workbench-body {
+  container-type: inline-size;
+}
+.archon-evidence-layout {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+@container (min-width: 740px) {
+  .archon-evidence-layout:has(> .archon-secondary-evidence) {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 340px);
+    align-items: start;
+  }
+}
+
+/* Phase D: exact analytical presentation, independent of graph topology. */
+.archon-analysis-target,
+.archon-analysis-distribution,
+.archon-analysis-legend {
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  background: var(--archon-soft);
+  overflow-wrap: anywhere;
+}
+.archon-analysis-target {
+  border-inline-start: 3px solid var(--archon-fact);
+}
+.archon-analysis-muted {
+  color: var(--archon-muted);
+}
+.archon-analysis-value {
+  display: block;
+  font-size: 1.5rem;
+  font-weight: 650;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+.archon-analysis-split {
+  display: block;
+  color: var(--archon-muted);
+  font-size: 0.6875rem;
+  font-weight: 400;
+}
+.archon-analysis-distribution {
+  display: grid;
+  gap: 0.625rem;
+}
+.archon-analysis-hop-rows {
+  display: grid;
+  gap: 0.625rem;
+}
+.archon-analysis-hop-strip,
+.archon-analysis-track {
+  display: flex;
+  position: relative;
+  height: 0.5rem;
+  border-radius: 0.25rem;
+  background: var(--archon-stage);
+  border: 1px solid var(--archon-border);
+}
+.archon-analysis-hop-strip {
+  height: 0.75rem;
+  overflow: hidden;
+}
+.archon-analysis-track > span,
+.archon-analysis-hop-strip > span {
+  display: block;
+  height: 100%;
+  border-radius: 0.125rem;
+}
+.archon-analysis-track > [data-hop='1'],
+.archon-analysis-hop-strip > [data-hop='1'] {
+  background: #b45309;
+}
+.archon-analysis-track > [data-hop='2'],
+.archon-analysis-hop-strip > [data-hop='2'] {
+  background: var(--archon-fact);
+}
+.archon-analysis-track > [data-hop='3'],
+.archon-analysis-hop-strip > [data-hop='3'] {
+  background: #64748b;
+}
+.archon-analysis-row[data-hop='1'] {
+  border-inline-start: 3px solid #b45309;
+}
+.archon-analysis-row[data-hop='2'] {
+  border-inline-start: 3px solid var(--archon-fact);
+}
+.archon-analysis-row[data-hop='3'] {
+  border-inline-start: 3px solid #64748b;
+}
+.archon-hub-track {
+  height: 0.75rem;
+}
+.archon-hub-track > span {
+  background: var(--archon-semantic);
+}
+.archon-hub-track > i {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  border-inline-start: 2px dashed var(--archon-warning-text);
+}
+.archon-graph-node[data-analysis-mark] {
+  position: relative;
+}
+.archon-graph-node[data-analysis-mark]::after {
+  content: '';
+  position: absolute;
+  inset-block: 4px;
+  inset-inline-start: 0;
+  width: 4px;
+  border-radius: 2px;
+  pointer-events: none;
+  background: var(--analysis-mark-color);
+}
+.archon-analysis-legend [data-mark-legend]::before {
+  content: '';
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 2px;
+  margin-inline-end: 0.25rem;
+  background: var(--analysis-mark-color);
+}
+:is([data-analysis-mark='hop-1'], [data-mark-legend='hop-1']) {
+  --analysis-mark-color: #b45309;
+}
+:is([data-analysis-mark='hop-2'], [data-mark-legend='hop-2']) {
+  --analysis-mark-color: var(--archon-fact);
+}
+:is([data-analysis-mark='hop-3'], [data-mark-legend='hop-3']) {
+  --analysis-mark-color: #64748b;
+}
+:is([data-analysis-mark='hub-result'], [data-mark-legend='hub-result']) {
+  --analysis-mark-color: var(--archon-semantic);
+}
+@container (min-width: 320px) {
+  .archon-impact-metrics {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .archon-impact-metrics > div:nth-child(-n + 3) {
+    grid-column: span 2;
+  }
+  .archon-impact-metrics > div:nth-child(n + 4) {
+    grid-column: span 3;
+  }
+}
+@container (min-width: 540px) {
+  .archon-analysis-hop-rows {
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  }
+}
+
+/* Phase E: single mounted report with responsive, evidence-linked presentation. */
+.archon-risk-report {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.archon-risk-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--archon-surface);
+  padding-block: 0.375rem;
+}
+.archon-risk-nav a,
+.archon-risk-reference {
+  color: var(--archon-fact);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.375rem;
+  padding: 0.25rem 0.5rem;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+  overflow-wrap: anywhere;
+}
+.archon-risk-overview-status {
+  align-self: center;
+  color: var(--archon-muted);
+  font-size: 0.75rem;
+}
+.archon-risk-operation-state,
+.archon-risk-target,
+.archon-risk-chart,
+.archon-risk-claim {
+  background: var(--archon-surface);
+  border: 1px solid var(--archon-border);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  min-width: 0;
+}
+.archon-risk-chart,
+.archon-risk-backlinks {
+  display: grid;
+  gap: 0.5rem;
+}
+.archon-risk-backlinks {
+  margin-block: 0.5rem;
+}
+.archon-risk-category-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem;
+}
+.archon-risk-category-control select {
+  border: 1px solid var(--archon-border);
+  border-radius: 0.375rem;
+  background: var(--archon-surface);
+  padding: 0.25rem 0.5rem;
+}
+.archon-risk-bar-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem;
+  font-variant-numeric: tabular-nums;
+}
+.archon-risk-bar-row progress,
+.archon-risk-budget {
+  width: 100%;
+  height: 0.625rem;
+  accent-color: var(--archon-fact);
+}
+.archon-risk-bar-row progress {
+  grid-column: 1 / -1;
+}
+.archon-risk-report :target,
+.archon-risk-evidence-entry[data-selected='true'] {
+  outline: 2px solid var(--archon-fact);
+  outline-offset: -2px;
+}
+.archon-risk-report [tabindex='-1'] {
+  scroll-margin-block: 3.5rem;
+}
+.archon-risk-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+}
+@container (min-width: 680px) {
+  .archon-risk-report {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    align-items: start;
+  }
+  .archon-risk-nav,
+  .archon-risk-overview {
+    grid-column: 1 / -1;
+  }
+  .archon-risk-advisory,
+  .archon-risk-evidence {
+    min-width: 0;
+  }
+}
+
+/* Phase 11.1-F: search presentation, without changes to operation ownership. */
+.archon-search-panel {
+  container-type: inline-size;
+}
+.archon-search-muted {
+  color: var(--archon-muted);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.archon-search-query,
+.archon-search-index,
+.archon-search-operation,
+.archon-search-preview {
+  min-width: 0;
+  border: 1px solid var(--archon-border);
+  border-radius: 0.625rem;
+  background: var(--archon-soft);
+  padding: 0.75rem;
+}
+.archon-search-input {
+  background: var(--archon-surface);
+  color: var(--archon-foreground);
+}
+.archon-search-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.25rem;
+}
+.archon-search-modes legend {
+  margin-bottom: 0.375rem;
+  font-size: 0.75rem;
+  color: var(--archon-muted);
+}
+.archon-search-modes label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  padding: 0.375rem 0.125rem;
+  border: 1px solid var(--archon-border);
+  border-radius: 0.375rem;
+  background: var(--archon-surface);
+  font-size: 0.75rem;
+}
+.archon-search-modes label[data-active='true'] {
+  background: var(--archon-selected);
+  color: var(--archon-selected-text);
+  border-color: var(--archon-primary);
+}
+.archon-search-submit {
+  width: 100%;
+}
+.archon-search-index-heading,
+.archon-search-index-count,
+.archon-search-result-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+.archon-search-index .archon-index-status {
+  background: var(--archon-surface);
+}
+.archon-search-coverage-value {
+  font-size: 1.125rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.archon-search-mode-summary {
+  padding: 0.375rem 0.5rem;
+  background: var(--archon-soft);
+  border-radius: 0.375rem;
+  font-size: 0.75rem;
+}
+.archon-search-investigation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: start;
+}
+.archon-search-result {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.375rem;
+  overflow-wrap: anywhere;
+}
+.archon-search-result-heading {
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+}
+.archon-search-rank {
+  flex: none;
+  border: 1px solid var(--archon-border);
+  border-radius: 0.375rem;
+  background: var(--archon-surface);
+  padding: 0.125rem 0.375rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.archon-search-result[data-preview-selected='true'] {
+  border-color: var(--archon-primary);
+}
+.archon-search-preview h5 {
+  margin-top: 0;
+}
+.archon-search-preview-fields {
+  display: grid;
+  gap: 0.25rem;
+  overflow-wrap: anywhere;
+}
+.archon-search-preview-fields dt {
+  font-size: 0.75rem;
+  color: var(--archon-muted);
+}
+.archon-search-preview-fields dd {
+  margin-bottom: 0.375rem;
+}
+@container (min-width: 620px) {
+  .archon-search-investigation {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+}
+
+/* Phase G-B: focused mobile regions and compact investigation hierarchy. */
+@media (max-width: 1279px) {
+  .archon-ide-grid[data-focus='graph'][data-workbench][data-explorer] {
+    grid-template-areas: 'rail' 'map';
+  }
+  .archon-ide-grid[data-focus='explorer'][data-workbench][data-explorer] {
+    grid-template-areas: 'rail' 'explorer';
+  }
+  .archon-ide-grid[data-focus='investigation'][data-workbench][data-explorer] {
+    grid-template-areas: 'rail' 'workbench';
+  }
+  .archon-ide-grid:not([data-focus='explorer']) > .archon-ide-explorer,
+  .archon-ide-grid:not([data-focus='investigation']) > .archon-ide-workbench {
+    display: none;
+  }
+  /* Preserve the mounted graph's drawable size while excluding the inactive region
+     from layout, pointer interaction and the accessibility tree. */
+  .archon-ide-grid:not([data-focus='graph']) > .archon-ide-map {
+    position: absolute;
+    inset: 0 0 auto;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .archon-ide-grid:not([data-focus='graph']) > .archon-ide-map * {
+    visibility: hidden !important;
+  }
+  .archon-activity-rail > button {
+    flex: 1 1 42px;
+    min-width: 40px;
+    padding: 0.25rem;
+  }
+  .archon-repository-toolbar h2 {
+    font-size: 0.875rem;
+  }
+  .archon-ide-status {
+    gap: 0.25rem;
+    padding-block: 0.25rem;
+  }
+  .archon-ide-navigation,
+  .archon-projection {
+    font-size: 0.75rem;
+  }
+}
+.archon-workbench-body .archon-search-panel {
+  padding: 0.25rem;
+}
+.archon-search-query,
+.archon-search-index,
+.archon-search-operation,
+.archon-search-preview {
+  padding: 0.5rem;
+  border-radius: 0.375rem;
+}
+.archon-search-persistent {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--archon-surface);
+  border-color: var(--archon-interactive-border);
+}
+.archon-search-result {
+  gap: 0.2rem;
+  padding: 0.5rem;
+  font-size: 0.8125rem;
+  border-radius: 0.25rem;
+  scroll-margin-block-start: 17rem;
+}
+.archon-search-result-heading {
+  gap: 0.375rem;
+}
+.archon-search-result-heading > p {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.archon-search-qualified,
+.archon-search-source {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.archon-search-retrieval-ranks {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--archon-muted);
+}
+.archon-search-row-actions {
+  gap: 0.25rem;
+}
+.archon-search-preview-fields {
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: baseline;
+}
+.archon-search-preview-fields dd {
+  margin-bottom: 0.125rem;
+  min-width: 0;
+}
+.archon-search-preview {
+  scroll-margin-block-start: 17rem;
+}
+.archon-analysis-target,
+.archon-risk-target,
+.archon-risk-chart,
+.archon-risk-claim,
+.archon-risk-operation-state {
+  padding: 0.5rem;
+}
+.archon-analysis-panel .archon-result,
+.archon-risk-report .archon-result {
+  border-radius: 0.375rem;
+}
+.archon-risk-report {
+  gap: 0.5rem;
+}
+.archon-risk-report .archon-metrics > div,
+.archon-analysis-panel .archon-metrics > div,
+.archon-inspector-metrics > div {
+  padding: 0.375rem;
+}
+.archon-inspector-fields {
+  gap: 0.25rem;
+}
+.archon-inspector-fields > div {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: 0.375rem;
+  align-items: baseline;
+}
+.archon-inspector-fields dd {
+  min-width: 0;
+}
+
+@media (min-width: 1280px) {
+  .archon-workbench-body:has(.archon-evidence-layout:not([hidden]) .archon-search-persistent) {
+    scroll-padding-block-start: 16rem;
+  }
+}
+
+/* Compact ranked results preserve complete metadata in the mounted detail region. */
+.archon-search-ranked-list {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.archon-search-result {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 0.375rem;
+  row-gap: 0.1rem;
+  padding: 0.25rem 0.375rem;
+}
+.archon-search-result-heading {
+  min-width: 0;
+  grid-column: 1;
+  grid-row: 1;
+}
+.archon-search-row-actions {
+  grid-column: 2;
+  grid-row: 1;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.archon-search-row-actions .archon-control {
+  min-height: 26px;
+  padding: 0.125rem 0.3rem;
+  font-size: 0.75rem;
+  line-height: 1.15;
+}
+.archon-search-qualified,
+.archon-search-membership {
+  /* Retain the full value for assistive technology and the metadata preview. */
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+.archon-search-source,
+.archon-search-retrieval-ranks {
+  grid-column: 1 / -1;
+  line-height: 1.2;
+}
+.archon-search-result-heading > p {
+  line-height: 1.2;
+}
+.archon-search-rank {
+  padding: 0.0625rem 0.25rem;
+}
+.archon-search-detail-actions .archon-control {
+  min-height: 32px;
+}
+.archon-risk-nav a[aria-current='location'] {
+  background: var(--archon-selected);
+  color: var(--archon-selected-text);
+  border-color: var(--archon-interactive-border);
+}
+.archon-risk-nav a,
+.archon-risk-reference,
+.archon-risk-evidence-entry a {
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+}
+.archon-graph-keyboard-nav > button,
+.archon-graph-keyboard-exit {
+  color: var(--archon-foreground);
+  border-color: var(--archon-interactive-border);
+}
+/* Resolve control state changes immediately rather than interpolate between themes. */
+.archon-control {
+  transition: none;
+}
+@media (max-width: 1279px) {
+  .archon-search-investigation[data-preview-open='true'] > .archon-search-ranked-list,
+  .archon-search-investigation[data-preview-open='false'] > .archon-search-preview {
+    display: none;
+  }
+  .archon-search-preview [tabindex='-1'] {
+    scroll-margin-block-start: 17rem;
+  }
+  .archon-risk-report[data-active-section='overview']
+    > :is(.archon-risk-advisory, .archon-risk-evidence),
+  .archon-risk-report[data-active-section='advisory']
+    > :is(.archon-risk-overview, .archon-risk-evidence),
+  .archon-risk-report[data-active-section='evidence']
+    > :is(.archon-risk-overview, .archon-risk-advisory) {
+    display: none;
+  }
+}
+@media (min-width: 1280px) {
+  .archon-ide-workbench {
+    max-height: 84dvh;
+  }
+  .archon-ide-explorer {
+    max-height: 82dvh;
+  }
+  .archon-workbench-header {
+    padding-block: 0.25rem;
   }
 }

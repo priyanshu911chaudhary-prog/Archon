@@ -1,9 +1,23 @@
 'use client';
 
+import {
+  Braces,
+  FileCode,
+  Folder,
+  GitFork,
+  ListTree,
+  Maximize2,
+  Minimize2,
+  Network,
+  PanelRightClose,
+  Search,
+  Sparkles,
+} from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GRAPH_ZOOM_LEVELS, type RepositoryGraphViewResponse } from '@archon/shared/browser';
 import {
   useCallback,
+  useEffect,
   useMemo,
   useReducer,
   useRef,
@@ -34,9 +48,18 @@ import { RiskReportPanel } from '@/components/repositories/risk-report-panel';
 import { ChangeImpact } from '@/components/repositories/change-impact';
 import { SearchPanel } from '@/components/repositories/search-panel';
 import type { LifecycleRejection } from '@/components/repositories/source-evidence';
-import type { GraphCanvasSelection } from '@/lib/graph/graph-canvas';
+import type { AnalysisOverlay, GraphCanvasSelection } from '@/lib/graph/graph-canvas';
 
 const PREVIEW_LIMIT = 100;
+type Activity = 'inspect' | 'impact' | 'hubs' | 'risk' | 'search';
+const activities = [
+  { id: 'inspect', label: 'Inspect', icon: FileCode },
+  { id: 'impact', label: 'Impact', icon: GitFork },
+  { id: 'hubs', label: 'Hubs', icon: Network },
+  { id: 'risk', label: 'AI Risk', icon: Sparkles },
+  { id: 'search', label: 'Search and Index', icon: Search },
+] as const;
+
 const buttonClass =
   'archon-control rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900';
 
@@ -45,11 +68,13 @@ function ConfirmedGraphCanvas({
   nodeIds,
   onDrill,
   selection,
+  analysisOverlay,
 }: {
   readonly graph: RepositoryGraphViewResponse;
   readonly nodeIds: ReadonlySet<string>;
   readonly onDrill: (nodeId: string) => void;
   readonly selection: GraphCanvasSelection;
+  readonly analysisOverlay: AnalysisOverlay | null;
 }): ReactElement {
   const [direction, setDirection] = useState<LayoutDirection>('LR');
   const model = useMemo(() => buildArchitectureGraph(graph, direction), [graph, direction]);
@@ -79,7 +104,12 @@ function ConfirmedGraphCanvas({
           Top to bottom
         </button>
       </fieldset>
-      <GraphCanvas model={model} navigation={navigation} selection={selection} />
+      <GraphCanvas
+        model={model}
+        navigation={navigation}
+        selection={selection}
+        analysisOverlay={analysisOverlay}
+      />
     </>
   );
 }
@@ -115,7 +145,13 @@ function GraphNodePreview({
   const first = currentPage * PREVIEW_LIMIT;
   const visible = matches.slice(first, first + PREVIEW_LIMIT);
   return (
-    <section aria-label="Graph node preview" className="archon-panel min-w-0 space-y-2">
+    <section
+      aria-label="Graph node preview"
+      className="archon-panel archon-explorer-panel min-w-0 space-y-2"
+    >
+      <div className="archon-section-kicker">
+        <ListTree aria-hidden="true" size={14} /> Structural explorer
+      </div>
       <h3 className="font-semibold">Graph node preview</h3>
       <label className="block space-y-1 text-sm font-medium">
         <span>Search graph nodes</span>
@@ -145,39 +181,62 @@ function GraphNodePreview({
         <p>No graph nodes match your search.</p>
       ) : (
         <ul className="archon-node-list divide-y divide-slate-200 rounded-md border border-slate-200">
-          {visible.map((node) => (
+          {visible.map((node, index) => (
             <li
               key={node.id}
-              className="archon-node-row flex flex-wrap items-center justify-between gap-1.5 p-2"
+              className="archon-node-row archon-explorer-row min-w-0"
+              data-selected={selectedNodeId === node.id}
             >
-              <span className="min-w-0 basis-full break-all font-medium">
-                {node.name}{' '}
-                <span className="text-sm text-slate-600">
-                  ({node.nodeType}) · {node.filePath}
+              {(index === 0 ||
+                visible[index - 1]?.filePath.split('/').slice(0, -1).join('/') !==
+                  node.filePath.split('/').slice(0, -1).join('/')) && (
+                <p
+                  className="archon-explorer-path font-mono"
+                  title="Path grouping, not additional graph nodes"
+                >
+                  <Folder size={13} aria-hidden="true" />{' '}
+                  {node.filePath.split('/').slice(0, -1).join('/') || 'Repository root'}
+                </p>
+              )}
+              <div className="archon-explorer-identity">
+                {node.nodeType === 'folder' ? (
+                  <Folder size={15} aria-hidden="true" />
+                ) : node.nodeType === 'file' ? (
+                  <FileCode size={15} aria-hidden="true" />
+                ) : (
+                  <Braces size={15} aria-hidden="true" />
+                )}
+                <span className="min-w-0 break-all font-medium">
+                  {node.name}{' '}
+                  <span className="block text-xs text-slate-600">
+                    ({node.nodeType}) · {node.filePath}
+                  </span>
                 </span>
-              </span>
-              <button
-                type="button"
-                className={buttonClass}
-                aria-label={`Select ${node.qualifiedName} from preview`}
-                aria-pressed={selectedNodeId === node.id}
-                onClick={() => {
-                  onSelect(node.id);
-                }}
-              >
-                Select
-              </button>
-              {nodeIds.has(node.id) && (
+              </div>
+              <div className="flex flex-wrap gap-1">
                 <button
                   type="button"
-                  className={`${buttonClass} max-w-full break-all`}
+                  className={buttonClass}
+                  aria-label={`Select ${node.qualifiedName} from preview`}
+                  aria-pressed={selectedNodeId === node.id}
                   onClick={() => {
-                    onDrill(node.id);
+                    onSelect(node.id);
                   }}
                 >
-                  Explore {node.filePath}
+                  Select
                 </button>
-              )}
+                {nodeIds.has(node.id) && (
+                  <button
+                    type="button"
+                    className={`${buttonClass} max-w-full break-all`}
+                    onClick={() => {
+                      onDrill(node.id);
+                    }}
+                  >
+                    Explore {node.filePath}
+                  </button>
+                )}
+              </div>
             </li>
           ))}
         </ul>
@@ -227,6 +286,66 @@ function GraphSummary({
   readonly onUnavailable: LifecycleRejection;
 }): ReactElement {
   const searchRef = useRef<HTMLInputElement>(null);
+  const browseRef = useRef<HTMLButtonElement>(null);
+  const activityRailRef = useRef<HTMLElement>(null);
+  const mapRef = useRef<HTMLDivElement>(null);
+  const workbenchHeadingRef = useRef<HTMLHeadingElement>(null);
+  const focusWorkbenchRef = useRef(false);
+  const focusExplorerRef = useRef(false);
+  const focusMapRef = useRef(false);
+  const hasNodes = !graph.repository.emptyJsTs && graph.nodes.length > 0;
+  const [explorerOpen, setExplorerOpen] = useState(true);
+  const [activity, setActivity] = useState<Activity>(hasNodes ? 'inspect' : 'search');
+  const [workbenchOpen, setWorkbenchOpen] = useState(!hasNodes);
+  const [expanded, setExpanded] = useState(false);
+  const [workspaceFocus, setWorkspaceFocus] = useState<'graph' | 'explorer' | 'investigation'>(
+    hasNodes ? 'graph' : 'investigation',
+  );
+  const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
+  useEffect(() => {
+    if (explorerOpen && workspaceFocus === 'explorer' && focusExplorerRef.current) {
+      focusExplorerRef.current = false;
+      searchRef.current?.focus();
+    }
+  }, [explorerOpen, workspaceFocus]);
+  function browseNodes(): void {
+    setWorkspaceFocus('explorer');
+    if (explorerOpen && workspaceFocus === 'explorer') searchRef.current?.focus();
+    else {
+      focusExplorerRef.current = true;
+      setExplorerOpen(true);
+    }
+  }
+  useEffect(() => {
+    if (workbenchOpen && workspaceFocus === 'investigation' && focusWorkbenchRef.current) {
+      focusWorkbenchRef.current = false;
+      workbenchHeadingRef.current?.focus();
+    }
+  }, [activity, workbenchOpen, workspaceFocus]);
+  useEffect(() => {
+    if (workspaceFocus === 'graph' && focusMapRef.current) {
+      focusMapRef.current = false;
+      mapRef.current?.focus({ preventScroll: true });
+    }
+  }, [workspaceFocus]);
+  function showActivity(next: Activity): void {
+    setWorkspaceFocus('investigation');
+    setActivity(next);
+    setWorkbenchOpen(true);
+  }
+  function findCode(): void {
+    if (workbenchOpen && activity === 'search' && workspaceFocus === 'investigation')
+      workbenchHeadingRef.current?.focus();
+    else focusWorkbenchRef.current = true;
+    showActivity('search');
+  }
+  function hideWorkbench(): void {
+    setWorkspaceFocus('graph');
+    setWorkbenchOpen(false);
+    activityRailRef.current
+      ?.querySelector<HTMLButtonElement>(`[data-activity="${activity}"]`)
+      ?.focus();
+  }
   const [requestedNodeId, setRequestedNodeId] = useState<string | null>(null);
   const [offViewSearchId, setOffViewSearchId] = useState<string | null>(null);
   const visibleIds = useMemo(() => new Set(graph.nodes.map((node) => node.id)), [graph]);
@@ -238,9 +357,29 @@ function GraphSummary({
       if (!isCurrent() || (nodeId !== null && !visibleIds.has(nodeId))) return;
       setOffViewSearchId(null);
       setRequestedNodeId(nodeId);
+      if (nodeId !== null) {
+        if (
+          window.innerWidth < 1280 &&
+          (mapRef.current?.contains(document.activeElement) === true ||
+            document.getElementById('repository-search-panel')?.contains(document.activeElement) ===
+              true)
+        ) {
+          focusWorkbenchRef.current = true;
+        }
+        setWorkspaceFocus('investigation');
+        setActivity('inspect');
+        setWorkbenchOpen(true);
+      }
     },
     [isCurrent, visibleIds],
   );
+  function selectFromExplorer(nodeId: string): void {
+    if (!isCurrent() || !visibleIds.has(nodeId)) return;
+    if (workbenchOpen && activity === 'inspect' && workspaceFocus === 'investigation')
+      workbenchHeadingRef.current?.focus();
+    else focusWorkbenchRef.current = true;
+    select(nodeId);
+  }
   const selection = useMemo(() => ({ selectedNodeId, onSelect: select }), [selectedNodeId, select]);
   const nodeIds = useMemo(() => deriveDrillableNodeIds(state, graph), [graph, state]);
   return (
@@ -251,25 +390,106 @@ function GraphSummary({
         </h2>
         <div className="archon-quick-actions flex flex-wrap items-center gap-1">
           <GraphGuide />
-          <a className={buttonClass} href="#repository-search-panel">
+          <button type="button" className={buttonClass} onClick={findCode}>
             Find code
-          </a>
+          </button>
           {!graph.repository.emptyJsTs && graph.nodes.length > 0 && (
             <button
               type="button"
               className={buttonClass}
+              ref={browseRef}
               aria-label="Browse nodes without using the canvas"
-              onClick={() => {
-                searchRef.current?.focus();
-              }}
+              onClick={browseNodes}
             >
               Browse nodes
             </button>
           )}
         </div>
       </div>
-      <div className="archon-workspace-columns">
-        <div className="archon-map-column min-w-0 space-y-2" id="repository-map" tabIndex={-1}>
+      <div className="archon-ide-status" aria-label="Confirmed graph overview">
+        <span>{graph.counts.returnedNodes} visible nodes</span>
+        <span>{graph.counts.returnedEdges} aggregated edges</span>
+        <span className="archon-snapshot-label">Confirmed snapshot · {graph.view.level} view</span>
+        {hasNodes && (
+          <button
+            type="button"
+            className={buttonClass}
+            aria-expanded={explorerOpen}
+            aria-controls="repository-node-browser"
+            onClick={() => {
+              if (explorerOpen) browseRef.current?.focus();
+              setWorkspaceFocus(explorerOpen ? 'graph' : 'explorer');
+              setExplorerOpen(!explorerOpen);
+            }}
+          >
+            {explorerOpen ? 'Hide explorer' : 'Show explorer'}
+          </button>
+        )}
+      </div>
+      <div
+        className="archon-ide-grid"
+        data-explorer={hasNodes && explorerOpen ? 'open' : 'closed'}
+        data-workbench={workbenchOpen ? (expanded ? 'expanded' : 'compact') : 'closed'}
+        data-focus={workspaceFocus}
+      >
+        <nav
+          aria-label="Investigation activities"
+          ref={activityRailRef}
+          className="archon-activity-rail"
+        >
+          <button
+            type="button"
+            className="archon-activity-button archon-focus-navigation"
+            aria-label="Focus architecture map"
+            aria-controls="repository-map"
+            aria-pressed={workspaceFocus === 'graph'}
+            onClick={() => {
+              if (workspaceFocus === 'graph') mapRef.current?.focus({ preventScroll: true });
+              else focusMapRef.current = true;
+              setWorkspaceFocus('graph');
+            }}
+          >
+            <Network size={19} aria-hidden="true" />
+            <span>Graph</span>
+          </button>
+          {hasNodes && (
+            <button
+              type="button"
+              className="archon-activity-button archon-focus-navigation"
+              aria-label="Focus structural explorer"
+              aria-controls="repository-node-browser"
+              aria-pressed={workspaceFocus === 'explorer'}
+              onClick={browseNodes}
+            >
+              <ListTree size={19} aria-hidden="true" />
+              <span>Explorer</span>
+            </button>
+          )}
+          {activities.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              data-activity={id}
+              className="archon-activity-button"
+              aria-label={`Open ${label} activity`}
+              title={label}
+              aria-pressed={workbenchOpen && activity === id}
+              aria-controls="repository-workbench"
+              onClick={() => {
+                showActivity(id);
+              }}
+            >
+              <Icon size={19} aria-hidden="true" />
+              <span>{id === 'search' ? 'Search' : label}</span>
+            </button>
+          ))}
+        </nav>
+        <div
+          className="archon-ide-map min-w-0 space-y-2"
+          id="repository-map"
+          ref={mapRef}
+          tabIndex={-1}
+        >
           {graph.repository.emptyJsTs ? (
             <p>No supported JavaScript or TypeScript files were found in this verified snapshot.</p>
           ) : graph.nodes.length === 0 ? (
@@ -277,40 +497,31 @@ function GraphSummary({
               No nodes in this graph view. This does not establish that the repository is empty.
             </p>
           ) : (
-            <>
-              <ConfirmedGraphCanvas
-                graph={graph}
-                nodeIds={nodeIds}
-                onDrill={onDrill}
-                selection={selection}
-              />
-            </>
+            <ConfirmedGraphCanvas
+              graph={graph}
+              nodeIds={nodeIds}
+              onDrill={onDrill}
+              selection={selection}
+              analysisOverlay={analysisOverlay}
+            />
           )}
-          <nav aria-label="Investigation shortcuts" className="flex flex-wrap gap-1.5 text-xs">
-            <a className={buttonClass} href="#repository-search-panel">
-              Repository search
-            </a>
-            {!graph.repository.emptyJsTs && graph.nodes.length > 0 && (
-              <>
-                <a className={buttonClass} href="#repository-node-browser">
-                  Browse graph nodes
-                </a>
-                {selectedNodeId !== null && (
-                  <a className={buttonClass} href="#repository-inspector">
-                    Inspect selection
-                  </a>
-                )}
-                <a className={buttonClass} href="#repository-impact">
-                  Impact and hubs
-                </a>
-                {selectedTarget !== undefined && (
-                  <a className={buttonClass} href="#repository-risk">
-                    AI advisory
-                  </a>
-                )}
-              </>
+          <div className="archon-selection-handoff">
+            <span className="text-xs font-semibold">Primary selection</span>
+            <span className="min-w-0 break-all font-mono">
+              {selectedTarget?.qualifiedName ?? 'No node selected'}
+            </span>
+            {selectedNodeId !== null && (
+              <button
+                type="button"
+                className={buttonClass}
+                onClick={() => {
+                  select(null);
+                }}
+              >
+                Clear primary selection
+              </button>
             )}
-          </nav>
+          </div>
           <section
             aria-label="Analyzed snapshot details"
             className="archon-panel space-y-2 text-xs"
@@ -348,98 +559,172 @@ function GraphSummary({
           </section>
         </div>
         <aside
+          id="repository-workbench"
           aria-label="Repository investigation"
-          className="archon-investigation min-w-0 space-y-2"
+          className="archon-ide-workbench min-w-0"
+          hidden={!workbenchOpen}
         >
-          <a className={`${buttonClass} archon-back-to-map inline-flex`} href="#repository-map">
-            Back to architecture map
-          </a>
-          <div id="repository-search-panel" tabIndex={-1}>
-            <SearchPanel
-              graph={graph}
-              isCurrent={isCurrent}
-              onUnavailable={onUnavailable}
-              onInspect={(id) => {
-                if (!isCurrent()) return;
-                if (visibleIds.has(id)) select(id);
-                else {
-                  setRequestedNodeId(null);
-                  setOffViewSearchId(id);
-                }
-              }}
-              onClearInspection={() => {
-                setOffViewSearchId(null);
-              }}
-            />
-          </div>
-          {offViewSearchId !== null && (
-            <section aria-label="Off-view search inspection" className="space-y-2">
-              <p>This result is outside the current graph projection.</p>
+          <header className="archon-workbench-header">
+            <h2 ref={workbenchHeadingRef} tabIndex={-1} className="font-semibold">
+              {activities.find((item) => item.id === activity)?.label}
+            </h2>
+            <div className="flex gap-1">
               <button
                 type="button"
-                className={buttonClass}
+                className="archon-activity-button"
+                aria-label={expanded ? 'Compact workbench' : 'Expand workbench'}
+                title={expanded ? 'Compact workbench' : 'Expand workbench'}
                 onClick={() => {
-                  setOffViewSearchId(null);
+                  setExpanded(!expanded);
                 }}
               >
-                Close search inspection
+                {expanded ? (
+                  <Minimize2 size={18} aria-hidden="true" />
+                ) : (
+                  <Maximize2 size={18} aria-hidden="true" />
+                )}
               </button>
-              <NodeInspector
-                repoId={graph.repository.repoId}
-                nodeId={offViewSearchId}
-                hubThreshold={graph.view.hubThreshold}
-                onUnavailable={onUnavailable}
-              />
-            </section>
-          )}
-          {!graph.repository.emptyJsTs && graph.nodes.length > 0 && (
-            <>
-              <div id="repository-node-browser" tabIndex={-1}>
-                <GraphNodePreview
+              <button
+                type="button"
+                className="archon-activity-button"
+                aria-label="Hide workbench"
+                title="Hide workbench"
+                onClick={hideWorkbench}
+              >
+                <PanelRightClose size={18} aria-hidden="true" />
+              </button>
+            </div>
+          </header>
+          <div className="archon-workbench-body">
+            <a
+              className={`${buttonClass} archon-back-to-map inline-flex mb-2`}
+              href="#repository-map"
+              onClick={() => {
+                if (workspaceFocus !== 'graph') focusMapRef.current = true;
+                setWorkspaceFocus('graph');
+                setExpanded(false);
+              }}
+            >
+              Back to architecture map
+            </a>
+            <div hidden={activity !== 'search'} className="archon-evidence-layout">
+              <div id="repository-search-panel" tabIndex={-1}>
+                <SearchPanel
                   graph={graph}
-                  nodeIds={nodeIds}
-                  selectedNodeId={selectedNodeId}
-                  onSelect={select}
-                  onDrill={onDrill}
-                  searchRef={searchRef}
+                  isCurrent={isCurrent}
+                  onUnavailable={onUnavailable}
+                  onInspect={(id) => {
+                    if (!isCurrent()) return;
+                    if (visibleIds.has(id)) select(id);
+                    else {
+                      setRequestedNodeId(null);
+                      setOffViewSearchId(id);
+                      showActivity('search');
+                    }
+                  }}
+                  onClearInspection={() => {
+                    setOffViewSearchId(null);
+                  }}
                 />
               </div>
-              {selectedNodeId !== null && (
-                <div id="repository-inspector" tabIndex={-1}>
+              {offViewSearchId !== null && (
+                <section
+                  aria-label="Off-view search inspection"
+                  className="archon-secondary-evidence space-y-2"
+                >
+                  <p>This result is outside the current graph projection.</p>
+                  <button
+                    type="button"
+                    className={buttonClass}
+                    onClick={() => {
+                      setOffViewSearchId(null);
+                    }}
+                  >
+                    Close search inspection
+                  </button>
                   <NodeInspector
                     repoId={graph.repository.repoId}
-                    nodeId={selectedNodeId}
+                    nodeId={offViewSearchId}
                     hubThreshold={graph.view.hubThreshold}
                     onUnavailable={onUnavailable}
                   />
-                </div>
+                </section>
               )}
-              <div id="repository-impact" tabIndex={-1}>
+            </div>
+            <div id="repository-inspector" tabIndex={-1} hidden={activity !== 'inspect'}>
+              {selectedNodeId === null ? (
+                <p className="archon-workbench-empty">
+                  Select a node in the graph or structural explorer to inspect persisted metadata
+                  and evidence.
+                </p>
+              ) : (
+                <NodeInspector
+                  repoId={graph.repository.repoId}
+                  nodeId={selectedNodeId}
+                  hubThreshold={graph.view.hubThreshold}
+                  onUnavailable={onUnavailable}
+                />
+              )}
+            </div>
+            <div
+              id="repository-impact"
+              tabIndex={-1}
+              hidden={activity !== 'impact' && activity !== 'hubs'}
+            >
+              {hasNodes ? (
                 <ChangeImpact
                   key={`impact:${selectedNodeId ?? 'no-selection'}`}
                   repoId={graph.repository.repoId}
                   nodeId={selectedNodeId}
                   hubThreshold={graph.view.hubThreshold}
                   visibleIds={visibleIds}
+                  onAnalysisChange={setAnalysisOverlay}
+                  isCurrent={isCurrent}
+                  onUnavailable={onUnavailable}
+                  presentation={activity === 'hubs' ? 'hubs' : 'impact'}
+                />
+              ) : (
+                <p className="archon-workbench-empty">
+                  No nodes in the confirmed projection. Choose another graph view to investigate
+                  structural relationships.
+                </p>
+              )}
+            </div>
+            <div id="repository-risk" tabIndex={-1} hidden={activity !== 'risk'}>
+              {selectedTarget === undefined ? (
+                <p className="archon-workbench-empty">
+                  Select a primary graph node before requesting AI advisory analysis.
+                </p>
+              ) : (
+                <RiskReportPanel
+                  key={`risk:${selectedTarget.id}`}
+                  repository={graph.repository}
+                  target={selectedTarget}
+                  hubThreshold={graph.view.hubThreshold}
                   isCurrent={isCurrent}
                   onUnavailable={onUnavailable}
                 />
-              </div>
-              {selectedTarget !== undefined && (
-                <div id="repository-risk" tabIndex={-1}>
-                  <RiskReportPanel
-                    key={`risk:${selectedTarget.id}`}
-                    repository={graph.repository}
-                    target={selectedTarget}
-                    hubThreshold={graph.view.hubThreshold}
-                    isCurrent={isCurrent}
-                    onUnavailable={onUnavailable}
-                  />
-                </div>
               )}
-            </>
-          )}
+            </div>
+          </div>
         </aside>
+        {hasNodes && (
+          <div
+            className="archon-ide-explorer"
+            id="repository-node-browser"
+            tabIndex={-1}
+            hidden={!explorerOpen}
+          >
+            <GraphNodePreview
+              graph={graph}
+              nodeIds={nodeIds}
+              selectedNodeId={selectedNodeId}
+              onSelect={selectFromExplorer}
+              onDrill={onDrill}
+              searchRef={searchRef}
+            />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -556,7 +841,7 @@ function NavigationWorkspace({ repoId }: { readonly repoId: string }): ReactElem
     <div className="space-y-2">
       <nav
         aria-label="Graph navigation history"
-        className="archon-history flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-200 bg-white px-2 py-1"
+        className="archon-history archon-ide-navigation flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-200 bg-white px-2 py-1"
       >
         <h2
           ref={navigationHeadingRef}

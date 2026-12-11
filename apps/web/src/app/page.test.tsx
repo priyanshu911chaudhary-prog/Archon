@@ -88,7 +88,7 @@ describe('apps/web foundation page', () => {
     expect(main).toHaveFocus();
 
     const headings = screen.getAllByRole('heading');
-    expect(headings.map((h) => h.tagName)).toEqual(['H1', 'H2', 'H2', 'H2']);
+    expect(headings.map((h) => h.tagName)).toEqual(['H1', 'H2', 'H2', 'H2', 'H2', 'H2']);
   });
 
   it('renders verified browser-safe shared contract values without contacting the backend', () => {
@@ -119,6 +119,21 @@ describe('apps/web foundation page', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('explains the workflow and eligibility without adding a second submission or live graph', () => {
+    const { container } = renderHomeWithShell();
+    const workflow = screen.getByRole('region', { name: 'How Archon works' });
+    expect(within(workflow).getAllByRole('listitem')).toHaveLength(4);
+    expect(
+      screen.getByRole('region', { name: 'Explore the architecture, not just the files' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Illustration only, not analyzed repository data/)).toBeInTheDocument();
+    expect(screen.getByText(/Supported source extensions/)).toHaveTextContent(
+      '.ts, .tsx, .js, .jsx, .mjs, .cjs',
+    );
+    expect(screen.getAllByRole('form', { name: 'Analyze a repository' })).toHaveLength(1);
+    expect(container.querySelector('canvas')).toBeNull();
   });
 
   it('avoids fake interactive submission forms, graph canvases, or unsupported functionality claims', () => {
@@ -164,7 +179,7 @@ describe('apps/web App Router placeholder routes and boundaries', () => {
       expect(within(screen.getByRole('main')).queryByRole('button')).not.toBeInTheDocument();
       expect(
         within(screen.getByRole('banner')).getByRole('button', { name: 'Dark appearance' }),
-      ).toHaveAttribute('aria-pressed', 'false');
+      ).toHaveAttribute('aria-pressed', 'true');
       expect(fetchSpy).not.toHaveBeenCalled();
       view.unmount();
     } finally {
