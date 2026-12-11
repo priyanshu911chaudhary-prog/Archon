@@ -543,6 +543,7 @@ describe('confirmed workspace selection lifecycle', () => {
     await screen.findByRole('button', { name: 'Select file:src/a.ts on graph' });
     selectFirst();
     await screen.findByRole('heading', { name: 'a.ts' });
+    fireEvent.click(screen.getByRole('button', { name: 'Open AI Risk activity' }));
     const report = screen.getByRole('region', { name: 'AI risk report' });
     fireEvent.change(within(report).getByRole('combobox', { name: 'Report depth' }), {
       target: { value: '3' },
@@ -561,6 +562,7 @@ describe('confirmed workspace selection lifecycle', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Select file:src/b.ts from preview' }));
     await screen.findByRole('heading', { name: 'b.ts' });
     expect(signal?.aborted).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open AI Risk activity' }));
     const replacement = screen.getByRole('region', { name: 'AI risk report' });
     expect(replacement).not.toBe(report);
     expect(within(replacement).getByRole('combobox', { name: 'Report depth' })).toHaveValue('2');
@@ -576,6 +578,247 @@ describe('confirmed workspace selection lifecycle', () => {
     expect(screen.queryByRole('region', { name: 'AI risk report' })).toBeNull();
     expect(errors).not.toHaveBeenCalled();
   });
+  it('keeps graph and search owners mounted when changing workspace focus', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(graph()));
+    const layoutSpy = vi.spyOn(graphLayout, 'buildArchitectureGraph');
+    mount();
+    const canvas = await screen.findByRole('region', { name: 'Interactive dependency graph' });
+    const grid = canvas.closest('.archon-ide-grid');
+    const calls = layoutSpy.mock.calls.length;
+    expect(grid).toHaveAttribute('data-focus', 'graph');
+    fireEvent.click(screen.getByRole('button', { name: 'Open Search and Index activity' }));
+    const panel = screen.getByRole('region', { name: 'Repository code search' });
+    expect(grid).toHaveAttribute('data-focus', 'investigation');
+    fireEvent.click(screen.getByRole('button', { name: 'Expand workbench' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Focus architecture map' }));
+    expect(grid).toHaveAttribute('data-focus', 'graph');
+    expect(grid).toHaveAttribute('data-workbench', 'expanded');
+    expect(screen.getByRole('region', { name: 'Interactive dependency graph' })).toBe(canvas);
+    expect(screen.getByRole('region', { name: 'Repository code search' })).toBe(panel);
+    fireEvent.click(screen.getByRole('button', { name: 'Focus structural explorer' }));
+    expect(grid).toHaveAttribute('data-focus', 'explorer');
+    expect(screen.getByRole('searchbox', { name: 'Search graph nodes' })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide workbench' }));
+    expect(panel).toBeInTheDocument();
+    expect(panel).not.toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Search and Index activity' }));
+    expect(screen.getByRole('region', { name: 'Repository code search' })).toBe(panel);
+    expect(layoutSpy).toHaveBeenCalledTimes(calls);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the local explorer filter when collapsed and restores keyboard access without graph reads', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(graph()));
+    const layoutSpy = vi.spyOn(graphLayout, 'buildArchitectureGraph');
+    mount();
+    const preview = await screen.findByRole('region', { name: 'Graph node preview' });
+    const search = within(preview).getByRole('searchbox', { name: 'Search graph nodes' });
+    const canvas = screen.getByRole('region', { name: 'Interactive dependency graph' });
+    const layoutCalls = layoutSpy.mock.calls.length;
+    fireEvent.change(search, { target: { value: 'a.ts' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Hide explorer' }));
+    expect(preview).toBeInTheDocument();
+    expect(preview).not.toBeVisible();
+    const browse = screen.getByRole('button', { name: 'Browse nodes without using the canvas' });
+    expect(browse).toHaveFocus();
+    fireEvent.click(browse);
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue('a.ts');
+    expect(preview).toBeVisible();
+    expect(screen.getByRole('region', { name: 'Interactive dependency graph' })).toBe(canvas);
+    expect(layoutSpy).toHaveBeenCalledTimes(layoutCalls);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a pending risk request mounted across activities, expansion and workbench hiding', async () => {
+    const pending = deferredResponse();
+    const confirmed = twoNodeGraph();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        response({
+          ...confirmed,
+          repository: { ...confirmed.repository, commitSha: 'a'.repeat(40) },
+        }),
+      )
+      .mockResolvedValueOnce(response(selectionDetail()))
+      .mockReturnValueOnce(pending.promise);
+    mount();
+    await screen.findByRole('button', { name: 'Select file:src/a.ts on graph' });
+    selectFirst();
+    await screen.findByRole('heading', { name: 'a.ts' });
+    const openRisk = screen.getByRole('button', { name: 'Open AI Risk activity' });
+    fireEvent.click(openRisk);
+    const report = screen.getByRole('region', { name: 'AI risk report' });
+    fireEvent.click(within(report).getByRole('button', { name: 'Generate risk report' }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+    const signal = fetchSpy.mock.calls[2]?.[1]?.signal;
+    expect(signal).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Search and Index activity' }));
+    expect(report).toBeInTheDocument();
+    expect(report).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Open repository search' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Expand workbench' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide workbench' }));
+    expect(screen.getByRole('button', { name: 'Open Search and Index activity' })).toHaveFocus();
+    expect(report).toBeInTheDocument();
+    expect(signal?.aborted).toBe(false);
+    fireEvent.click(openRisk);
+    expect(screen.getByRole('region', { name: 'AI risk report' })).toBe(report);
+    expect(within(report).getByRole('button', { name: 'Generate risk report' })).toBeDisabled();
+    expect(within(report).getByRole('button', { name: 'Cancel risk report' })).toBeEnabled();
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    fireEvent.click(within(report).getByRole('button', { name: 'Cancel risk report' }));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => {
+      pending.resolve(response({ late: 'cancelled' }));
+      await pending.promise;
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('preserves pending index and search operations and keeps explicit close distinct from hiding', async () => {
+    const confirmed = graph();
+    const snapshot = {
+      commitSha: 'a'.repeat(40),
+      graphPersistedAt: confirmed.repository.graphPersistedAt,
+    };
+    const index = {
+      ...snapshot,
+      repoId: REPO,
+      status: 'degraded',
+      enabled: true,
+      totalNodes: 2,
+      indexedNodes: 1,
+    };
+    const ready = { ...index, status: 'ready', indexedNodes: 2 };
+    const indexing = deferredResponse();
+    const searching = deferredResponse();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        response({ ...confirmed, repository: { ...confirmed.repository, ...snapshot } }),
+      )
+      .mockResolvedValueOnce(response(selectionDetail()))
+      .mockResolvedValueOnce(response(index))
+      .mockReturnValueOnce(indexing.promise)
+      .mockReturnValueOnce(searching.promise)
+      .mockResolvedValueOnce(response(selectionDetail(OTHER_NODE)))
+      .mockResolvedValueOnce(
+        response(
+          { error: { code: 'SEARCH_UNAVAILABLE', message: 'PRIVATE_SEARCH_DIAGNOSTIC' } },
+          503,
+        ),
+      );
+    mount();
+    await screen.findByRole('button', { name: 'Select file:src/a.ts on graph' });
+    selectFirst();
+    await screen.findByRole('heading', { name: 'a.ts' });
+    const primaryInspector = screen.getByRole('region', { name: 'Node inspector' });
+    const searchActivity = screen.getByRole('button', { name: 'Open Search and Index activity' });
+    fireEvent.click(searchActivity);
+    const panel = screen.getByRole('region', { name: 'Repository code search' });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Open repository search' }));
+    fireEvent.change(within(panel).getByRole('searchbox', { name: 'Repository search query' }), {
+      target: { value: 'cache' },
+    });
+    fireEvent.click(within(panel).getByRole('radio', { name: 'hybrid' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Show index controls' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Check index status' }));
+    await within(panel).findByText('1 of 2 nodes indexed.');
+    fireEvent.click(within(panel).getByRole('button', { name: 'Index or continue' }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    });
+    const indexSignal = fetchSpy.mock.calls[3]?.[1]?.signal;
+    expect(indexSignal).toBeDefined();
+    expect(within(panel).getByRole('button', { name: 'Close repository search' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Hubs activity' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide workbench' }));
+    expect(indexSignal?.aborted).toBe(false);
+    expect(panel).toBeInTheDocument();
+    expect(panel).not.toBeVisible();
+    await act(async () => {
+      indexing.resolve(response(ready));
+      await indexing.promise;
+    });
+    fireEvent.click(searchActivity);
+    expect(screen.getByRole('region', { name: 'Repository code search' })).toBe(panel);
+    expect(await within(panel).findByText('2 of 2 nodes indexed.')).toBeVisible();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Search repository' }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(5);
+    });
+    const searchSignal = fetchSpy.mock.calls[4]?.[1]?.signal;
+    expect(searchSignal).toBeDefined();
+    expect(within(panel).getByRole('button', { name: 'Close repository search' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Impact activity' }));
+    expect(searchSignal?.aborted).toBe(false);
+    await act(async () => {
+      searching.resolve(
+        response({
+          ...snapshot,
+          repoId: REPO,
+          requestedMode: 'hybrid',
+          mode: 'keyword',
+          fallbackReason: 'provider_unavailable',
+          index: ready,
+          results: [
+            {
+              id: OTHER_NODE,
+              nodeType: 'file',
+              name: 'b.ts',
+              qualifiedName: 'file:src/b.ts',
+              filePath: 'src/b.ts',
+              startLine: 1,
+              endLine: 2,
+              keywordRank: 1,
+              semanticRank: null,
+            },
+          ],
+        }),
+      );
+      await searching.promise;
+    });
+    fireEvent.click(searchActivity);
+    expect(
+      await within(panel).findByText('Keyword fallback: The embedding provider is unavailable.'),
+    ).toBeVisible();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Inspect b.ts' }));
+    const offView = await screen.findByRole('region', { name: 'Off-view search inspection' });
+    expect(await within(offView).findByRole('heading', { name: 'b.ts' })).toBeVisible();
+    expect(screen.getAllByTestId('canvas-node')).toHaveLength(1);
+    expect(primaryInspector).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Select file:src/a.ts on graph' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close repository search' }));
+    expect(offView).not.toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Open repository search' }));
+    expect(within(panel).getByRole('searchbox', { name: 'Repository search query' })).toHaveValue(
+      'cache',
+    );
+    expect(within(panel).getByRole('radio', { name: 'hybrid' })).toBeChecked();
+    expect(within(panel).queryByRole('region', { name: 'Ranked search results' })).toBeNull();
+    expect(within(panel).queryByLabelText('Embedding index status')).toBeNull();
+    expect(within(panel).queryByRole('alert')).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
+    fireEvent.click(within(panel).getByRole('button', { name: 'Search repository' }));
+    expect(await within(panel).findByRole('alert')).toBeVisible();
+    expect(screen.queryByText('PRIVATE_SEARCH_DIAGNOSTIC')).toBeNull();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close repository search' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Open repository search' }));
+    expect(within(panel).queryByRole('alert')).toBeNull();
+    expect(within(panel).getByRole('searchbox', { name: 'Repository search query' })).toHaveValue(
+      'cache',
+    );
+    expect(within(panel).getByRole('radio', { name: 'hybrid' })).toBeChecked();
+    expect(fetchSpy).toHaveBeenCalledTimes(7);
+  });
+
   it('shares selection between canvas and preview and clears without graph reads', async () => {
     const layoutSpy = vi.spyOn(graphLayout, 'buildArchitectureGraph');
     const fetchSpy = vi

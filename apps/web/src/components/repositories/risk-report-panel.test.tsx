@@ -273,4 +273,79 @@ describe('Phase 9 advisory risk report', () => {
     expect(await screen.findByText(literal)).toBeVisible();
     expect(mounted.container.querySelector('img')).toBeNull();
   });
+
+  it('navigates validated claim references and backlinks without new requests', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(makeValidGeneratedResponse()));
+    render(panel());
+    generate();
+    await screen.findByRole('region', { name: 'Advisory AI analysis' });
+    const reference = screen.getAllByRole('link', { name: 'Evidence C1' })[0];
+    if (reference === undefined) throw new Error('Missing citation link');
+    fireEvent.click(reference);
+    const entry = document.getElementById('risk-evidence-C1');
+    expect(entry).toHaveAttribute('data-selected', 'true');
+    expect(entry?.querySelector('a[href="#risk-claim-explanation"]')).toHaveTextContent(
+      'Risk explanation',
+    );
+    expect(document.getElementById('risk-claim-explanation')).toHaveAttribute('tabindex', '-1');
+    expect(screen.getByRole('link', { name: 'Overview' })).toHaveAttribute(
+      'href',
+      '#risk-report-overview',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('visualizes exact category hop counts and byte budgets including zero impact', async () => {
+    const generated = makeValidGeneratedResponse();
+    const insufficient = {
+      deterministic: makeDeterministicFacts({ emptyCatalog: true }),
+      analysis: {
+        status: 'insufficient_evidence',
+        model: null,
+        riskLevel: 'unknown',
+        reasonCode: 'NO_IMPACTED_NODES',
+        explanation: 'No impacted nodes were identified.',
+        affectedComponents: [],
+        migrationChecklist: [],
+        limitations: SERVER_LIMITATIONS,
+      },
+      citations: [],
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(generated))
+      .mockResolvedValueOnce(response(insufficient));
+    render(panel());
+    generate();
+    const hop = await screen.findByRole('progressbar', { name: 'Hop 1 nodes' });
+    expect(hop).toHaveAttribute('value', '1');
+    expect(hop).toHaveAttribute('max', '1');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Impact category' }), {
+      target: { value: 'folders' },
+    });
+    expect(screen.getByRole('progressbar', { name: 'Hop 2 folders' })).toHaveAttribute(
+      'value',
+      '0',
+    );
+    const budget = screen.getByRole('progressbar', { name: 'Model evidence byte budget' });
+    expect(budget).toHaveAttribute(
+      'value',
+      String(generated.deterministic.evidenceCoverage.serializedModelEvidenceUtf8Bytes),
+    );
+    expect(budget).toHaveAttribute(
+      'max',
+      String(generated.deterministic.evidenceCoverage.maxModelEvidenceUtf8Bytes),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    generate();
+    expect(await screen.findByText('No impact in the selected category.')).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Hop 1 nodes' })).toHaveAttribute('value', '0');
+    expect(screen.getByRole('progressbar', { name: 'Model evidence byte budget' })).toHaveAttribute(
+      'value',
+      '0',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

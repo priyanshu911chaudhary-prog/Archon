@@ -114,9 +114,12 @@ function InspectorPage({
   const nextCursor = trail.nextCursor;
   const first = trail.seenIds.length - children.items.length + 1;
   return (
-    <div className="space-y-4">
-      <h3 className="text-base font-semibold break-all">{node.name}</h3>
-      <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
+    <div className="archon-inspector-detail space-y-2">
+      <div className="archon-inspector-identity">
+        <p className="archon-section-kicker">Confirmed node identity</p>
+        <h3 className="text-base font-semibold break-all">{node.name}</h3>
+      </div>
+      <dl className="archon-inspector-fields grid gap-2 text-sm">
         <div>
           <dt>Node type</dt>
           <dd>{node.nodeType}</dd>
@@ -141,44 +144,65 @@ function InspectorPage({
           <dt>Exported</dt>
           <dd>{node.isExported ? 'Yes' : 'No'}</dd>
         </div>
+      </dl>
+      <section aria-label="Persisted structural metrics" className="space-y-2">
+        <h4 className="font-semibold">Structural metrics</h4>
+        <p className="text-xs text-slate-600">
+          Distinct neighbors and raw relationships are different measures.
+        </p>
+        <dl className="archon-metrics archon-inspector-metrics grid grid-cols-2 gap-2 text-sm">
+          <div>
+            <dt>Distinct incoming nodes</dt>
+            <dd>{degree.inDegreeDistinct}</dd>
+          </div>
+          <div>
+            <dt>Distinct outgoing nodes</dt>
+            <dd>{degree.outDegreeDistinct}</dd>
+          </div>
+          <div>
+            <dt>Raw incoming edges</dt>
+            <dd>{degree.rawIncomingEdgeCount}</dd>
+          </div>
+          <div>
+            <dt>Raw outgoing edges</dt>
+            <dd>{degree.rawOutgoingEdgeCount}</dd>
+          </div>
+          <div>
+            <dt>Node hub (threshold {degree.hubThreshold})</dt>
+            <dd>{degree.isHub ? 'Yes' : 'No'}</dd>
+          </div>
+          <div>
+            <dt>Dependent files</dt>
+            <dd>{degree.dependentFileCount ?? 'Not applicable'}</dd>
+          </div>
+          <div>
+            <dt>File-rollup hub</dt>
+            <dd>
+              {degree.isFileRollupHub === null
+                ? 'Not applicable'
+                : degree.isFileRollupHub
+                  ? 'Yes'
+                  : 'No'}
+            </dd>
+          </div>
+        </dl>
+        <p className="text-sm text-slate-600">
+          Persisted node metrics, not counts limited to the visible graph.
+        </p>
+      </section>
+      <dl
+        className="archon-inspector-fields grid gap-2 text-sm"
+        aria-label="Stored node identifiers"
+      >
         <div>
-          <dt>Distinct incoming nodes</dt>
-          <dd>{degree.inDegreeDistinct}</dd>
+          <dt>Node ID</dt>
+          <dd className="font-mono text-xs break-all">{node.id}</dd>
         </div>
         <div>
-          <dt>Distinct outgoing nodes</dt>
-          <dd>{degree.outDegreeDistinct}</dd>
-        </div>
-        <div>
-          <dt>Raw incoming edges</dt>
-          <dd>{degree.rawIncomingEdgeCount}</dd>
-        </div>
-        <div>
-          <dt>Raw outgoing edges</dt>
-          <dd>{degree.rawOutgoingEdgeCount}</dd>
-        </div>
-        <div>
-          <dt>Node hub (threshold {degree.hubThreshold})</dt>
-          <dd>{degree.isHub ? 'Yes' : 'No'}</dd>
-        </div>
-        <div>
-          <dt>Dependent files</dt>
-          <dd>{degree.dependentFileCount ?? 'Not applicable'}</dd>
-        </div>
-        <div>
-          <dt>File-rollup hub</dt>
-          <dd>
-            {degree.isFileRollupHub === null
-              ? 'Not applicable'
-              : degree.isFileRollupHub
-                ? 'Yes'
-                : 'No'}
-          </dd>
+          <dt>Stored content hash</dt>
+          <dd className="font-mono text-xs break-all">{node.contentHash ?? 'Not available'}</dd>
         </div>
       </dl>
-      <p className="text-sm text-slate-600">
-        Persisted node metrics, not counts limited to the visible graph.
-      </p>
       <section aria-label="Stored source excerpt" className="min-w-0 space-y-2">
         <h4 className="font-semibold">Stored source excerpt</h4>
         <SourceExcerpt key={node.id} text={node.snippet} />

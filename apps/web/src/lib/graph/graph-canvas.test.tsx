@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { Handle, Position, ReactFlow } from '@xyflow/react';
 import type * as ReactFlowModule from '@xyflow/react';
@@ -9,6 +9,7 @@ import {
   architectureEdgePath,
   dependencyAppearance,
   highlightedDependencyAppearance,
+  resizeManualViewport,
 } from './graph-canvas';
 import type { ArchitectureGraph, ArchitectureNode } from './graph-layout';
 
@@ -85,6 +86,20 @@ function model(layoutMode: ArchitectureGraph['layoutMode'] = 'dagre'): Architect
 }
 
 describe('read-only architecture graph canvas', () => {
+  it('preserves manual zoom and world center through reversible canvas resizing', () => {
+    const viewport = { x: -120, y: 40, zoom: 0.75 };
+    const wide = { width: 800, height: 500 };
+    const narrow = { width: 320, height: 420 };
+    const resized = resizeManualViewport(viewport, wide, narrow);
+    expect(resized).toEqual({ x: -360, y: 0, zoom: 0.75 });
+    expect((narrow.width / 2 - resized.x) / resized.zoom).toBe(
+      (wide.width / 2 - viewport.x) / viewport.zoom,
+    );
+    expect((narrow.height / 2 - resized.y) / resized.zoom).toBe(
+      (wide.height / 2 - viewport.y) / viewport.zoom,
+    );
+    expect(resizeManualViewport(resized, narrow, wide)).toEqual(viewport);
+  });
   it('does not mount the renderer for an empty graph', () => {
     render(<GraphCanvas model={{ nodes: [], edges: [], layoutMode: 'empty' }} />);
     expect(screen.getByRole('status').textContent).toBe('No nodes to display in this graph view.');
@@ -238,12 +253,51 @@ function explorableModel(): ArchitectureGraph {
 }
 
 describe('explicit graph semantic activation', () => {
+  it('decorates only existing graph identities without changing node or edge topology', () => {
+    const graph = explorableModel();
+    const snapshot = structuredClone(graph);
+    renderNodeViewsOnce();
+    const { container, rerender } = render(
+      <GraphCanvas
+        model={graph}
+        analysisOverlay={{
+          label: 'Blast radius · nodes',
+          total: 2,
+          marks: new Map([[summary.id, 'hop-1']]),
+        }}
+      />,
+    );
+    expect(container.querySelectorAll('[data-analysis-mark]')).toHaveLength(1);
+    expect(container.querySelector('[data-analysis-mark="hop-1"]')).toHaveTextContent('index.ts');
+    expect(
+      screen.getByRole('region', { name: 'Confirmed analysis highlighting' }),
+    ).toHaveTextContent('1 of 2 results in graph');
+    const props = vi.mocked(ReactFlow).mock.lastCall?.[0];
+    expect(props?.nodes).toBe(graph.nodes);
+    expect(props?.edges).toBe(graph.edges);
+    expect(graph).toEqual(snapshot);
+    renderNodeViewsOnce();
+    rerender(<GraphCanvas model={graph} analysisOverlay={null} />);
+    expect(container.querySelectorAll('[data-analysis-mark]')).toHaveLength(0);
+    expect(screen.queryByRole('region', { name: 'Confirmed analysis highlighting' })).toBeNull();
+  });
   it('exposes no semantic actions unless navigation is supplied', () => {
     renderNodeViewsOnce();
     render(<GraphCanvas model={explorableModel()} />);
     expect(screen.getByText('index.ts')).toBeTruthy();
     expect(screen.getAllByText('src')).toHaveLength(2);
-    expect(screen.queryByRole('button')).toBeNull();
+    const renderer = screen.getByTestId('flow-renderer');
+    expect(within(renderer).queryAllByRole('button')).toHaveLength(0);
+    const entry = screen.getByRole('button', { name: 'Focus viewport controls' });
+    const skip = screen.getByRole('button', { name: 'Skip graph elements' });
+    const exit = screen.getByRole('button', { name: 'Return to graph controls' });
+    expect(screen.getAllByRole('button')).toEqual([entry, skip, exit]);
+    fireEvent.click(skip);
+    expect(document.activeElement).toBe(exit);
+    fireEvent.click(exit);
+    expect(document.activeElement).toBe(entry);
+    fireEvent.keyDown(renderer, { key: 'Escape' });
+    expect(document.activeElement).toBe(exit);
   });
   it('forwards exact allowed folder and file node identities without mutating the model', () => {
     const graph = explorableModel();
@@ -256,7 +310,7 @@ describe('explicit graph semantic activation', () => {
         navigation={{ nodeIds: new Set([summary.id, folderSummary.id]), onExplore }}
       />,
     );
-    expect(screen.getAllByRole('button')).toHaveLength(2);
+    expect(within(screen.getByTestId('flow-renderer')).getAllByRole('button')).toHaveLength(2);
     fireEvent.click(screen.getByRole('button', { name: 'Explore src on graph' }));
     fireEvent.click(screen.getByRole('button', { name: 'Explore src/index.ts on graph' }));
     expect(onExplore.mock.calls).toEqual([[folderSummary.id], [summary.id]]);
@@ -282,7 +336,7 @@ describe('explicit graph semantic activation', () => {
       />,
     );
     expect(screen.getByText('run')).toBeTruthy();
-    expect(screen.queryByRole('button')).toBeNull();
+    expect(within(screen.getByTestId('flow-renderer')).queryAllByRole('button')).toHaveLength(0);
     expect(onExplore).not.toHaveBeenCalled();
   });
   it('replaces permitted activation controls when the allowed targets change', () => {
@@ -443,11 +497,11 @@ describe('controlled graph selection presentation', () => {
     rerender(<GraphCanvas model={graph} selection={{ selectedNodeId: 'absent', onSelect }} />);
     expect(screen.queryByRole('button', { name: 'Clear graph selection' })).toBeNull();
     expect(screen.getByRole('status').textContent).toContain('Select a node');
-    expect(
-      screen
-        .getAllByRole('button')
-        .every((button) => button.getAttribute('aria-pressed') === 'false'),
-    ).toBe(true);
+    const nodeButtons = within(screen.getByTestId('flow-renderer')).getAllByRole('button');
+    expect(nodeButtons).toHaveLength(graph.nodes.length);
+    expect(nodeButtons.every((button) => button.getAttribute('aria-pressed') === 'false')).toBe(
+      true,
+    );
     expect(onSelect).not.toHaveBeenCalled();
   });
 

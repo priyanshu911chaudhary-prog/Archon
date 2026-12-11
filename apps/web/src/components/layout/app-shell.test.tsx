@@ -74,13 +74,13 @@ describe('apps/web AppShell', () => {
     const field = screen.getByRole('textbox', { name: 'Preserved input' });
     fireEvent.change(field, { target: { value: 'investigation' } });
     const toggle = screen.getByRole('button', { name: 'Dark appearance' });
-    expect(toggle).toHaveAttribute('aria-pressed', 'false');
-    fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('textbox', { name: 'Preserved input' })).toBe(field);
     expect(field).toHaveValue('investigation');
     fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('textbox', { name: 'Preserved input' })).toBe(field);
   });
 

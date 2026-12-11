@@ -1,6 +1,13 @@
 'use client';
 
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactElement,
+} from 'react';
 import type {
   GraphNodeSummary,
   RepositoryGraphViewResponse,
@@ -68,11 +75,22 @@ function stableRows<T extends string | object>(
   });
 }
 
-function References({ ids }: { readonly ids: readonly string[] }): ReactElement {
+function References({
+  ids,
+  onSelect,
+}: {
+  readonly ids: readonly string[];
+  readonly onSelect: (event: MouseEvent<HTMLAnchorElement>) => void;
+}): ReactElement {
   return (
     <span className="flex flex-wrap gap-2 text-sm">
       {ids.map((id) => (
-        <a key={id} href={`#risk-evidence-${id}`} className="text-blue-800 underline">
+        <a
+          key={id}
+          href={`#risk-evidence-${id}`}
+          className="archon-risk-reference"
+          onClick={onSelect}
+        >
           Evidence {id}
         </a>
       ))}
@@ -91,13 +109,162 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
   } = deterministic;
   const summary = blastRadius.summary;
   const cited = new Set(citations.map((citation) => citation.evidenceId));
+  const [category, setCategory] = useState<'nodes' | 'files' | 'folders'>('nodes');
+  const [selectedEvidence, setSelectedEvidence] = useState<string | null>(null);
+  const [navigation, setNavigation] = useState<{
+    id: string;
+    section: 'overview' | 'advisory' | 'evidence';
+    writeHash: boolean;
+  } | null>(null);
+  const section = navigation?.section ?? 'overview';
+  const reportRef = useRef<HTMLDivElement>(null);
+
+  const navigateTo = useCallback((id: string, writeHash: boolean): boolean => {
+    const target = document.getElementById(id);
+    if (target === null || !reportRef.current?.contains(target)) return false;
+    const next =
+      id === 'risk-report-overview'
+        ? 'overview'
+        : id === 'risk-report-advisory' || id.startsWith('risk-claim-')
+          ? 'advisory'
+          : id === 'risk-report-evidence' || id.startsWith('risk-evidence-')
+            ? 'evidence'
+            : null;
+    if (next === null) return false;
+    if (id.startsWith('risk-evidence-')) setSelectedEvidence(id.slice('risk-evidence-'.length));
+    setNavigation({ id, section: next, writeHash });
+    return true;
+  }, []);
+
+  function navigateAnchor(event: MouseEvent<HTMLAnchorElement>): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    if (navigateTo(event.currentTarget.hash.slice(1), true)) event.preventDefault();
+  }
+
+  // Reveal the destination in the committed DOM before fragment navigation and focus.
+  useEffect(() => {
+    if (navigation === null) return;
+    const target = document.getElementById(navigation.id);
+    if (target === null || !reportRef.current?.contains(target)) return;
+    if (navigation.writeHash && window.location.hash !== `#${navigation.id}`)
+      window.location.hash = navigation.id;
+    if (document.activeElement !== target) target.focus();
+  }, [navigation]);
+
+  useEffect(() => {
+    function restoreHash(): void {
+      navigateTo(window.location.hash.slice(1), false);
+    }
+    window.addEventListener('hashchange', restoreHash);
+    return () => {
+      window.removeEventListener('hashchange', restoreHash);
+    };
+  }, [navigateTo]);
+  const totals = {
+    nodes: summary.totalImpactedNodes,
+    files: summary.totalImpactedFiles,
+    folders: summary.totalImpactedFolders,
+  };
+  const claims =
+    analysis.status === 'generated'
+      ? [
+          { id: 'risk-claim-summary', label: 'Summary', ids: analysis.summary.evidenceIds },
+          {
+            id: 'risk-claim-explanation',
+            label: 'Risk explanation',
+            ids: analysis.riskExplanation.evidenceIds,
+          },
+          ...analysis.affectedComponents.map((item, index) => ({
+            id: `risk-claim-component-${index}`,
+            label: `Affected component ${index + 1}`,
+            ids: item.evidenceIds,
+          })),
+          ...analysis.migrationChecklist.map((item, index) => ({
+            id: `risk-claim-step-${index}`,
+            label: `Migration step ${index + 1}`,
+            ids: item.evidenceIds,
+          })),
+        ]
+      : [];
+  const hops = (['1', '2', '3'] as const).filter(
+    (hop) => Number(hop) <= blastRadius.params.maxDepth,
+  );
   return (
-    <div className="min-w-0 space-y-4 break-words">
+    <div
+      ref={reportRef}
+      data-active-section={section}
+      className="archon-risk-report min-w-0 break-words"
+    >
+      <nav aria-label="Risk report sections" className="archon-risk-nav">
+        <a
+          href="#risk-report-overview"
+          aria-current={section === 'overview' ? 'location' : undefined}
+          onClick={navigateAnchor}
+        >
+          Overview
+        </a>
+        <a
+          href="#risk-report-advisory"
+          aria-current={section === 'advisory' ? 'location' : undefined}
+          onClick={navigateAnchor}
+        >
+          Advisory
+        </a>
+        <a
+          href="#risk-report-evidence"
+          aria-current={section === 'evidence' ? 'location' : undefined}
+          onClick={navigateAnchor}
+        >
+          Evidence
+        </a>
+        <span className="archon-risk-overview-status">
+          AI advisory: {analysis.status === 'generated' ? analysis.riskLevel : 'unknown'}
+        </span>
+      </nav>
       <section
+        id="risk-report-overview"
+        tabIndex={-1}
         aria-label="Deterministic report facts"
-        className="archon-report-facts space-y-2 rounded-lg border border-slate-200 p-2.5"
+        className="archon-report-facts archon-risk-overview space-y-2 rounded-md border border-slate-200 p-2"
       >
         <h4 className="font-semibold">Deterministic report facts</h4>
+        <dl className="archon-metrics archon-risk-metrics grid grid-cols-2 gap-2 text-sm">
+          <div>
+            <dt>Impacted nodes</dt>
+            <dd>
+              <span className="archon-analysis-value">{summary.totalImpactedNodes}</span>
+              <span className="archon-analysis-split">
+                {summary.directNodeCount} direct · {summary.transitiveNodeCount} transitive
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Impacted files</dt>
+            <dd>
+              <span className="archon-analysis-value">{summary.totalImpactedFiles}</span>
+              <span className="archon-analysis-split">
+                {summary.directFileCount} direct · {summary.transitiveFileCount} transitive
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Impacted folders</dt>
+            <dd>
+              <span className="archon-analysis-value">{summary.totalImpactedFolders}</span>
+              <span className="archon-analysis-split">
+                {summary.directFolderCount} direct · {summary.transitiveFolderCount} transitive
+              </span>
+            </dd>
+          </div>
+        </dl>
         <p className="break-all">
           {target.qualifiedName} · {repository.commitSha}
         </p>
@@ -109,27 +276,53 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
             ? 'Reverse call dependencies'
             : 'Conservative file-wide structural propagation'}
         </p>
-        <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
-          <div>
-            <dt>Impacted nodes</dt>
-            <dd>
-              {summary.totalImpactedNodes} ({summary.directNodeCount} direct,{' '}
-              {summary.transitiveNodeCount} transitive)
-            </dd>
-          </div>
-          <div>
-            <dt>Impacted files</dt>
-            <dd>{summary.totalImpactedFiles}</dd>
-          </div>
-          <div>
-            <dt>Impacted folders</dt>
-            <dd>{summary.totalImpactedFolders}</dd>
-          </div>
-        </dl>
+        <section aria-label="Risk impact by minimum hop" className="archon-risk-chart">
+          <h5 className="font-semibold">Impact by minimum hop</h5>
+          <label className="archon-risk-category-control">
+            Impact category
+            <select
+              value={category}
+              onChange={(event) => {
+                const next = event.target.value;
+                if (next === 'nodes' || next === 'files' || next === 'folders') setCategory(next);
+              }}
+            >
+              <option value="nodes">Nodes</option>
+              <option value="files">Files</option>
+              <option value="folders">Folders</option>
+            </select>
+          </label>
+          {totals[category] === 0 && <p>No impact in the selected category.</p>}
+          {hops.map((hop) => {
+            const count = summary.byHop[hop][category];
+            return (
+              <div key={hop} className="archon-risk-bar-row">
+                <span>
+                  Hop {hop} · {hop === '1' ? 'Direct' : 'Transitive'}
+                </span>
+                <strong>{count}</strong>
+                <progress
+                  aria-label={`Hop ${hop} ${category}`}
+                  value={count}
+                  max={Math.max(totals[category], 1)}
+                />
+              </div>
+            );
+          })}
+          <p className="archon-analysis-muted text-xs">
+            Counts are minimum-hop groups, not individual dependency edges.
+          </p>
+        </section>
+        <p className="archon-analysis-muted text-xs">
+          Impacted node hubs: {summary.impactedNodeHubCount} · Impacted file-rollup hubs:{' '}
+          {summary.impactedFileRollupHubCount}
+        </p>
       </section>
       <section
+        id="risk-report-advisory"
+        tabIndex={-1}
         aria-label="Advisory AI analysis"
-        className="archon-advisory space-y-3 rounded-lg border border-slate-200 p-2.5"
+        className="archon-advisory archon-risk-advisory space-y-2 rounded-md border border-slate-200 p-2"
       >
         <h4 className="font-semibold">Advisory AI analysis</h4>
         <p>
@@ -145,31 +338,45 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
               </strong>{' '}
               · Model: {analysis.model}
             </p>
-            <h5 className="font-semibold">Summary</h5>
+            <h5 id="risk-claim-summary" tabIndex={-1} className="font-semibold">
+              Summary
+            </h5>
             <p className="whitespace-pre-wrap">{analysis.summary.text}</p>
-            <References ids={analysis.summary.evidenceIds} />
-            <h5 className="font-semibold">Risk explanation</h5>
+            <References ids={analysis.summary.evidenceIds} onSelect={navigateAnchor} />
+            <h5 id="risk-claim-explanation" tabIndex={-1} className="font-semibold">
+              Risk explanation
+            </h5>
             <p className="whitespace-pre-wrap">{analysis.riskExplanation.text}</p>
-            <References ids={analysis.riskExplanation.evidenceIds} />
+            <References ids={analysis.riskExplanation.evidenceIds} onSelect={navigateAnchor} />
             <h5 className="font-semibold">Affected components</h5>
             {analysis.affectedComponents.length === 0 && <p>No advisory components returned.</p>}
             <ul className="space-y-2">
-              {stableRows(analysis.affectedComponents).map(({ item, key }) => (
-                <li key={key} className="min-w-0">
+              {stableRows(analysis.affectedComponents).map(({ item, key }, index) => (
+                <li
+                  key={key}
+                  id={`risk-claim-component-${index}`}
+                  tabIndex={-1}
+                  className="archon-risk-claim min-w-0"
+                >
                   <p className="break-all font-medium">{item.qualifiedName}</p>
                   <p className="whitespace-pre-wrap">{item.impactSummary}</p>
-                  <References ids={item.evidenceIds} />
+                  <References ids={item.evidenceIds} onSelect={navigateAnchor} />
                 </li>
               ))}
             </ul>
             <h5 className="font-semibold">Migration checklist</h5>
             {analysis.migrationChecklist.length === 0 && <p>No advisory checklist returned.</p>}
             <ol className="list-decimal space-y-2 pl-5">
-              {stableRows(analysis.migrationChecklist).map(({ item, key }) => (
-                <li key={key}>
+              {stableRows(analysis.migrationChecklist).map(({ item, key }, index) => (
+                <li
+                  key={key}
+                  id={`risk-claim-step-${index}`}
+                  tabIndex={-1}
+                  className="archon-risk-claim"
+                >
                   <p className="font-medium">{item.step}</p>
                   <p>{item.rationale}</p>
-                  <References ids={item.evidenceIds} />
+                  <References ids={item.evidenceIds} onSelect={navigateAnchor} />
                 </li>
               ))}
             </ol>
@@ -202,10 +409,88 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
         </ul>
       </section>
       <section
+        id="risk-report-evidence"
+        tabIndex={-1}
         aria-label="Evidence coverage"
-        className="archon-report-facts space-y-2 rounded-lg border border-slate-200 p-2.5"
+        className="archon-report-facts archon-risk-evidence space-y-2 rounded-md border border-slate-200 p-2"
       >
         <h4 className="font-semibold">Evidence coverage</h4>
+        <p>
+          Catalog membership and citation coordinates were structurally validated; they do not
+          establish that every claim follows from the evidence. Raw model-input snippets are not
+          included in this report.
+        </p>
+        <h5 className="font-semibold">Evidence catalog</h5>
+        <p className="archon-analysis-muted text-sm">
+          {cited.size} of {evidenceCatalog.length} catalog entries cited
+        </p>
+        {evidenceCatalog.length === 0 && <p>No eligible evidence catalog entries.</p>}
+        <ul className="space-y-2">
+          {evidenceCatalog.map((entry) => {
+            const url = pinnedEvidenceUrl(repository, entry);
+            return (
+              <li
+                key={entry.evidenceId}
+                id={`risk-evidence-${entry.evidenceId}`}
+                tabIndex={-1}
+                data-selected={selectedEvidence === entry.evidenceId}
+                className="archon-result archon-risk-evidence-entry min-w-0 rounded-md border border-slate-200 p-2"
+              >
+                <p className="font-medium">
+                  {entry.evidenceId} · {entry.kind === 'node_snippet' ? entry.role : 'call site'} ·{' '}
+                  {cited.has(entry.evidenceId) ? 'Cited' : 'Not cited'}
+                </p>
+                <p className="break-all">
+                  {entry.filePath}:{entry.startLine}–{entry.endLine}
+                </p>
+                {entry.kind === 'node_snippet' ? (
+                  <p className="break-all">{entry.qualifiedName}</p>
+                ) : (
+                  <p>Call-site line {entry.callSiteLine}</p>
+                )}
+                {claims.some((claim) => claim.ids.includes(entry.evidenceId)) && (
+                  <div className="archon-risk-backlinks">
+                    <p className="font-medium text-xs">Referenced by</p>
+                    {claims
+                      .filter((claim) => claim.ids.includes(entry.evidenceId))
+                      .map((claim) => (
+                        <a
+                          key={claim.id}
+                          href={`#${claim.id}`}
+                          className="archon-risk-reference"
+                          onClick={navigateAnchor}
+                        >
+                          {claim.label}
+                        </a>
+                      ))}
+                  </div>
+                )}
+                {url === null ? (
+                  <p>Commit-pinned link unavailable.</p>
+                ) : (
+                  <a
+                    href={url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue-800 underline"
+                  >
+                    View {entry.evidenceId} on GitHub (new tab)
+                  </a>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        <h5 className="font-semibold">Coverage breakdown</h5>
+        <progress
+          className="archon-risk-budget"
+          aria-label="Model evidence byte budget"
+          value={coverage.serializedModelEvidenceUtf8Bytes}
+          max={coverage.maxModelEvidenceUtf8Bytes}
+        />
+        <p className="archon-analysis-muted text-xs">
+          Byte-budget utilization, not an AI confidence score.
+        </p>
         <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
           <div>
             <dt>Available impacted nodes</dt>
@@ -270,51 +555,6 @@ function Report({ report }: { readonly report: RiskReportResponse }): ReactEleme
             </dd>
           </div>
         </dl>
-        <p>
-          Catalog membership and citation coordinates were structurally validated; they do not
-          establish that every claim follows from the evidence. Raw model-input snippets are not
-          included in this report.
-        </p>
-        <h5 className="font-semibold">Evidence catalog</h5>
-        {evidenceCatalog.length === 0 && <p>No eligible evidence catalog entries.</p>}
-        <ul className="space-y-2">
-          {evidenceCatalog.map((entry) => {
-            const url = pinnedEvidenceUrl(repository, entry);
-            return (
-              <li
-                key={entry.evidenceId}
-                id={`risk-evidence-${entry.evidenceId}`}
-                tabIndex={-1}
-                className="archon-result min-w-0 rounded-lg border border-slate-200 p-2.5"
-              >
-                <p className="font-medium">
-                  {entry.evidenceId} · {entry.kind === 'node_snippet' ? entry.role : 'call site'} ·{' '}
-                  {cited.has(entry.evidenceId) ? 'Cited' : 'Not cited'}
-                </p>
-                <p className="break-all">
-                  {entry.filePath}:{entry.startLine}–{entry.endLine}
-                </p>
-                {entry.kind === 'node_snippet' ? (
-                  <p className="break-all">{entry.qualifiedName}</p>
-                ) : (
-                  <p>Call-site line {entry.callSiteLine}</p>
-                )}
-                {url === null ? (
-                  <p>Commit-pinned link unavailable.</p>
-                ) : (
-                  <a
-                    href={url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-blue-800 underline"
-                  >
-                    View {entry.evidenceId} on GitHub (new tab)
-                  </a>
-                )}
-              </li>
-            );
-          })}
-        </ul>
       </section>
     </div>
   );
@@ -440,8 +680,16 @@ export function RiskReportPanel({
     }
   }
   return (
-    <section aria-label="AI risk report" className="archon-panel min-w-0 space-y-2">
+    <section
+      aria-label="AI risk report"
+      className="archon-panel archon-risk-panel min-w-0 space-y-2"
+    >
       <h3 className="font-semibold">AI risk report</h3>
+      <div className="archon-risk-target">
+        <p className="archon-analysis-muted text-xs">Confirmed graph target</p>
+        <p className="font-medium break-all">{target.qualifiedName}</p>
+        <p className="archon-analysis-muted text-xs break-all">{target.filePath}</p>
+      </div>
       <p>
         Generate an optional advisory report for the selected snapshot. Eligible requests may send
         bounded, safety-filtered evidence to the configured AI provider and consume quota.
@@ -502,8 +750,16 @@ export function RiskReportPanel({
           </button>
         )}
       </div>
-      {pending && <p role="status">Generating risk report…</p>}
-      {message !== null && <p role="alert">{message}</p>}
+      {pending && (
+        <p role="status" className="archon-risk-operation-state">
+          Generating risk report…
+        </p>
+      )}
+      {message !== null && (
+        <p role="alert" className="archon-risk-operation-state">
+          {message}
+        </p>
+      )}
       {report !== null && <Report report={report} />}
     </section>
   );

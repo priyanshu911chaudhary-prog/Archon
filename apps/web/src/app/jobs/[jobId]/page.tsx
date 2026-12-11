@@ -27,16 +27,22 @@ export default async function JobProgressPage({
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6">
-      <section aria-labelledby="job-route-heading" className="archon-surface p-5 sm:p-8">
-        <h1 id="job-route-heading" className="text-2xl font-semibold tracking-tight text-slate-900">
+    <div className="mx-auto max-w-4xl space-y-3 pt-3 sm:pt-6">
+      <section aria-labelledby="job-route-heading" className="min-w-0">
+        <p className="mb-2 text-xs font-semibold tracking-widest text-[color:var(--archon-primary)] uppercase">
+          Repository preparation
+        </p>
+        <h1
+          id="job-route-heading"
+          className="text-2xl font-semibold tracking-tight text-slate-900 sm:text-4xl"
+        >
           Ingestion Job Progress
         </h1>
-        <p className="mt-3 text-sm leading-6 text-slate-700">
+        <p className="mt-2 text-sm leading-5 text-slate-700">
           Status is checked in the browser using the validated job identifier.
         </p>
         <JobProgress key={canonicalJobId} jobId={canonicalJobId} />
-        <dl className="mt-5 border-t border-slate-200 pt-4 text-slate-600">
+        <dl className="mt-3 border-t border-slate-200 pt-3 text-slate-600">
           <dt className="text-xs font-medium">Validated Job Identifier</dt>
           <dd className="mt-1 break-all font-mono text-xs">{canonicalJobId}</dd>
         </dl>
