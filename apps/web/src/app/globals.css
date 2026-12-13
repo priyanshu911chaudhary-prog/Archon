@@ -1478,3 +1478,13 @@ html:has(.archon-app[data-archon-theme='dark']) :is(.archon-app, .archon-guide) 
     padding-block: 0.25rem;
   }
 }
+
+/* Keep compact Search rows consistent across narrow-screen font metrics. */
+@media (max-width: 639px) {
+  .archon-search-ranked-list {
+    gap: 0.125rem;
+  }
+  .archon-search-ranked-list > .archon-search-result {
+    padding-block: 0.125rem;
+  }
+}
