@@ -14,6 +14,7 @@ import { RepositoryWorkspace } from '@/components/repositories/repository-worksp
 import { QueryProvider } from '@/providers/query-provider';
 import { ApiSessionProvider } from '@/providers/api-session-provider';
 import type { ReactElement } from 'react';
+import type { AnalysisOverlay } from '@/lib/graph/graph-canvas';
 
 vi.mock('@/lib/graph/graph-canvas', () => ({
   GraphCanvas: () => <p>Confirmed architecture canvas</p>,
@@ -459,14 +460,30 @@ describe('Phase 9 deterministic change impact', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     click('Select file:src/a.ts from preview');
     await screen.findByRole('heading', { name: 'a.ts' });
+    click('Open Impact activity');
     click('Analyze blast radius');
-    expect(await screen.findByText(/Complete within depth 2/)).toBeVisible();
+    const result = await screen.findByText(/Complete within depth 2/);
+    expect(result).toBeVisible();
+    click('Open Hubs activity');
+    expect(result).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Explore repository hubs' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    click('Open Impact activity');
+    expect(result).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Close blast radius' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
     click('Refresh graph');
     await waitFor(() => {
       expect(fetchSpy).toHaveBeenCalledTimes(4);
     });
     await screen.findByText('Confirmed architecture canvas');
     expect(screen.queryByText(/Complete within depth 2/)).not.toBeInTheDocument();
+    click('Open Impact activity');
     expect(screen.getByRole('button', { name: 'Analyze blast radius' })).toBeDisabled();
   });
 
@@ -480,6 +497,7 @@ describe('Phase 9 deterministic change impact', () => {
       .mockResolvedValueOnce(response(graph()));
     render(wrap(<RepositoryWorkspace repoId={REPO} />));
     await screen.findByText('Confirmed architecture canvas');
+    click('Open Hubs activity');
     click('Explore repository hubs');
     expect(
       await screen.findByText(/Graph availability was rejected by a subsequent evidence read/),
@@ -556,5 +574,124 @@ describe('Phase 9 deterministic change impact', () => {
     expect(screen.getByText('Showing 51–51 of 51 entries.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Inspect src/b.ts::fn:caller-50' })).toBeVisible();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('projects only visible impact identities and withdraws marks when the confirmed analysis closes', async () => {
+    const result = nonemptyBlast();
+    const direct = result.impactedNodes[0];
+    if (direct === undefined) throw new Error('Missing fixture');
+    const outside = '88888888-8888-4888-8888-888888888888';
+    result.impactedNodes.push({ ...direct, id: outside, hop: 2, callSiteCount: 0, callSites: [] });
+    result.summary.totalImpactedNodes = 2;
+    result.summary.transitiveNodeCount = 1;
+    result.summary.byHop['2'].nodes = 1;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(response(result));
+    const onAnalysisChange = vi.fn<(overlay: AnalysisOverlay | null) => void>();
+    render(
+      wrap(
+        <ChangeImpact
+          repoId={REPO}
+          nodeId={NODE}
+          hubThreshold={47}
+          visibleIds={new Set([NODE, PEER])}
+          isCurrent={() => true}
+          onAnalysisChange={onAnalysisChange}
+        />,
+      ),
+    );
+    click('Analyze blast radius');
+    expect(await screen.findByText('Hop 1: 1 nodes')).toBeVisible();
+    expect(screen.getByText('Hop 2: 1 nodes')).toBeVisible();
+    const chart = screen.getByRole('region', { name: 'Impact by minimum hop' });
+    const strip = chart.querySelector('.archon-analysis-hop-strip');
+    expect(strip?.querySelector('[data-hop="1"]')).toHaveStyle({ width: '50%' });
+    expect(strip?.querySelector('[data-hop="2"]')).toHaveStyle({ width: '50%' });
+    expect(onAnalysisChange).toHaveBeenLastCalledWith({
+      label: 'Blast radius · nodes',
+      marks: new Map([[PEER, 'hop-1']]),
+      total: 2,
+    });
+    click('files');
+    expect(screen.getByText('No impact in the selected category.')).toBeVisible();
+    expect(
+      screen
+        .getByRole('region', { name: 'Impact by minimum hop' })
+        .querySelector('.archon-analysis-hop-strip [data-hop="1"]'),
+    ).toHaveStyle({ width: '0%' });
+    expect(onAnalysisChange).toHaveBeenLastCalledWith({
+      label: 'Blast radius · files',
+      marks: new Map(),
+      total: 0,
+    });
+    click('Close blast radius');
+    expect(onAnalysisChange).toHaveBeenLastCalledWith(null);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses one absolute hub scale and preserves server order and confirmed threshold across scope changes', async () => {
+    const result = hubs();
+    const first = result.items[0];
+    if (first === undefined) throw new Error('Missing hub fixture');
+    result.items = [
+      {
+        ...first,
+        inDegreeDistinct: 96,
+        rawIncomingEdgeCount: 96,
+        distinctImporterCount: 96,
+        hubDegree: 96,
+      },
+      { ...first, id: PEER, name: 'b.ts', qualifiedName: 'file:src/b.ts', filePath: 'src/b.ts' },
+    ];
+    result.totalHubs = 2;
+    const rollup = hubs();
+    rollup.scope = 'file_rollup';
+    rollup.degreeMetric = 'distinct_dependent_files';
+    rollup.items = [
+      { ...file(PEER), dependentFileCount: 48, isFileRollupHub: true, hubDegree: 48 },
+    ];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(result))
+      .mockResolvedValueOnce(response(rollup));
+    const onAnalysisChange = vi.fn<(overlay: AnalysisOverlay | null) => void>();
+    render(
+      wrap(
+        <ChangeImpact
+          repoId={REPO}
+          nodeId={null}
+          hubThreshold={47}
+          visibleIds={visibleIds}
+          isCurrent={() => true}
+          onAnalysisChange={onAnalysisChange}
+        />,
+      ),
+    );
+    click('Explore repository hubs');
+    expect(await screen.findByText('2 hubs · Distinct dependent nodes > 47')).toBeVisible();
+    const list = screen.getByRole('list', { name: 'Ranked hub results' });
+    const rows = within(list).getAllByRole('listitem');
+    expect(rows[0]).toHaveTextContent('file:src/a.ts');
+    expect(rows[1]).toHaveTextContent('file:src/b.ts');
+    expect(rows[0]?.querySelector('[data-hub-bar]')).toHaveStyle({ width: '100%' });
+    expect(rows[1]?.querySelector('[data-hub-bar]')).toHaveStyle({ width: '50%' });
+    for (const row of rows) {
+      const marker = row.querySelector<HTMLElement>('[data-hub-threshold]');
+      expect(Number.parseFloat(marker?.style.left ?? '')).toBeCloseTo((47 / 96) * 100, 5);
+    }
+    expect(onAnalysisChange).toHaveBeenLastCalledWith({
+      label: 'Hubs · page 1',
+      marks: new Map([[NODE, 'hub-result']]),
+      total: 2,
+    });
+    click('File rollup');
+    expect(await screen.findByText('1 hubs · Distinct dependent files > 47')).toBeVisible();
+    expect(onAnalysisChange).toHaveBeenLastCalledWith({
+      label: 'Hubs · page 1',
+      marks: new Map(),
+      total: 1,
+    });
+    click('Close hubs');
+    expect(onAnalysisChange).toHaveBeenLastCalledWith(null);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

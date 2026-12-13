@@ -1747,6 +1747,7 @@ describe('Archon Fastify API (app.inject route tests)', () => {
 
     const { app, enqueuedPayloads } = await createTestApp({
       repository,
+      now: () => t0,
       githubPrecheck: makeFakePrecheck({ supportedFileCount: 12 }),
     });
 
@@ -1777,6 +1778,7 @@ describe('Archon Fastify API (app.inject route tests)', () => {
     let enqueueAttempts = 0;
     const { app: retryApp } = await createTestApp({
       repository: retryRepo,
+      now: () => t0,
       enqueuer: {
         enqueue(payload) {
           enqueueAttempts += 1;

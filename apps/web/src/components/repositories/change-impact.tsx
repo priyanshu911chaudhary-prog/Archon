@@ -1,8 +1,14 @@
 'use client';
 
-import { useState, type ReactElement } from 'react';
+import { useLayoutEffect, useState, type ReactElement } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { HUB_SCOPES, type BlastRadiusResponse, type HubScope } from '@archon/shared/browser';
+import {
+  HUB_SCOPES,
+  type BlastRadiusResponse,
+  type HubScope,
+  type RepositoryHubsResponse,
+} from '@archon/shared/browser';
+import type { AnalysisMark, AnalysisOverlay } from '@/lib/graph/graph-canvas';
 import {
   blastRadiusQuery,
   repositoryHubsQuery,
@@ -21,6 +27,7 @@ interface Scope {
   readonly repoId: string;
   readonly hubThreshold: number;
   readonly visibleIds: ReadonlySet<string>;
+  readonly onAnalysisChange?: ((overlay: AnalysisOverlay | null) => void) | undefined;
   readonly isCurrent: () => boolean;
   readonly onUnavailable?: LifecycleRejection | undefined;
 }
@@ -39,6 +46,105 @@ const reasonLabels = {
   contains_impacted_callable: 'Contains impacted callable',
 } as const;
 
+type ImpactCategory = 'nodes' | 'files' | 'folders';
+
+// Publish only validated, currently displayed analytical results. Unmounting a read
+// (pending, failed, replaced, closed) withdraws its marks; hiding the workbench does not.
+function AnalysisProjection({
+  data,
+  category,
+  visibleIds,
+  onAnalysisChange,
+  label,
+}: {
+  readonly data: BlastRadiusResponse | RepositoryHubsResponse;
+  readonly category?: ImpactCategory;
+  readonly visibleIds: ReadonlySet<string>;
+  readonly onAnalysisChange: Scope['onAnalysisChange'];
+  readonly label: string;
+}): null {
+  useLayoutEffect(() => {
+    if (onAnalysisChange === undefined) return;
+    const marks = new Map<string, AnalysisMark>();
+    let total = 0;
+    function add(id: string, mark: AnalysisMark): void {
+      total += 1;
+      if (visibleIds.has(id)) marks.set(id, mark);
+    }
+    function hopMark(hop: number): AnalysisMark {
+      return hop === 1 ? 'hop-1' : hop === 2 ? 'hop-2' : 'hop-3';
+    }
+    if ('impactedNodes' in data) {
+      if (category === 'files') {
+        for (const item of data.impactedFiles) add(item.fileNodeId, hopMark(item.minHop));
+      } else if (category === 'folders') {
+        for (const item of data.impactedFolders) add(item.folderNodeId, hopMark(item.minHop));
+      } else {
+        for (const item of data.impactedNodes) add(item.id, hopMark(item.hop));
+      }
+    } else {
+      for (const item of data.items) add(item.id, 'hub-result');
+    }
+    onAnalysisChange({ label, marks, total });
+    return () => {
+      onAnalysisChange(null);
+    };
+  }, [data, category, visibleIds, onAnalysisChange, label]);
+  return null;
+}
+
+function ImpactDistribution({
+  data,
+  category,
+}: {
+  readonly data: BlastRadiusResponse;
+  readonly category: ImpactCategory;
+}): ReactElement {
+  const buckets = (['1', '2', '3'] as const)
+    .filter((hop) => Number(hop) <= data.params.maxDepth)
+    .map((hop) => ({ hop, count: data.summary.byHop[hop][category] }));
+  const total = buckets.reduce((sum, bucket) => sum + bucket.count, 0);
+  return (
+    <section aria-label="Impact by minimum hop" className="archon-analysis-distribution">
+      <h4 className="font-semibold">Impact propagation</h4>
+      <p className="archon-analysis-muted text-xs">Minimum-hop distribution · {category}</p>
+      <div className="archon-analysis-hop-strip" aria-hidden="true">
+        {buckets.map(({ hop, count }) => (
+          <span
+            key={hop}
+            data-hop={hop}
+            style={{ width: `${total === 0 ? 0 : (count / total) * 100}%` }}
+          />
+        ))}
+      </div>
+      {total === 0 && <p className="text-sm">No impact in the selected category.</p>}
+      <div className="archon-analysis-hop-rows">
+        {buckets.map(({ hop, count }) => (
+          <div key={hop} className="archon-analysis-hop-row">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
+              <p className="text-sm font-medium">
+                Hop {hop}: {count} {category}
+              </p>
+              <span className="archon-analysis-muted text-xs">
+                {hop === '1' ? 'Direct' : 'Transitive'}
+              </span>
+            </div>
+            <div className="archon-analysis-track" aria-hidden="true">
+              <span
+                data-hop={hop}
+                style={{ width: `${total === 0 ? 0 : (count / total) * 100}%` }}
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="archon-analysis-muted text-xs">
+        Groups show minimum-hop counts, not individual dependency edges.
+      </p>
+    </section>
+  );
+}
+
 function ImpactRows({
   rows,
   visibleIds,
@@ -53,16 +159,21 @@ function ImpactRows({
   const current = Math.min(page, pageCount - 1);
   return (
     <div className="space-y-2">
-      <p>
+      <h4 className="font-semibold">Affected entities</h4>
+      <p className="archon-analysis-muted text-xs">
         Showing {rows.length === 0 ? 0 : current * 50 + 1}–
         {Math.min((current + 1) * 50, rows.length)} of {rows.length} entries.
       </p>
       {rows.length === 0 && <p>No impacted entries in this category.</p>}
       <ul className="space-y-2">
         {rows.slice(current * 50, (current + 1) * 50).map((row) => (
-          <li key={row.id} className="archon-result min-w-0 space-y-1 rounded-lg p-2.5">
+          <li
+            key={row.id}
+            className="archon-result archon-analysis-row min-w-0 space-y-1 rounded-md p-1.5"
+            data-hop={row.hop}
+          >
             <p className="break-all font-medium">{row.name}</p>
-            <p className="break-all text-sm">
+            <p className="archon-analysis-muted break-all text-xs">
               {row.path} · Hop {row.hop} ·{' '}
               {visibleIds.has(row.id) ? 'In current graph view' : 'Outside current graph view'}
             </p>
@@ -124,7 +235,10 @@ function ResultInspector({
   readonly onUnavailable?: LifecycleRejection | undefined;
 }): ReactElement {
   return (
-    <section aria-label="Impact evidence inspection" className="min-w-0 space-y-2">
+    <section
+      aria-label="Impact evidence inspection"
+      className="archon-secondary-evidence min-w-0 space-y-2"
+    >
       <p>Inspecting a confirmed result independently of the current canvas selection.</p>
       <button type="button" className={evidenceButtonClass} onClick={onClose}>
         Close evidence inspection
@@ -144,13 +258,14 @@ function ImpactResults({
   repoId,
   hubThreshold,
   visibleIds,
+  onAnalysisChange,
   isCurrent,
   onUnavailable,
 }: Scope & {
   readonly data: BlastRadiusResponse;
 }): ReactElement {
   const [inspection, setInspection] = useState<string | null>(null);
-  const [category, setCategory] = useState<'nodes' | 'files' | 'folders'>('nodes');
+  const [category, setCategory] = useState<ImpactCategory>('nodes');
   const rows: ImpactRow[] =
     category === 'nodes'
       ? data.impactedNodes.map((item) => ({
@@ -177,94 +292,100 @@ function ImpactResults({
           }));
   const summary = data.summary;
   return (
-    <div className="space-y-3">
-      <p className="break-all">Target: {data.target.qualifiedName}</p>
-      <p>
-        {data.semantics.propagationModel === 'calls_only'
-          ? 'Reverse call dependencies'
-          : 'Conservative file-wide structural propagation'}
-        ; potential impact, not proven runtime behavior.
-      </p>
-      <p className="text-sm">
-        Complete within depth {data.params.maxDepth}. Containment projection adds no traversal hop.
-        Hub threshold: {data.params.hubThreshold} (strictly greater).
-      </p>
-      <dl className="archon-metrics grid grid-cols-2 gap-2 text-sm">
-        <div>
-          <dt>Impacted nodes</dt>
-          <dd>
-            {summary.totalImpactedNodes} ({summary.directNodeCount} direct,{' '}
-            {summary.transitiveNodeCount} transitive)
-          </dd>
+    <div className="archon-evidence-layout">
+      <div className="space-y-2 min-w-0">
+        <AnalysisProjection
+          data={data}
+          category={category}
+          visibleIds={visibleIds}
+          onAnalysisChange={onAnalysisChange}
+          label={`Blast radius · ${category}`}
+        />
+        <div className="archon-analysis-target">
+          <p className="archon-section-kicker">Confirmed analysis target</p>
+          <p className="break-all font-semibold">Target: {data.target.qualifiedName}</p>
         </div>
-        <div>
-          <dt>Impacted files</dt>
-          <dd>
-            {summary.totalImpactedFiles} ({summary.directFileCount} direct,{' '}
-            {summary.transitiveFileCount} transitive)
-          </dd>
-        </div>
-        <div>
-          <dt>Impacted folders</dt>
-          <dd>
-            {summary.totalImpactedFolders} ({summary.directFolderCount} direct,{' '}
-            {summary.transitiveFolderCount} transitive)
-          </dd>
-        </div>
-        <div>
-          <dt>Impacted node hubs</dt>
-          <dd>{summary.impactedNodeHubCount}</dd>
-        </div>
-        <div>
-          <dt>Impacted file-rollup hubs</dt>
-          <dd>{summary.impactedFileRollupHubCount}</dd>
-        </div>
-      </dl>
-      <fieldset className="flex flex-wrap gap-2">
-        <legend>Impact category</legend>
-        {(['nodes', 'files', 'folders'] as const).map((value) => (
-          <button
-            key={value}
-            type="button"
-            className={evidenceButtonClass}
-            aria-pressed={category === value}
-            onClick={() => {
-              setInspection(null);
-              setCategory(value);
-            }}
-          >
-            {value}
-          </button>
-        ))}
-      </fieldset>
-      <section aria-label="Impact by minimum hop" className="space-y-2">
-        {(['1', '2', '3'] as const)
-          .filter((hop) => Number(hop) <= data.params.maxDepth)
-          .map((hop) => {
-            const count = summary.byHop[hop][category];
-            return (
-              <div key={hop}>
-                <p>
-                  Hop {hop}: {count} {category}
-                </p>
-                <div aria-hidden="true" className="h-3 rounded bg-slate-100">
-                  <div
-                    className={hop === '1' ? 'h-3 rounded bg-amber-600' : 'h-3 rounded bg-blue-700'}
-                    style={{ width: `${rows.length === 0 ? 0 : (count / rows.length) * 100}%` }}
-                  />
-                </div>
-              </div>
-            );
-          })}
-      </section>
-      <ImpactRows
-        key={category}
-        rows={rows}
-        visibleIds={visibleIds}
-        onInspect={(id) => {
-          if (isCurrent()) setInspection(id);
-        }}
-      />
+        <dl className="archon-metrics archon-impact-metrics grid grid-cols-2 gap-2 text-sm">
+          <div>
+            <dt>Impacted nodes</dt>
+            <dd>
+              <span className="archon-analysis-value">{summary.totalImpactedNodes}</span>
+              <span className="archon-analysis-split">
+                {' '}
+                ({summary.directNodeCount} direct, {summary.transitiveNodeCount} transitive)
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Impacted files</dt>
+            <dd>
+              <span className="archon-analysis-value">{summary.totalImpactedFiles}</span>
+              <span className="archon-analysis-split">
+                {' '}
+                ({summary.directFileCount} direct, {summary.transitiveFileCount} transitive)
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Impacted folders</dt>
+            <dd>
+              <span className="archon-analysis-value">{summary.totalImpactedFolders}</span>
+              <span className="archon-analysis-split">
+                {' '}
+                ({summary.directFolderCount} direct, {summary.transitiveFolderCount} transitive)
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Impacted node hubs</dt>
+            <dd>{summary.impactedNodeHubCount}</dd>
+          </div>
+          <div>
+            <dt>Impacted file-rollup hubs</dt>
+            <dd>{summary.impactedFileRollupHubCount}</dd>
+          </div>
+        </dl>
+        <p>
+          {data.semantics.propagationModel === 'calls_only'
+            ? 'Reverse call dependencies'
+            : 'Conservative file-wide structural propagation'}
+          ; potential impact, not proven runtime behavior.
+        </p>
+        <p className="text-sm">
+          Complete within depth {data.params.maxDepth}. Containment projection adds no traversal
+          hop. Hub threshold: {data.params.hubThreshold} (strictly greater).
+        </p>
+        <fieldset className="flex flex-wrap gap-2">
+          <legend>Impact category</legend>
+          {(['nodes', 'files', 'folders'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              className={evidenceButtonClass}
+              aria-pressed={category === value}
+              onClick={() => {
+                setInspection(null);
+                setCategory(value);
+              }}
+            >
+              {value}
+            </button>
+          ))}
+        </fieldset>
+        <ImpactDistribution data={data} category={category} />
+        <p className="archon-analysis-muted text-xs">
+          {rows.filter((row) => visibleIds.has(row.id)).length} of {rows.length} entries in this
+          graph projection.
+        </p>
+        <ImpactRows
+          key={category}
+          rows={rows}
+          visibleIds={visibleIds}
+          onInspect={(id) => {
+            if (isCurrent()) setInspection(id);
+          }}
+        />
+      </div>
       {inspection !== null && (
         <ResultInspector
           repoId={repoId}
@@ -286,6 +407,7 @@ function ImpactRead({
   hubThreshold,
   visibleIds,
   depth,
+  onAnalysisChange,
   isCurrent,
   onUnavailable,
 }: Scope & {
@@ -312,6 +434,7 @@ function ImpactRead({
     <ImpactResults
       key={query.dataUpdatedAt}
       data={query.data}
+      onAnalysisChange={onAnalysisChange}
       repoId={repoId}
       hubThreshold={hubThreshold}
       visibleIds={visibleIds}
@@ -335,6 +458,7 @@ function HubPage({
   scope,
   position,
   onAdvance,
+  onAnalysisChange,
   isCurrent,
   onUnavailable,
 }: Scope & {
@@ -383,53 +507,89 @@ function HubPage({
     return <p role="alert">Unable to verify hub pagination. Restart hub exploration.</p>;
   }
   const cursor = trail.nextCursor;
+  // One scale per confirmed page; threshold and values remain absolute.
+  const scale = Math.max(data.threshold, 1, ...data.items.map((item) => item.hubDegree));
   return (
-    <div className="space-y-3">
-      <p>
-        {data.totalHubs} hubs ·{' '}
-        {data.degreeMetric === 'distinct_dependent_files'
-          ? 'Distinct dependent files'
-          : 'Distinct dependent nodes'}{' '}
-        &gt; {data.threshold}
-      </p>
-      <p>
-        Page {trail.pageCount}; {trail.seenIds.length} entries visited.
-      </p>
-      {data.items.length === 0 && <p>No hubs for this scope and threshold.</p>}
-      <ul className="space-y-2">
-        {data.items.map((item) => (
-          <li key={item.id} className="archon-result min-w-0 space-y-1 rounded-lg p-2.5">
-            <p className="break-all font-medium">{item.qualifiedName}</p>
-            <p className="break-all text-sm">
-              {item.filePath} · Degree {item.hubDegree} ·{' '}
-              {visibleIds.has(item.id) ? 'In current graph view' : 'Outside current graph view'}
-            </p>
-            <button
-              type="button"
-              className={evidenceButtonClass}
-              onClick={() => {
-                if (isCurrent()) setInspection(item.id);
-              }}
-            >
-              Inspect {item.qualifiedName}
-            </button>
-          </li>
-        ))}
-      </ul>
-      {trail.stopReason === 'page-limit' && (
-        <p role="status">Hub page limit reached. More hubs may remain.</p>
-      )}
-      {trail.stopReason === null && cursor !== null && (
-        <button
-          type="button"
-          className={evidenceButtonClass}
-          onClick={() => {
-            onAdvance({ cursor, previous: trail, total: data.totalHubs });
-          }}
-        >
-          Next hubs page
-        </button>
-      )}
+    <div className="archon-evidence-layout">
+      <div className="space-y-2 min-w-0">
+        <AnalysisProjection
+          data={data}
+          visibleIds={visibleIds}
+          onAnalysisChange={onAnalysisChange}
+          label={`Hubs · page ${trail.pageCount}`}
+        />
+        <div className="archon-analysis-target">
+          <p className="archon-section-kicker">Repository connectivity</p>
+          <p className="archon-analysis-value">{data.totalHubs}</p>
+          <p className="archon-analysis-muted text-xs">
+            Qualifying hubs · confirmed threshold &gt; {data.threshold}
+          </p>
+        </div>
+        <p>
+          {data.totalHubs} hubs ·{' '}
+          {data.degreeMetric === 'distinct_dependent_files'
+            ? 'Distinct dependent files'
+            : 'Distinct dependent nodes'}{' '}
+          &gt; {data.threshold}
+        </p>
+        <p>
+          Page {trail.pageCount}; {trail.seenIds.length} entries visited.
+        </p>
+        {data.items.length === 0 && <p>No hubs for this scope and threshold.</p>}
+        {data.items.length > 0 && (
+          <div className="archon-analysis-muted text-xs space-y-1">
+            <p>Server-ranked degrees · common scale for this page: 0–{scale}</p>
+            <p>Dashed marker: threshold {data.threshold}. High connectivity is not a risk score.</p>
+          </div>
+        )}
+        <ul className="space-y-2" aria-label="Ranked hub results">
+          {data.items.map((item, index) => (
+            <li key={item.id} className="archon-result min-w-0 space-y-1 rounded-md p-1.5">
+              <div className="flex min-w-0 items-start gap-2">
+                <span className="archon-analysis-muted text-xs tabular-nums">
+                  #{trail.seenIds.length - data.items.length + index + 1}
+                </span>
+                <p className="min-w-0 flex-1 break-all font-medium">{item.qualifiedName}</p>
+                <span className="archon-analysis-value">{item.hubDegree}</span>
+              </div>
+              <div className="archon-analysis-track archon-hub-track" aria-hidden="true">
+                <span data-hub-bar="true" style={{ width: `${(item.hubDegree / scale) * 100}%` }} />
+                <i
+                  data-hub-threshold="true"
+                  style={{ left: `${(data.threshold / scale) * 100}%` }}
+                />
+              </div>
+              <p className="break-all text-sm">
+                {item.filePath} · Degree {item.hubDegree} ·{' '}
+                {visibleIds.has(item.id) ? 'In current graph view' : 'Outside current graph view'}
+              </p>
+              <button
+                type="button"
+                className={evidenceButtonClass}
+                onClick={() => {
+                  if (isCurrent()) setInspection(item.id);
+                }}
+              >
+                Inspect {item.qualifiedName}
+              </button>
+            </li>
+          ))}
+        </ul>
+        {trail.stopReason === 'page-limit' && (
+          <p role="status">Hub page limit reached. More hubs may remain.</p>
+        )}
+        {trail.stopReason === null && cursor !== null && (
+          <button
+            type="button"
+            className={evidenceButtonClass}
+            onClick={() => {
+              onAdvance({ cursor, previous: trail, total: data.totalHubs });
+            }}
+          >
+            Next hubs page
+          </button>
+        )}
+      </div>
       {inspection !== null && (
         <ResultInspector
           repoId={repoId}
@@ -470,7 +630,9 @@ function HubTraversal(props: Scope & { readonly scope: HubScope }): ReactElement
   );
 }
 
-export function ChangeImpact(props: Scope & { readonly nodeId: string | null }): ReactElement {
+export function ChangeImpact(
+  props: Scope & { readonly nodeId: string | null; readonly presentation?: 'impact' | 'hubs' },
+): ReactElement {
   const [mode, setMode] = useState<'impact' | 'hubs' | null>(null);
   const [depth, setDepth] = useState(2);
   const [scope, setScope] = useState<HubScope>('all');
@@ -480,11 +642,19 @@ export function ChangeImpact(props: Scope & { readonly nodeId: string | null }):
     setMode(mode === next ? null : next);
   }
   return (
-    <section aria-label="Change impact exploration" className="archon-panel min-w-0 space-y-2">
-      <h3 className="font-semibold">Change impact</h3>
-      <p>Explore persisted static dependencies. No AI inference or source execution is involved.</p>
+    <section
+      aria-label="Change impact exploration"
+      className="archon-panel archon-analysis-panel min-w-0 space-y-2"
+    >
+      <h3 className="font-semibold">
+        {props.presentation === 'hubs' ? 'Repository connectivity' : 'Change impact'}
+      </h3>
+      <p className="archon-analysis-muted text-sm">
+        Explore persisted static dependencies. No AI inference or source execution is involved.
+      </p>
       <div className="flex flex-wrap gap-2">
         <button
+          hidden={props.presentation === 'hubs'}
           type="button"
           className={evidenceButtonClass}
           disabled={nodeId === null}
@@ -498,6 +668,7 @@ export function ChangeImpact(props: Scope & { readonly nodeId: string | null }):
         <button
           type="button"
           className={evidenceButtonClass}
+          hidden={props.presentation === 'impact'}
           aria-expanded={mode === 'hubs'}
           onClick={() => {
             choose('hubs');
@@ -506,58 +677,64 @@ export function ChangeImpact(props: Scope & { readonly nodeId: string | null }):
           {mode === 'hubs' ? 'Close hubs' : 'Explore repository hubs'}
         </button>
       </div>
-      {nodeId === null && <p>Select a graph node to analyze its potential impact.</p>}
-      {mode === 'impact' && nodeId !== null && (
-        <>
-          <fieldset className="flex flex-wrap gap-2">
-            <legend>Maximum impact depth</legend>
-            {[1, 2, 3].map((value) => (
-              <button
-                key={value}
-                type="button"
-                className={evidenceButtonClass}
-                aria-pressed={depth === value}
-                onClick={() => {
-                  if (isCurrent()) {
-                    setDepth(value);
-                  }
-                }}
-              >
-                {value} hops
-              </button>
-            ))}
-          </fieldset>
-          <ImpactRead
-            key={JSON.stringify([nodeId, depth])}
-            {...props}
-            nodeId={nodeId}
-            depth={depth}
-          />
-        </>
+      {nodeId === null && props.presentation !== 'hubs' && (
+        <p>Select a graph node to analyze its potential impact.</p>
       )}
-      {mode === 'hubs' && (
-        <>
-          <fieldset className="flex flex-wrap gap-2">
-            <legend>Hub scope</legend>
-            {HUB_SCOPES.map((value) => (
-              <button
-                key={value}
-                type="button"
-                className={evidenceButtonClass}
-                aria-pressed={scope === value}
-                onClick={() => {
-                  if (isCurrent()) {
-                    setScope(value);
-                  }
-                }}
-              >
-                {value === 'file_rollup' ? 'File rollup' : value}
-              </button>
-            ))}
-          </fieldset>
-          <HubTraversal key={scope} {...props} scope={scope} />
-        </>
-      )}
+      <div hidden={props.presentation === 'hubs'} className="space-y-2">
+        {mode === 'impact' && nodeId !== null && (
+          <>
+            <fieldset className="flex flex-wrap gap-2">
+              <legend>Maximum impact depth</legend>
+              {[1, 2, 3].map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={evidenceButtonClass}
+                  aria-pressed={depth === value}
+                  onClick={() => {
+                    if (isCurrent()) {
+                      setDepth(value);
+                    }
+                  }}
+                >
+                  {value} hops
+                </button>
+              ))}
+            </fieldset>
+            <ImpactRead
+              key={JSON.stringify([nodeId, depth])}
+              {...props}
+              nodeId={nodeId}
+              depth={depth}
+            />
+          </>
+        )}
+      </div>
+      <div hidden={props.presentation === 'impact'} className="space-y-2">
+        {mode === 'hubs' && (
+          <>
+            <fieldset className="flex flex-wrap gap-2">
+              <legend>Hub scope</legend>
+              {HUB_SCOPES.map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={evidenceButtonClass}
+                  aria-pressed={scope === value}
+                  onClick={() => {
+                    if (isCurrent()) {
+                      setScope(value);
+                    }
+                  }}
+                >
+                  {value === 'file_rollup' ? 'File rollup' : value}
+                </button>
+              ))}
+            </fieldset>
+            <HubTraversal key={scope} {...props} scope={scope} />
+          </>
+        )}
+      </div>
     </section>
   );
 }

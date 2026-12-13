@@ -150,11 +150,11 @@ export function RepositorySubmission(): ReactElement {
   return (
     <section
       aria-labelledby="submission-heading"
-      className="archon-surface flex min-w-0 flex-col justify-center p-4 sm:p-5"
+      className="min-w-0 rounded-xl border border-[var(--archon-interactive-border)] bg-[var(--archon-surface)] p-3 sm:p-5"
     >
       <span
         aria-hidden="true"
-        className="mb-2 grid size-8 place-items-center rounded-xl bg-blue-50 text-blue-800"
+        className="mb-2 grid size-8 place-items-center rounded-lg bg-[var(--archon-selected)] text-[color:var(--archon-selected-text)]"
       >
         <GitBranch className="size-5" />
       </span>
@@ -170,12 +170,12 @@ export function RepositorySubmission(): ReactElement {
         aria-busy={snapshot.pending}
         onSubmit={onSubmit}
         noValidate
-        className="mt-3 space-y-2"
+        className="mt-4 space-y-3"
       >
         <label htmlFor="repository-url" className="block text-sm font-medium text-slate-900">
           GitHub repository URL
         </label>
-        <div className="flex flex-col gap-2">
+        <div className="flex min-w-0 flex-col gap-2 sm:flex-row">
           <Input
             ref={inputRef}
             id="repository-url"
@@ -194,9 +194,9 @@ export function RepositorySubmission(): ReactElement {
               invalid ? 'repository-url-help submission-error' : 'repository-url-help'
             }
             disabled={snapshot.pending || destination !== null || monitoringUnavailable}
-            className="w-full"
+            className="w-full flex-1 font-mono"
           />
-          <Button type="submit" disabled={blocked} className="w-full">
+          <Button type="submit" disabled={blocked} className="w-full shrink-0 sm:w-auto">
             Analyze repository <ArrowRight aria-hidden="true" className="size-4" />
           </Button>
         </div>
@@ -233,9 +233,14 @@ export function RepositorySubmission(): ReactElement {
           </p>
         )}
       </form>
-      <p className="mt-3 border-t border-slate-200 pt-2 text-xs leading-5 text-slate-600">
+      <p className="mt-4 border-t border-[var(--archon-border)] pt-3 text-xs leading-5 text-slate-600">
         Public repositories only. Static analysis does not execute the repository or install its
         dependencies.
+      </p>
+      <p className="mt-2 text-xs leading-5 text-[color:var(--archon-muted)]">
+        Supported source extensions: .ts, .tsx, .js, .jsx, .mjs, .cjs. Server limits can be lower
+        than the configured ceilings of 500 supported source files and 50 MiB repository size.
+        Eligibility is checked by the server.
       </p>
     </section>
   );

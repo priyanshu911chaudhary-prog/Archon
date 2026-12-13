@@ -73,6 +73,26 @@ describe('apps/web live job progress', () => {
       expect.objectContaining({ method: 'GET' }),
     );
   });
+  it('distinguishes a pending browser check from unconfirmed server progress', async () => {
+    const pending = Promise.withResolvers<Response>();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockReturnValue(pending.promise);
+    renderJob();
+    await waitFor(() => {
+      expect(screen.getByTestId('browser-monitor-phase')).toHaveTextContent('Checking status');
+    });
+    expect(screen.getByText('No job status has been confirmed yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Analysis stages' })).not.toBeInTheDocument();
+    await act(async () => {
+      pending.resolve(response('ready', 100));
+      await pending.promise;
+    });
+    expect(
+      await screen.findByRole('link', { name: 'Open repository workspace' }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('browser-monitor-phase')).toHaveTextContent('Monitoring complete');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
   it('offers an explicit canonical repository link on ready without asserting graph availability', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')

@@ -10,9 +10,11 @@ import {
   getBezierPath,
   type EdgeProps,
   type NodeProps,
+  type ReactFlowInstance,
+  type Viewport,
 } from '@xyflow/react';
 import type { GraphNodeSummary, GraphAggregatedEdge } from '@archon/shared/browser';
-import { createContext, use, useMemo, type ReactElement } from 'react';
+import { createContext, use, useEffect, useMemo, useRef, type ReactElement } from 'react';
 import { Folder, FileCode, Braces, Box, Variable } from 'lucide-react';
 import {
   GRAPH_NODE_HEIGHT,
@@ -37,6 +39,19 @@ export interface GraphCanvasNavigation {
 
 const GraphNavigationContext = createContext<GraphCanvasNavigation | null>(null);
 const GraphDirectionContext = createContext<LayoutDirection>('LR');
+export type AnalysisMark = 'hop-1' | 'hop-2' | 'hop-3' | 'hub-result';
+export interface AnalysisOverlay {
+  readonly label: string;
+  readonly marks: ReadonlyMap<string, AnalysisMark>;
+  readonly total: number;
+}
+const GraphAnalysisContext = createContext<AnalysisOverlay | null>(null);
+const analysisMarkLabels: Record<AnalysisMark, string> = {
+  'hop-1': 'Direct impact (hop 1)',
+  'hop-2': 'Transitive impact (hop 2)',
+  'hop-3': 'Transitive impact (hop 3)',
+  'hub-result': 'Confirmed hub result',
+};
 
 export interface GraphCanvasSelection {
   readonly selectedNodeId: string | null;
@@ -81,11 +96,13 @@ export function ArchitectureNodeCard({
   summary,
   onExplore,
   selectionRole = 'neutral',
+  analysisMark,
   onSelect,
 }: {
   readonly summary: GraphNodeSummary;
   readonly onExplore?: (() => void) | undefined;
   readonly selectionRole?: NodeSelectionRole;
+  readonly analysisMark?: AnalysisMark | undefined;
   readonly onSelect?: (() => void) | undefined;
 }): ReactElement {
   const NodeIcon = nodeIcons[summary.nodeType];
@@ -94,11 +111,15 @@ export function ArchitectureNodeCard({
       className={`archon-graph-node flex h-full w-full min-w-0 flex-col justify-center gap-1 overflow-hidden rounded-lg border bg-white px-3 py-2 text-slate-900 shadow-sm ${selectionBorders[selectionRole]}`}
       data-selection-role={selectionRole}
       data-node-kind={summary.nodeType}
+      data-analysis-mark={analysisMark}
       title={summary.qualifiedName}
     >
       <div className="flex items-center gap-2 text-xs font-medium">
         <NodeIcon aria-hidden="true" className="size-3.5 shrink-0" />
         <span>{summary.nodeType}</span>
+        {analysisMark !== undefined && (
+          <span className="sr-only">{analysisMarkLabels[analysisMark]}</span>
+        )}
         {summary.isHub && <span className="rounded bg-amber-100 px-1 text-amber-900">Hub</span>}
         {summary.isFileRollupHub === true && (
           <span className="rounded bg-violet-100 px-1 text-violet-900">File hub</span>
@@ -166,6 +187,7 @@ function ArchitectureNodeView({ data }: NodeProps<ArchitectureNode>): ReactEleme
   const navigation = use(GraphNavigationContext);
   const direction = use(GraphDirectionContext);
   const selection = use(GraphSelectionContext);
+  const analysis = use(GraphAnalysisContext);
   const selectionRole = selection?.result.nodeRoles.get(data.summary.id) ?? 'neutral';
   const onSelect =
     selection === null
@@ -189,6 +211,7 @@ function ArchitectureNodeView({ data }: NodeProps<ArchitectureNode>): ReactEleme
         summary={data.summary}
         onExplore={onExplore}
         selectionRole={selectionRole}
+        analysisMark={analysis?.marks.get(data.summary.id)}
         onSelect={onSelect}
       />
       <Handle
@@ -287,16 +310,71 @@ const nodeTypes = { 'archon-node': ArchitectureNodeView };
 const edgeTypes = { 'archon-dependency': ArchitectureDependency };
 const fitOptions = { padding: '8%' as const, duration: 0 };
 
+type CanvasSize = Readonly<{ width: number; height: number }>;
+
+/** Retain the world-space point at the center of a deliberately positioned camera. */
+export function resizeManualViewport(
+  viewport: Viewport,
+  previous: CanvasSize,
+  next: CanvasSize,
+): Viewport {
+  return {
+    x: viewport.x + (next.width - previous.width) / 2,
+    y: viewport.y + (next.height - previous.height) / 2,
+    zoom: viewport.zoom,
+  };
+}
+
 /** Read-only renderer; its parent owns authoritative query lifecycle and projection changes. */
 export function GraphCanvas({
   model,
   navigation,
   selection,
+  analysisOverlay,
 }: {
   readonly model: ArchitectureGraph;
   readonly navigation?: GraphCanvasNavigation;
   readonly selection?: GraphCanvasSelection;
+  readonly analysisOverlay?: AnalysisOverlay | null;
 }): ReactElement {
+  const drawableRef = useRef<HTMLDivElement>(null);
+  const graphExitRef = useRef<HTMLButtonElement>(null);
+  const graphEntryRef = useRef<HTMLButtonElement>(null);
+  const instanceRef = useRef<ReactFlowInstance<ArchitectureNode, ArchitectureEdge> | null>(null);
+  const manualViewportRef = useRef(false);
+  const previousSizeRef = useRef<CanvasSize | null>(null);
+  const direction = model.direction ?? 'LR';
+  useEffect(() => {
+    const drawable = drawableRef.current;
+    if (drawable === null || typeof ResizeObserver === 'undefined') return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        const instance = instanceRef.current;
+        const next = { width: drawable.clientWidth, height: drawable.clientHeight };
+        if (instance === null || next.width === 0 || next.height === 0) return;
+        const previous = previousSizeRef.current;
+        previousSizeRef.current = next;
+        if (
+          previous === null ||
+          (previous.width === next.width && previous.height === next.height)
+        ) {
+          return;
+        }
+        if (manualViewportRef.current) {
+          void instance.setViewport(resizeManualViewport(instance.getViewport(), previous, next));
+        } else {
+          void instance.fitView(fitOptions);
+        }
+      });
+    });
+    observer.observe(drawable);
+    return () => {
+      observer.disconnect();
+      window.cancelAnimationFrame(frame);
+    };
+  }, [direction]);
   const requestedNodeId = selection?.selectedNodeId ?? null;
   const onSelect = selection?.onSelect;
   const presentation = useMemo<SelectionPresentation | null>(() => {
@@ -317,51 +395,139 @@ export function GraphCanvas({
         {model.nodes.length} nodes · {model.edges.length} directed aggregated edges. Pan or use the
         zoom and fit controls to explore.
       </p>
-      <div className="archon-drawable w-full min-w-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-50">
+      {analysisOverlay != null && (
+        <section
+          aria-label="Confirmed analysis highlighting"
+          className="archon-analysis-legend text-xs"
+        >
+          <p className="font-semibold">
+            {analysisOverlay.label}: {analysisOverlay.marks.size} of {analysisOverlay.total} results
+            in graph
+          </p>
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
+            {[...new Set(analysisOverlay.marks.values())].map((mark) => (
+              <span key={mark} data-mark-legend={mark}>
+                {analysisMarkLabels[mark]}
+              </span>
+            ))}
+          </div>
+          <p>Only confirmed visible entities are marked. Graph relationships are unchanged.</p>
+        </section>
+      )}
+      <div className="archon-graph-keyboard-nav flex flex-wrap gap-2">
+        <button
+          type="button"
+          ref={graphEntryRef}
+          className="archon-control rounded-md border border-slate-300 px-2 py-1"
+          onClick={() => {
+            drawableRef.current
+              ?.querySelector<HTMLButtonElement>('.react-flow__controls-button:not(:disabled)')
+              ?.focus();
+          }}
+        >
+          Focus viewport controls
+        </button>
+        <button
+          type="button"
+          className="archon-control rounded-md border border-slate-300 px-2 py-1"
+          onClick={() => {
+            graphExitRef.current?.focus();
+          }}
+        >
+          Skip graph elements
+        </button>
+      </div>
+      <div
+        onKeyDownCapture={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            graphExitRef.current?.focus();
+          }
+        }}
+        ref={drawableRef}
+        className="archon-drawable w-full min-w-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-50"
+      >
         <GraphNavigationContext value={navigation ?? null}>
           <GraphSelectionContext value={presentation}>
-            <GraphDirectionContext value={model.direction ?? 'LR'}>
-              <ReactFlow<ArchitectureNode, ArchitectureEdge>
-                key={model.direction ?? 'LR'}
-                nodes={model.nodes}
-                edges={model.edges}
-                nodeTypes={nodeTypes}
-                edgeTypes={edgeTypes}
-                fitView
-                fitViewOptions={fitOptions}
-                minZoom={0.005}
-                maxZoom={2}
-                noDragClassName="nodrag"
-                noPanClassName="nopan"
-                nodesDraggable={false}
-                nodesConnectable={false}
-                edgesReconnectable={false}
-                elementsSelectable={false}
-                deleteKeyCode={null}
-                selectionKeyCode={null}
-                multiSelectionKeyCode={null}
-                connectOnClick={false}
-                nodesFocusable
-                edgesFocusable
-                panOnDrag
-                zoomOnScroll={false}
-                zoomOnDoubleClick={false}
-                preventScrolling={false}
-                forceColorMode="light"
-                aria-label="Repository architecture map"
-              >
-                <Background gap={24} />
-                <Controls
-                  position="top-left"
-                  showInteractive={false}
+            <GraphAnalysisContext value={analysisOverlay ?? null}>
+              <GraphDirectionContext value={model.direction ?? 'LR'}>
+                <ReactFlow<ArchitectureNode, ArchitectureEdge>
+                  key={model.direction ?? 'LR'}
+                  nodes={model.nodes}
+                  edges={model.edges}
+                  nodeTypes={nodeTypes}
+                  edgeTypes={edgeTypes}
+                  fitView
                   fitViewOptions={fitOptions}
-                  aria-label="Graph viewport controls"
-                />
-              </ReactFlow>
-            </GraphDirectionContext>
+                  onInit={(instance) => {
+                    instanceRef.current = instance;
+                    manualViewportRef.current = false;
+                    const drawable = drawableRef.current;
+                    previousSizeRef.current =
+                      drawable === null
+                        ? null
+                        : {
+                            width: drawable.clientWidth,
+                            height: drawable.clientHeight,
+                          };
+                  }}
+                  onMoveStart={(event) => {
+                    if (event != null) manualViewportRef.current = true;
+                  }}
+                  minZoom={0.005}
+                  maxZoom={2}
+                  noDragClassName="nodrag"
+                  noPanClassName="nopan"
+                  nodesDraggable={false}
+                  nodesConnectable={false}
+                  edgesReconnectable={false}
+                  elementsSelectable={false}
+                  deleteKeyCode={null}
+                  selectionKeyCode={null}
+                  multiSelectionKeyCode={null}
+                  connectOnClick={false}
+                  nodesFocusable
+                  edgesFocusable
+                  panOnDrag
+                  zoomOnScroll={false}
+                  zoomOnDoubleClick={false}
+                  preventScrolling={false}
+                  forceColorMode="light"
+                  aria-label="Repository architecture map"
+                >
+                  <Background gap={24} />
+                  <Controls
+                    position="top-left"
+                    showInteractive={false}
+                    fitViewOptions={fitOptions}
+                    onZoomIn={() => {
+                      manualViewportRef.current = true;
+                    }}
+                    onZoomOut={() => {
+                      manualViewportRef.current = true;
+                    }}
+                    onFitView={() => {
+                      manualViewportRef.current = false;
+                    }}
+                    aria-label="Graph viewport controls"
+                  />
+                </ReactFlow>
+              </GraphDirectionContext>
+            </GraphAnalysisContext>
           </GraphSelectionContext>
         </GraphNavigationContext>
       </div>
+      <button
+        type="button"
+        ref={graphExitRef}
+        className="archon-control archon-graph-keyboard-exit rounded-md border border-slate-300 px-2 py-1 text-xs"
+        onClick={() => {
+          graphEntryRef.current?.focus();
+        }}
+      >
+        Return to graph controls
+      </button>
       {navigation !== undefined && navigation.nodeIds.size > 0 && (
         <p className="text-sm text-slate-600">
           Use an Explore button on a folder or file to open its next semantic view. Viewport zoom
